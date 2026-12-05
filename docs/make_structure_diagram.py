@@ -60,11 +60,15 @@ def arrow(x1, y1, x2, y2, col=MUTED, dash=False):
 
 
 def k(n):
+    """Token counts in k / M, rounded (a dilated reach is (window - 1) * dilation + 1: 524,285 shows as 512k)."""
     if n is None:
         return "all"
-    if n >= 1 << 20 and n % (1 << 20) == 0:
-        return f"{n >> 20}M"
-    return f"{n // 1024}k" if n >= 1024 and n % 1024 == 0 else f"{n:,}"
+    if n >= 1 << 20:
+        return f"{n / (1 << 20):.3g}M"
+    return f"{round(n / 1024)}k" if n >= 1000 else f"{n:,}"
+
+
+SHORT_REACH = 65536   # windowed attention reaching at most this far keeps a fixed-size ring, not a per-token cache
 
 
 def summary(kind):
@@ -80,11 +84,22 @@ def summary(kind):
     return f"{kind}  {s['compress']}:1, all entries + last {s['window']}"
 
 
+def reach_of(s):
+    return None if s["window"] is None else (s["window"] - 1) * s["dilation"] + 1
+
+
+def ring_bytes(kind):
+    """A short windowed kind's fixed cache per owner layer: K/V of the tokens it can still see (bf16)."""
+    s = TYPES[kind]
+    return (reach_of(s) - 1) * 2 * s["kv_heads"] * s["head_dim"] * 2
+
+
 def cache_per_token(kind):
-    """Bytes per token one owner layer of this kind adds (bf16), past every short window."""
+    """Bytes per token one owner layer of this kind adds (bf16), past every short window; 0 for a fixed-size cache."""
     s = TYPES[kind]
     if s["mixer"] == "attention":
-        return 2 * s["kv_heads"] * s["head_dim"] * 2
+        r = reach_of(s)
+        return 0 if r is not None and r <= SHORT_REACH else 2 * s["kv_heads"] * s["head_dim"] * 2
     if s["mixer"] in ("csa", "hca"):
         return (s["head_dim"] + (s["index_dim"] if s["mixer"] == "csa" else 0)) * 2 / s["compress"]
     return 0
@@ -210,7 +225,12 @@ def card(kind, lines, seen, pooled=None, note=""):
     rect(M, y, CW, h, color(kind), rx=9, sw=1.8)
     text(M + 14, y + 27, kind, 17, "bold", "start")
     bpt = cache_per_token(kind)
-    tag = f"cache: {bpt:g} B per token per owner layer" if bpt else "cache: a fixed-size state"
+    if bpt:
+        tag = f"cache: {bpt:g} B per token per owner layer"
+    elif TYPES[kind]["mixer"] == "attention":
+        tag = f"cache: a ring of the last {k(reach_of(TYPES[kind]))} tokens, {ring_bytes(kind) / 2**20:.1f} MiB per layer"
+    else:
+        tag = "cache: a fixed-size state"
     text(M + CW - 14, y + 27, tag, 13.5, "normal", "end", fill=MUTED)
     for i, line in enumerate(lines):
         text(M + 14, y + 52 + 21 * i, line, 14, "normal", "start", fit=CW - 28)
@@ -237,7 +257,7 @@ for kind in dict.fromkeys(PATTERN):
         card(kind, [f"{desc};  {s['kv_heads']} KV head{'s' if s['kv_heads'] > 1 else ''} x {s['head_dim']}",
                     f"RoPE on {s['rope_dims']} of {s['head_dim']} dims ({ext})"],
              lambda b, dil=dil: "exact" if b % dil == 0 else None,
-             note=f"the pattern goes on to {k(reach)} tokens back")
+             note=f"the pattern goes on to {k(reach)} tokens back" if reach is None or reach > CELLS else "")
     else:
         m, w = s["compress"], s["window"]
         csa = s["mixer"] == "csa"

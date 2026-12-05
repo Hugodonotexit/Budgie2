@@ -28,7 +28,7 @@
 <rect x="34" y="446" width="500" height="26" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="1.2"/>
 <text x="46" y="464" font-size="13.5" font-weight="normal" text-anchor="start" fill="#0f172a">KDA  24 x 128, per-channel decay</text>
 <rect x="34" y="477" width="500" height="26" rx="5" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.2"/>
-<text x="46" y="495" font-size="13.5" font-weight="normal" text-anchor="start" fill="#0f172a">MQA  w 128k d4 (reach 524,285), 1 KV x 64</text>
+<text x="46" y="495" font-size="13.5" font-weight="normal" text-anchor="start" fill="#0f172a">MQA  w 128k d4 (reach 512k), 1 KV x 64</text>
 <text x="572" y="216" font-size="13.5" font-weight="bold" text-anchor="start" fill="#db2777">&lt;- Engram read (layer 0)</text>
 <rect x="572" y="251" width="284" height="92" rx="7" fill="#fce7f3" stroke="#db2777" stroke-width="1.5"/>
 <text x="714.0" y="274.55" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Engram memory</text>
@@ -144,7 +144,7 @@
 <text x="842" y="1191" font-size="12.5" font-weight="normal" text-anchor="end" fill="#475569">every earlier token, fading, held in one state per head</text>
 <rect x="24" y="1213" width="832" height="136" rx="9" fill="#dbeafe" stroke="#2563eb" stroke-width="1.8"/>
 <text x="38" y="1240" font-size="17" font-weight="bold" text-anchor="start" fill="#0f172a">SWA</text>
-<text x="842" y="1240" font-size="13.5" font-weight="normal" text-anchor="end" fill="#475569">cache: 3072 B per token per owner layer</text>
+<text x="842" y="1240" font-size="13.5" font-weight="normal" text-anchor="end" fill="#475569">cache: a ring of the last 1k tokens, 3.0 MiB per layer</text>
 <text x="38" y="1265" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">window 1k, every token;  12 KV heads x 64</text>
 <text x="38" y="1286" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">RoPE on 64 of 64 dims (never stretched)</text>
 <rect x="38.0" y="1301" width="11.1" height="18" rx="2" fill="#2563eb" fill-opacity="1.00"/>
@@ -378,7 +378,7 @@
 <rect x="24" y="1726" width="832" height="136" rx="9" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.8"/>
 <text x="38" y="1753" font-size="17" font-weight="bold" text-anchor="start" fill="#0f172a">MQA</text>
 <text x="842" y="1753" font-size="13.5" font-weight="normal" text-anchor="end" fill="#475569">cache: 256 B per token per owner layer</text>
-<text x="38" y="1778" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">window 128k at dilation 4: reach 524,285 tokens;  1 KV head x 64</text>
+<text x="38" y="1778" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">window 128k at dilation 4: reach 512k tokens;  1 KV head x 64</text>
 <text x="38" y="1799" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">RoPE on 32 of 64 dims (stretched by rope_extension)</text>
 <rect x="38.0" y="1814" width="11.1" height="18" rx="2" fill="#e2e8f0" fill-opacity="1.00"/>
 <rect x="50.6" y="1814" width="11.1" height="18" rx="2" fill="#e2e8f0" fill-opacity="1.00"/>
@@ -444,7 +444,7 @@
 <rect x="804.3" y="1814" width="11.1" height="18" rx="2" fill="#e2e8f0" fill-opacity="1.00"/>
 <rect x="816.9" y="1814" width="11.1" height="18" rx="2" fill="#e2e8f0" fill-opacity="1.00"/>
 <rect x="829.4" y="1814" width="11.1" height="18" rx="2" fill="#2563eb" fill-opacity="1.00"/>
-<text x="842" y="1854" font-size="12.5" font-weight="normal" text-anchor="end" fill="#475569">the pattern goes on to 524,285 tokens back</text>
-<text x="24" y="1894" font-size="16" font-weight="bold" text-anchor="start" fill="#0f172a">Decoding cache: 63,220 B per token (SWA 61440 + HCA 20 + CSA 480 + MQA 1280)</text>
+<text x="842" y="1854" font-size="12.5" font-weight="normal" text-anchor="end" fill="#475569">the pattern goes on to 512k tokens back</text>
+<text x="24" y="1894" font-size="16" font-weight="bold" text-anchor="start" fill="#0f172a">Decoding cache: 1,780 B per token (HCA 20 + CSA 480 + MQA 1280)</text>
 <text x="24" y="1916" font-size="14" font-weight="normal" text-anchor="start" fill="#475569">past the short windows; KDA states, conv states and windows are a fixed size</text>
 </svg>
