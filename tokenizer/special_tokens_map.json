@@ -1,0 +1,30 @@
+{
+  "additional_special_tokens": [
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|end|>",
+    "<fim_prefix>",
+    "<fim_suffix>",
+    "<fim_middle>",
+    "<file_sep>",
+    "<repo_name>",
+    "<|image|>",
+    "<|image_start|>",
+    "<|image_end|>",
+    "<|image_row|>",
+    "<reserved_19>",
+    "<reserved_20>",
+    "<reserved_21>",
+    "<reserved_22>",
+    "<reserved_23>",
+    "<reserved_24>",
+    "<reserved_25>",
+    "<reserved_26>",
+    "<reserved_27>",
+    "<reserved_28>"
+  ],
+  "bos_token": "<bos>",
+  "eos_token": "<eos>",
+  "pad_token": "<pad>"
+}

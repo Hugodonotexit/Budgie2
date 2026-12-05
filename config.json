@@ -1,0 +1,144 @@
+{
+  "adaptive_cutoffs": [
+    16384,
+    32768,
+    40000
+  ],
+  "adaptive_div": 2,
+  "attention_sinks": true,
+  "attention_types": {
+    "D16-64": {
+      "conv": 4,
+      "dilation": 4,
+      "kv_heads": 2,
+      "rope": true,
+      "window": 16384
+    },
+    "D2-4": {
+      "conv": 2,
+      "dilation": 2,
+      "kv_heads": 4,
+      "rope": true,
+      "window": 2048
+    },
+    "D32-128": {
+      "conv": 4,
+      "dilation": 4,
+      "kv_heads": 2,
+      "rope": true,
+      "window": 32768
+    },
+    "D4-16": {
+      "conv": 4,
+      "dilation": 4,
+      "kv_heads": 4,
+      "rope": true,
+      "window": 4096
+    },
+    "D64-256": {
+      "conv": 4,
+      "dilation": 4,
+      "kv_heads": 1,
+      "rope": true,
+      "window": 65536
+    },
+    "G_shared": {
+      "conv": 4,
+      "dilation": 1,
+      "kv_heads": 4,
+      "rope": false,
+      "window": null
+    },
+    "S": {
+      "conv": 2,
+      "dilation": 1,
+      "kv_heads": 4,
+      "rope": true,
+      "window": 2048
+    }
+  },
+  "auto_map": {
+    "AutoConfig": "configuration_budgie.BudgieConfig",
+    "AutoModel": "modeling_budgie.BudgieModel",
+    "AutoModelForCausalLM": "modeling_budgie.BudgieForCausalLM"
+  },
+  "block_pattern": [
+    "S",
+    "D2-4",
+    "D4-16",
+    "D16-64",
+    "D4-16",
+    "D2-4",
+    "S",
+    "SUM",
+    "D32-128",
+    "D64-256",
+    "G_shared"
+  ],
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "ffn_conv_kernel": 4,
+  "ffn_hidden_layers": 3,
+  "fp32_residual": true,
+  "head_dim": 128,
+  "hidden_size": 1024,
+  "initializer_range": 0.025,
+  "intermediate_size": [
+    1280,
+    1280,
+    1280
+  ],
+  "kv_share": {
+    "17": 7,
+    "18": 8,
+    "19": 9,
+    "37": 27,
+    "38": 28,
+    "39": 29,
+    "57": 47,
+    "58": 48,
+    "59": 49,
+    "77": 67,
+    "78": 68,
+    "79": 69
+  },
+  "lin_chunk": 128,
+  "lin_conv_kernel": 4,
+  "lin_gate_init": 0.05,
+  "lin_half_life_range": [
+    1024.0,
+    1048576.0
+  ],
+  "lin_head_dim": 128,
+  "lin_head_gate": true,
+  "lin_heads": 32,
+  "lin_rule": "gated_delta",
+  "logit_softcap": 50.0,
+  "max_position_embeddings": 1048576,
+  "model_type": "budgie",
+  "ngram_buckets": 262144,
+  "ngram_dim": 196,
+  "ngram_heads": 2,
+  "ngram_orders": [
+    2,
+    3
+  ],
+  "num_attention_heads": 8,
+  "num_blocks": 8,
+  "num_hidden_layers": 80,
+  "pad_token_id": 0,
+  "qk_norm": true,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 500000.0,
+  "sparse_global": {
+    "compress": 64,
+    "every": 2,
+    "group": 16,
+    "local": 128,
+    "select": 16
+  },
+  "tie_word_embeddings": true,
+  "transformers_version": "5.15.0",
+  "use_cache": true,
+  "vocab_size": 42000
+}
