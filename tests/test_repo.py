@@ -67,7 +67,7 @@ def test_plain_tokenization_is_bos_text_without_eos(tok):
 
 
 def test_model_max_length_matches_the_config(tok):
-    assert tok.model_max_length == Budgie2Config.from_pretrained(ROOT).max_position_embeddings == 1048576
+    assert tok.model_max_length == Budgie2Config.from_pretrained(ROOT).max_position_embeddings == 524288
     assert len(tok("word " * 3000)["input_ids"]) > 1024
 
 
@@ -124,7 +124,8 @@ def test_tool_calls_and_responses(tok):
 
 
 def test_size_report_of_the_default_config():
-    """tools/count_params.py on Budgie2Config(): 2.20B parameters, 1,780 cache bytes per token at long range."""
+    """tools/count_params.py on Budgie2Config(): 2.20B parameters, 1,780 cache bytes per token at long range, under 1 GiB
+    of cache for one 512k-token sequence."""
     import importlib.util
     import torch
     spec = importlib.util.spec_from_file_location("count_params", ROOT / "tools" / "count_params.py")
@@ -135,9 +136,9 @@ def test_size_report_of_the_default_config():
         model = cp.Budgie2ForCausalLM(cfg)
     total = sum(p.numel() for p in model.parameters())
     assert 2.19e9 < total < 2.21e9, total
-    assert round(cp.long_range_bytes(cfg)) == 1780      # MQA keeps (262,144 - 1) * 4 tokens: 4 short of 1M
-    grow, fixed = cp.cache_bytes(cfg, 1 << 20)
-    assert 1.8 < (grow + fixed) / 2**30 < 1.9
+    assert round(cp.long_range_bytes(cfg)) == 1780      # MQA keeps (131,072 - 1) * 4 tokens: 4 short of 512k
+    grow, fixed = cp.cache_bytes(cfg, 1 << 19)
+    assert 0.9 < (grow + fixed) / 2**30 < 1.0
 
 
 def test_structure_diagram_is_fresh(tmp_path):

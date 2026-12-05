@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Context 512k instead of 1M (`max_position_embeddings` 524,288, tokenizer `model_max_length` too); the MQA window is
+  131,072 at dilation 4 (reach 512k), was 262,144 (reach 1M). YaRN x8 now means 64k -> 512k. Cache per token is
+  unchanged (1,780 B); one 512k-token sequence needs 0.97 GiB.
+
 ## 0.1.0 (2026-12-05)
 
 First version, forked from Budgie 1 (`hsa-transformers/budgie` at `ea574c7`; the first commit of this repository is that

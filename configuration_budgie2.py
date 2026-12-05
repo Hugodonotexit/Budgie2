@@ -12,7 +12,8 @@ FFN; the model is `num_blocks` (10) such blocks. Every layer kind is an entry of
          the top 512 entries for each query, which attends over them, the last 128 tokens and a sink.
     HCA  heavily compressed attention (compressed.py): 128 tokens pooled into one entry (no overlap), every entry
          attended densely, plus the last 128 tokens and a sink.
-    MQA  multi-query attention (attention.py): window 262,144 at dilation 4 (reach 1M), one 64-dim KV head.
+    MQA  multi-query attention (attention.py): window 131,072 at dilation 4 (reach 512k, the whole context), one
+         64-dim KV head.
 
 The long-range kinds (CSA, HCA, MQA) put rotary positions on part of each head only (`rope_dims`, the last dims of
 the head) and are the ones config.rope_extension (YaRN) stretches; SWA uses full RoPE and is never stretched.
@@ -38,7 +39,7 @@ DEFAULT_MIXER_TYPES = {
             "index_heads": 8, "index_dim": 64, "rope_dims": 32, "extend": True, "conv": 4},
     "HCA": {"mixer": "hca", "head_dim": 128, "compress": 128, "overlap": False, "window": 128, "rope_dims": 32,
             "extend": True, "conv": 4},
-    "MQA": {"mixer": "attention", "window": 262144, "dilation": 4, "kv_heads": 1, "head_dim": 64, "rope_dims": 32,
+    "MQA": {"mixer": "attention", "window": 131072, "dilation": 4, "kv_heads": 1, "head_dim": 64, "rope_dims": 32,
             "extend": True, "conv": 4},
 }
 DEFAULT_PATTERN = ("KDA", "SWA", "KDA", "HCA", "KDA", "SWA", "KDA", "CSA", "KDA", "MQA")
@@ -265,7 +266,7 @@ class Budgie2Config(PretrainedConfig):
         rope_theta=500000.0,
         rope_extension=None,
         vision_config=None,
-        max_position_embeddings=1048576,
+        max_position_embeddings=524288,
         initializer_range=0.025,
         fp32_residual=True,
         use_cache=True,

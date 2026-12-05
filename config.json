@@ -75,7 +75,7 @@
     "99": 89
   },
   "logit_softcap": 50.0,
-  "max_position_embeddings": 1048576,
+  "max_position_embeddings": 524288,
   "mixer_types": {
     "CSA": {
       "compress": 4,
@@ -111,7 +111,7 @@
       "kv_heads": 1,
       "mixer": "attention",
       "rope_dims": 32,
-      "window": 262144
+      "window": 131072
     },
     "SWA": {
       "conv": 4,

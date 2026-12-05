@@ -9,7 +9,7 @@ Budgie 1 (0.97 B) showed that its KDA branch learned well (switching its Gated D
 loss fall faster, with no spikes), and that its cost at long context was the attention cache: 8 KiB per token, 10.2 GiB
 for one 1M-token sequence. Budgie 2 aims for
 
-* **a much smaller decoding cache**, so 128k-1M contexts fit next to the weights on a 16 GB card;
+* **a much smaller decoding cache**, so its whole 512k context fits next to the weights on a 16 GB card;
 * **long-context training cost that grows slowly with length**: most layers are linear-time (KDA) or windowed;
 * **more capacity**: ~2.2 B parameters, mostly in the FFNs and KDA layers.
 
@@ -26,8 +26,9 @@ Budgie 1 keeps training in its own repository; nothing here touches it.
 | KDA half-lives | one grid over all 50 KDA layers, 16 tokens to 1M | as a main mixer (not a branch beside local attention) KDA needs short memory too; Budgie 1's branch started at 1k |
 | SWA | window 256, dilation 4, 12 KV heads, full RoPE | sees 1,021 tokens back for 256 keys per query; the local mechanism next to KDA |
 | Sparse + compressed | DeepSeek-V4's CSA (4:1, top 512) and HCA (128:1) | chosen over an NSA-style compressed + selected layer (Budgie 1's `sparse_global`) because V4's shared K = V entry and learned indexer cut both cache and selection cost |
-| Long exact layer | MQA, window 262,144 at dilation 4 (reach 1M), 1 KV head | replaced the MLA first proposed: 256 B per token, a quarter of an MLA latent's cache, and exact recall of single tokens at long range |
-| Positions | partial RoPE (32 dims) on CSA / HCA / MQA, YaRN x8 from 128k to 1M on those only | NoPE long layers would make YaRN a no-op; SWA's full RoPE never needs stretching |
+| Context | 512k (`max_position_embeddings` 524,288) | 2026-12-05: cut from 1M, which is rarely needed; the 1M design cost 1.84 GiB of cache per sequence, 512k costs 0.97 |
+| Long exact layer | MQA, window 131,072 at dilation 4 (reach 512k, the whole context), 1 KV head | replaced the MLA first proposed: 256 B per token, a quarter of an MLA latent's cache, and exact recall of single tokens at long range; the window was 262,144 (reach 1M) until the context was cut |
+| Positions | partial RoPE (32 dims) on CSA / HCA / MQA, YaRN x8 from 64k to 512k on those only | NoPE long layers would make YaRN a no-op; SWA's full RoPE never needs stretching |
 | KV sharing | blocks 2, 4, ... read the MQA K/V and CSA entries of the block before | halves the long-range cache; Budgie 1's mechanism |
 | KDA cache state | fp16 + one fp32 scale per (head, key row) | 7.5e-4 relative RMS output error after 64k decoded tokens (tests/test_kda.py); halves the fixed cache |
 | n-grams | Engram-style: 2-4-grams, 8 hash heads, 94 M tables, gated reads at layers 0, 20, 60 | replaces Budgie 1's input-only n-grams; sized so the total lands at ~2.2 B |
@@ -50,11 +51,11 @@ Computed by `tools/count_params.py` (not measured on a GPU):
 |---|---|---|
 | parameters | 0.97 B | 2.20 B |
 | cache per token at long range | 8 KiB | 1.74 KiB (1,780 B) |
-| cache, one sequence, 32k / 128k / 1M | 1.37 / 2.94 / 10.2 GiB | 0.15 / 0.32 / 1.84 GiB |
-| training FLOPs per token vs Budgie 1, 4k / 32k / 128k / 1M | 1 | 2.58x / 1.78x / 1.17x / 0.95x |
+| cache, one sequence, 32k / 128k / 512k | 1.37 / 2.94 / ~6 GiB (interpolated) | 0.15 / 0.32 / 0.97 GiB |
+| training FLOPs per token vs Budgie 1, 4k / 32k / 128k | 1 | 2.58x / 1.78x / 1.17x |
 
-At short context Budgie 2 costs ~2.6x per token, all of it the bigger model (FFN and KDA matmuls), not attention; by
-1M it is cheaper than Budgie 1.
+At short context Budgie 2 costs ~2.6x per token, all of it the bigger model (FFN and KDA matmuls), not attention; the
+gap closes with length (computed at 1M under the earlier 1M design: 0.95x).
 
 Measured on the CPU (tests): cached decoding equals a full forward bit for bit in float64 for every layer kind and the
 shared pairs; the fp16 KDA state's drift above; CSA and HCA equal a per-query float64 reference.

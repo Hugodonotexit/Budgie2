@@ -2,7 +2,7 @@
 
 Budgie 2 is a decoder-only language model built as a hybrid of **Kimi Delta Attention (KDA)** layers and four kinds of
 attention chosen for a small decoding cache at long context: sliding-window attention, DeepSeek-V4-style **compressed
-sparse** and **heavily compressed** attention, and a 1M-reach multi-query layer. It keeps Budgie 1's depthwise causal
+sparse** and **heavily compressed** attention, and a multi-query layer that reaches the whole 512k context. It keeps Budgie 1's depthwise causal
 convolutions, deep FFN, QK-norm, attention sinks, fp32 residual stream and adaptive softmax, and replaces Budgie 1's
 input n-grams with an **Engram**-style gated n-gram memory read at three depths. This repository holds the model code,
 tokenizer and chat template in Hugging Face format: no weights, training code or data.
@@ -14,7 +14,8 @@ tokenizer and chat template in Hugging Face format: no weights, training code or
 
 ## The model
 
-`Budgie2Config()`: **2.20 B parameters**, hidden size 1280, 10 blocks of 10 layers, vocabulary 42,000, positions to 1M.
+`Budgie2Config()`: **2.20 B parameters**, hidden size 1280, 10 blocks of 10 layers, vocabulary 42,000, context 512k
+(trained shorter and stretched to 512k with YaRN x8, from 64k).
 
 | Kind | Layers | What it is | Heads | Cache per sequence |
 |---|---|---|---|---|
@@ -22,7 +23,7 @@ tokenizer and chat template in Hugging Face format: no weights, training code or
 | SWA | 20 | sliding window 256 at dilation 4 (sees 1,021 tokens back), full RoPE | 24 q / 12 KV x 64 | ring of 1,021 tokens |
 | CSA | 10 | compressed sparse: 4 tokens pooled (over an overlapping 8) into one 128-dim K = V entry; a lightning indexer picks the top 512 entries per query; plus the last 128 tokens and a sink | 24 x 128 q, 1 shared entry | 1 entry + 1 index key per 4 tokens |
 | HCA | 10 | heavily compressed: 128 tokens pooled into one entry, every entry attended; plus the last 128 tokens and a sink | 24 x 128 q, 1 shared entry | 1 entry per 128 tokens |
-| MQA | 10 | window 262,144 at dilation 4 (reach 1M), one KV head | 24 q / 1 KV x 64 | K + V per token |
+| MQA | 10 | window 131,072 at dilation 4 (reach 512k, the whole context), one KV head | 24 q / 1 KV x 64 | K + V per token |
 
 Each block is `KDA, SWA, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA`, every layer followed by the deep FFN
 (1280 → 1600 → 1600 → 1600 → 1280, a 1.25x expansion, ~2.8x a plain FFN's parameters). Blocks 2, 4, ... reuse the MQA
@@ -36,8 +37,8 @@ dims), and those are the dims `rope_extension` (YaRN) stretches; SWA's full RoPE
 | | |
 |---|---|
 | parameters | FFN 922 M, KDA 806 M, SWA 118 M, CSA 90 M, HCA 82 M, MQA 40 M, Engram 106 M, embedding + head 36 M: **2.20 B** |
-| decoding cache | **1,780 B per token** past the SWA windows (MQA 1,280, CSA 480, HCA 20) + ~42 MiB fixed: 0.15 GiB at 32k, 0.32 GiB at 128k, **1.84 GiB at 1M** (Budgie 1: 1.37, 2.94, 10.2 GiB) |
-| forward FLOPs / token | ~4.6 G at 4k, 5.5 G at 32k, 8.7 G at 128k, 22 G at 1M |
+| decoding cache | **1,780 B per token** past the SWA windows (MQA 1,280, CSA 480, HCA 20) + ~42 MiB fixed: 0.15 GiB at 32k, 0.32 GiB at 128k, **0.97 GiB at 512k** (Budgie 1: 1.37 and 2.94 GiB at 32k and 128k) |
+| forward FLOPs / token | ~4.6 G at 4k, 5.5 G at 32k, 8.7 G at 128k, 13 G at 512k |
 
 ## Install
 
@@ -179,7 +180,8 @@ trained with images.
 * **KDA** (`kda.py`): conv → q, k (L2-normed), v → `S = Diag(exp(-lam)) S + beta k (v - k^T S)^T`, `o = q^T S` →
   per-head RMS norm with gain → per-head sigmoid gate → output projection → learned per-channel scale. The decay per
   (token, head, key channel) is a fixed per-head half-life times `softplus(a(u) + dt_bias + a_up(a_down(u)))` (rank
-  64), capped per token; the 1,200 heads' half-lives form one log-uniform grid from 16 to 1M tokens. The recurrence is
+  64), capped per token; the 1,200 heads' half-lives form one log-uniform grid from 16 to 1M tokens (the longest
+  ones barely decay within the 512k context). The recurrence is
   Budgie 1's (`retention.py` reference and chunked forms, `kda_manual.py` hand-written backward, `fused/kda` CUDA kernel).
 * **SWA / MQA** (`attention.py`): Q and K/V each read a depthwise causal conv; grouped-query, QK-norm, a learned sink
   per head, dilated windows (`patterns.py`), partial RoPE on the last `rope_dims` dims of each head.

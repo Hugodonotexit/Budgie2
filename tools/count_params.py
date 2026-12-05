@@ -26,7 +26,7 @@ if "budgie2" not in sys.modules:                       # the repository root as 
 from budgie2 import Budgie2Config, Budgie2ForCausalLM  # noqa: E402
 from budgie2.patterns import AttentionPattern  # noqa: E402
 
-LENGTHS = (4096, 32768, 131072, 1048576)
+LENGTHS = (4096, 32768, 131072, 524288)
 B2 = 2   # bytes per cached element
 
 
@@ -82,13 +82,13 @@ def cache_bytes(cfg, T):
     return grow, fixed
 
 
-def long_range_bytes(cfg, lo=1 << 17, hi=1 << 20):
+def long_range_bytes(cfg, lo=1 << 17, hi=1 << 19):
     """Cache bytes each token adds between lo and hi (past every SWA window, inside MQA's reach)."""
     return (cache_bytes(cfg, hi)[0] - cache_bytes(cfg, lo)[0]) / (hi - lo)
 
 
-def per_token_bytes(cfg, T=1 << 20):
-    """Cache bytes per token, averaged over the first T tokens (1M: inside MQA's reach, past SWA's window)."""
+def per_token_bytes(cfg, T=1 << 19):
+    """Cache bytes per token, averaged over the first T tokens (512k: the whole context, past SWA's window)."""
     return cache_bytes(cfg, T)[0] / T
 
 
@@ -134,7 +134,7 @@ def main():
 
     print(f"\ndecoding cache (one sequence; KDA state {cfg.kda_state_dtype})")
     b, a = long_range_bytes(cfg), per_token_bytes(cfg)
-    print(f"  per token past the SWA windows: {b:,.0f} B = {b / 1024:.2f} KiB (average over the first 1M: {a:,.0f} B)")
+    print(f"  per token past the SWA windows: {b:,.0f} B = {b / 1024:.2f} KiB (average over the first 512k: {a:,.0f} B)")
     _, fixed = cache_bytes(cfg, 0)
     print(f"  fixed (KDA states, conv states, compressed windows and tails): {fixed / 2**20:.1f} MiB")
     for T in LENGTHS:

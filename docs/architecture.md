@@ -25,7 +25,7 @@ with RMSNorm and an fp32 residual stream (`fp32_residual`). The mixer is the kin
 | `SWA` | `attention` | window 256, dilation 4: sees 1,021 tokens back | 24 / 12 x 64 | 64 (all) | no | 4 |
 | `CSA` | `csa` | 4:1 with overlap, top 512 entries + 128 tokens | 24 x 128 / 1 shared entry of 128 | 32 | yes | 4 |
 | `HCA` | `hca` | 128:1, all entries + 128 tokens | 24 x 128 / 1 shared entry of 128 | 32 | yes | 4 |
-| `MQA` | `attention` | window 262,144, dilation 4: reach 1M | 24 / 1 x 64 | 32 | yes | 4 |
+| `MQA` | `attention` | window 131,072, dilation 4: reach 512k (the context) | 24 / 1 x 64 | 32 | yes | 4 |
 
 **KV sharing** (`kv_share`, reader → owner): blocks 2, 4, ..., 10 read the MQA K/V and the CSA entries + index keys of
 the block before them (layers 17 ← 7, 19 ← 9, 37 ← 27, ...). A reader has its own queries (and indexer queries and
@@ -138,7 +138,7 @@ injection point has its own
 
 RoPE, theta 500,000, half-split pairs, angles formed in fp64 and reduced mod 2 pi (`rotary.py`). One table per
 (rope_dims, extend) pair (64 dims for SWA, 32 for the rest). `rope_extension` ({"type": "yarn", "factor": 8,
-"original_max_position_embeddings": 131072} for 128k → 1M) stretches only the tables of kinds with `extend`.
+"original_max_position_embeddings": 65536} for 64k → the 512k context, `max_position_embeddings`) stretches only the tables of kinds with `extend`.
 
 ## Document masking
 
@@ -155,7 +155,7 @@ per-token features of the unfinished block (plus the last complete one, for the 
 (`kda_state`). Plus the last 3 ids (Engram) and each sequence's position in its document (KDA). It cannot be cropped.
 Decoding is eager; Budgie 1's CUDA-graph decoder was not ported.
 
-At 1M tokens one sequence needs 1.84 GiB: per token past the SWA windows MQA 1,280 B (5 owners x (64 + 64) x 2 B),
+At 512k tokens (the context) one sequence needs 0.97 GiB: per token past the SWA windows MQA 1,280 B (5 owners x (64 + 64) x 2 B),
 CSA 480 B (5 owners x (128 + 64) x 2 B / 4), HCA 20 B (10 x 128 x 2 B / 128) = 1,780 B, plus the SWA rings (~63 MB)
 and ~42 MiB of fixed state.
 
@@ -181,7 +181,8 @@ and ~42 MiB of fixed state.
 | `engram_buckets`, `engram_dim` | 491520, 64 | rows per order's table, row width |
 | `engram_layers` | (0, 20, 60) | injection points |
 | `adaptive_cutoffs`, `adaptive_div`, `logit_softcap` | (16384, 32768, 40000), 2, 50 | |
-| `rope_theta`, `rope_extension` | 500000, None | |
+| `max_position_embeddings` | 524288 | the context (512k) |
+| `rope_theta`, `rope_extension` | 500000, None | YaRN x8 from 65,536 is the plan for reaching 512k |
 | `vision_config` | None | image input, see the README |
 | `fp32_residual`, `initializer_range`, `rms_norm_eps` | True, 0.025, 1e-5 | |
 | `vocab_size`, `pad/bos/eos_token_id` | 42000, 0 / 1 / 2 | |
