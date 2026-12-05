@@ -166,11 +166,22 @@ def gated_delta_reference(q, k, v, lam, beta, doc_pos, S_init=None):
 # the triangular solve and the state recurrence S = M S + N stay fp32. That is about the precision fla gets on the PC,
 # where Triton runs these fp32 dots as TF32 (10-bit mantissa, as fp16). Unset: everything in the input dtype, as before.
 # BUDGIE2_BRANCH_COMPILE=1: the chunk terms (element-wise work on [.., L, L] tensors) through torch.compile.
-CHUNK_MM_DTYPE = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(os.environ.get("BUDGIE2_BRANCH_MM", ""))
+# The fast KDA training path is ON by default for CUDA inputs (Budgie 2, 2026-12-05); every switch below is also an
+# environment variable, set to 0 / "" to fall back. CPU and decoding with a cache always use the plain fp32 path.
+#   BUDGIE2_BRANCH_MANUAL=1     hand-written backward (kda_manual.py): raw projections in, only they kept for backward
+#   BUDGIE2_BRANCH_FUSED=1      fused CUDA chunk kernels (fused/kda) for full 128-token chunks of fp16 heads of 128
+#   BUDGIE2_BRANCH_MM=fp16      matmul operands in fp16, accumulated in fp32 (tensor cores); "bf16" or "" also possible
+#   BUDGIE2_BRANCH_INV=1        (I + A)^-1 once per chunk, then matmuls (gated_delta_manual.py)
+#   BUDGIE2_BRANCH_SCAN=triton  the chunk-to-chunk state recurrence as one Triton kernel (state_scan.py)
+# What stays fp32 whatever the switches: the per-channel cumulative log decay and its exp (16-bit rounds a per-token
+# decay of a long half-life to exactly 1), the triangular solve, the carried state and every matmul's accumulator.
+# Measured by emulation on the CPU (tests/test_kda.py): fp16 matmul inputs and an fp16 carried state cost ~5e-4
+# relative RMS output error; bf16 ~4e-3.
+CHUNK_MM_DTYPE = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(os.environ.get("BUDGIE2_BRANCH_MM", "fp16"))
 CHUNK_COMPILE = os.environ.get("BUDGIE2_BRANCH_COMPILE", "0") == "1"
 # BUDGIE2_BRANCH_MANUAL=1 (2026-12-04, gdn_v100 project): the chunks as one autograd.Function with a hand-written
-# backward (gated_delta_manual.py; gradcheck + fp64 reference exact). Off by default.
-CHUNK_MANUAL = os.environ.get("BUDGIE2_BRANCH_MANUAL", "0") == "1"
+# backward (gated_delta_manual.py; gradcheck + fp64 reference exact). On by default for CUDA inputs (see above).
+CHUNK_MANUAL = os.environ.get("BUDGIE2_BRANCH_MANUAL", "1") == "1"
 
 
 def _mm(a, b):

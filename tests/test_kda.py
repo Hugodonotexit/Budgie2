@@ -189,3 +189,131 @@ def test_fp16_state_drift_over_64k_decoded_tokens():
             ref += outs[0].pow(2).sum().item()
     print(f"fp16 state: relative RMS error {math.sqrt(err / ref):.2e} over the last 4096 of {T} tokens")
     assert math.sqrt(err / ref) < 0.01, math.sqrt(err / ref)
+
+
+def _emulated_16bit_kda(mm_dtype, state_dtype, T=4096, H=4, dk=128, chunk=128):
+    """retention.kda_chunked in fp32 with every chunk matmul fed mm_dtype operands (fp32 accumulation, as tensor cores
+    do) and the carried state rounded to state_dtype after every chunk; relative RMS error of the last 1,024 outputs
+    against fp64. Heads at half-lives 16, 1k, 64k and 1M tokens."""
+    from budgie2 import retention as R
+    g = torch.Generator().manual_seed(1)
+    q = F.normalize(torch.randn(1, T, H, dk, generator=g, dtype=torch.float64), dim=-1)
+    k = F.normalize(torch.randn(1, T, H, dk, generator=g, dtype=torch.float64), dim=-1)
+    v = torch.randn(1, T, H, dk, generator=g, dtype=torch.float64)
+    lam_h = math.log(2) / torch.tensor([16.0, 1024.0, 65536.0, 1048576.0], dtype=torch.float64)
+    lam = lam_h[None, None, :, None] * F.softplus(torch.randn(1, T, H, dk, generator=g, dtype=torch.float64) * 0.5) / math.log(2)
+    beta = torch.sigmoid(torch.randn(1, T, H, generator=g, dtype=torch.float64))
+    dp = torch.arange(1, T + 1)[None]
+    ref, _ = R.kda_chunked(q, k, v, lam, beta, dp, chunk=chunk)
+    orig_mm, orig_scan = R._mm, R._scan_terms
+
+    def scan(O_intra, Q_eff, M, N, S):
+        prev = []
+        for Mc, Nc in zip(M.unbind(1), N.unbind(1)):
+            prev.append(S)
+            S = torch.baddbmm(Nc.flatten(0, 1), Mc.flatten(0, 1), S.flatten(0, 1)).view_as(S).to(state_dtype).to(Mc.dtype)
+        O = O_intra + R._mm(Q_eff, torch.stack(prev, 1))
+        return O.transpose(2, 3).flatten(1, 2), S
+    R._mm = lambda a, b: (a.to(mm_dtype).float() @ b.to(mm_dtype).float()).to(a.dtype)
+    R._scan_terms = scan
+    try:
+        o, _ = R.kda_chunked(*(t.float() for t in (q, k, v, lam, beta)), dp, chunk=chunk)
+    finally:
+        R._mm, R._scan_terms = orig_mm, orig_scan
+    return ((o[:, -1024:].double() - ref[:, -1024:]).pow(2).mean() / ref[:, -1024:].pow(2).mean()).sqrt().item()
+
+
+def test_16bit_matmuls_and_state_keep_kda_accurate():
+    """The GPU training path's precision (retention.py: fp16 matmul operands, fp32 log decay): measured 2026-12-05 at
+    4.9e-4 (fp16) and 4.0e-3 (bf16) relative RMS over 8k tokens, the same at every half-life up to 1M."""
+    fp16 = _emulated_16bit_kda(torch.float16, torch.float16)
+    bf16 = _emulated_16bit_kda(torch.bfloat16, torch.bfloat16)
+    assert fp16 < 1e-3, fp16
+    assert bf16 < 1e-2, bf16
+
+
+def test_fast_kda_paths_are_on_by_default_and_cuda_only():
+    from budgie2 import gated_delta_manual, kda_manual, retention
+    flags = ("BUDGIE2_BRANCH_MANUAL", "BUDGIE2_BRANCH_MM", "BUDGIE2_BRANCH_INV", "BUDGIE2_BRANCH_SCAN", "BUDGIE2_BRANCH_FUSED")
+    import os
+    if not any(f in os.environ for f in flags):
+        assert retention.CHUNK_MANUAL and retention.CHUNK_MM_DTYPE == torch.float16
+        assert gated_delta_manual.INVERSE and gated_delta_manual.SCAN_TRITON and gated_delta_manual.FUSED
+    x = torch.zeros(2, 2)
+    assert retention._mm(x, x).dtype == torch.float32                   # CPU: no 16-bit operands
+    assert not kda_manual._fused_usable(x)                              # CPU: the fused kernels are never loaded
+
+
+_DECODE_KERNEL_SCRIPT = r'''
+import math, sys, torch
+import torch.nn.functional as F
+sys.path.insert(0, sys.argv[1])
+import conftest  # noqa: loads budgie2
+from budgie2 import kda_decode
+from budgie2.kda import load_state, store_state
+from budgie2.retention import KDA_LAM_MAX, kda_reference
+from test_model import tiny_model, tokens
+assert kda_decode.INTERPRET and kda_decode.usable(torch.zeros(1), 16, 16)
+
+# one step against the fp64 reference, a document start in one row, fp32 and fp16 (scaled) state
+g = torch.Generator().manual_seed(0)
+B, H, dk = 3, 2, 16
+S0 = torch.randn(B, H, dk, dk, generator=g, dtype=torch.float64) * torch.logspace(-3, 1, dk, dtype=torch.float64)[:, None]
+q = F.normalize(torch.randn(B, H, dk, generator=g, dtype=torch.float64), dim=-1)
+k = F.normalize(torch.randn(B, H, dk, generator=g, dtype=torch.float64), dim=-1)
+v = torch.randn(B, H, dk, generator=g, dtype=torch.float64)
+lam = torch.rand(B, H, dk, generator=g, dtype=torch.float64).clamp(max=KDA_LAM_MAX)
+beta = torch.rand(B, H, generator=g, dtype=torch.float64)
+reset = torch.tensor([False, True, False])
+dp = torch.where(reset, 1, 5)[:, None]
+o_ref, S_ref = kda_reference(q[:, None], k[:, None], v[:, None], lam[:, None], beta[:, None], dp, S0)
+for dtype, tol in (("float32", 1e-5), ("float16", 2e-3)):
+    S, scale = store_state(S0.float(), dtype)
+    S, scale = S.contiguous().clone(), None if scale is None else scale.contiguous().clone()
+    o = kda_decode.step(S, scale, q, k, v, lam, beta, reset)
+    rel = lambda a, b: ((a.double() - b).abs().max() / b.abs().max()).item()
+    assert rel(o, o_ref[:, 0]) < tol, (dtype, rel(o, o_ref[:, 0]))
+    assert rel(load_state((S, scale)), S_ref) < tol, (dtype, rel(load_state((S, scale)), S_ref))
+
+# the whole model: decoding with the kernel against the eager path, both state dtypes
+for dtype, tol in (("float32", 1e-4), ("float16", 2e-2)):
+    ids = tokens(2, 30, bos_at=(17,))
+    runs, calls, step = [], [0], kda_decode.step
+    def counted(*a):
+        calls[0] += 1
+        return step(*a)
+    kda_decode.step = counted
+    for on in (True, False):
+        kda_decode.ENABLED = on
+        model = tiny_model(kda_state_dtype=dtype, kda_head_dim=16)      # the kernel needs power-of-2 dims >= 16
+        with torch.no_grad():
+            out = model(ids[:, :6], use_cache=True)
+            cache, parts = out.past_key_values, [out.logits]
+            for t in range(6, 30):
+                parts.append(model(ids[:, t:t + 1], past_key_values=cache, use_cache=True).logits)
+        runs.append(torch.cat(parts, 1))
+    kda_decode.step = step
+    assert calls[0] == 24 * 10, calls                                   # 24 steps x 10 KDA layers, every one fused
+    d = (runs[0] - runs[1]).abs().max().item()
+    assert d < tol, (dtype, d)
+    print(dtype, "max |d logp|", d)
+print("OK")
+'''
+
+
+def test_decode_kernel_matches_the_reference_and_the_eager_path(tmp_path):
+    """kda_decode's Triton kernel, run on the CPU through Triton's interpreter (TRITON_INTERPRET=1, set before Triton is
+    imported, hence a subprocess): one step against kda_reference in fp64 (with a document start, fp32 and fp16 state),
+    and whole-model cached decoding against the eager path."""
+    import os
+    import pathlib
+    import subprocess
+    import sys
+    pytest.importorskip("triton")
+    script = tmp_path / "decode_kernel.py"
+    script.write_text(_DECODE_KERNEL_SCRIPT)
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
+    here = str(pathlib.Path(__file__).resolve().parent)
+    res = subprocess.run([sys.executable, str(script), here], env=env, capture_output=True, text=True, timeout=900)
+    assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-3000:]
+    print(res.stdout)

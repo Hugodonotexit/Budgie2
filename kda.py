@@ -26,7 +26,8 @@ from torch import nn
 from .cache import Q_CONV
 from .configuration_budgie2 import Budgie2Config
 from .convolution import CausalConv
-from .retention import _recurrence
+from . import kda_decode
+from .retention import KDA_LAM_MAX, _recurrence
 
 
 def kda_half_lives(config: Budgie2Config, ordinal: int):
@@ -97,6 +98,20 @@ class KDAMixer(nn.Module):
             self._half_life_on[device] = torch.tensor(self._half_life, dtype=torch.float32, device=device)
         return self._half_life_on[device]
 
+    def _decode_state(self, cache, B, device):
+        """The cached state as kda_decode.step updates it in place: (S, scale), contiguous, in the cache's storage
+        dtype (zeros if this layer has none yet)."""
+        H, dk = self.heads, self.head_dim
+        st = cache.kda_state.get(self.layer_idx)
+        if st is None:
+            st = store_state(torch.zeros(B, H, dk, dk, device=device), self.state_dtype)
+        S, scale = st
+        if self.state_dtype == "float32" and S.dtype != torch.float32:
+            S = S.float()
+        S, scale = S.contiguous(), (None if scale is None else scale.float().contiguous())
+        cache.kda_state[self.layer_idx] = (S, scale)
+        return S, scale
+
     def forward(self, x, cache, doc_pos, token_mask=None, sample_pos=None):
         """x [B, T, d] normed; doc_pos [B, T] (retention.document_positions: the state restarts where it is 1, padding
         is 0); sample_pos: document masking for the conv (documents.py)."""
@@ -104,8 +119,10 @@ class KDAMixer(nn.Module):
         H, dk = self.heads, self.head_dim
         u = self.conv(x, cache, token_mask, sample_pos)
         q, k, v = (p(u).view(B, T, H, dk) for p in (self.q_proj, self.k_proj, self.v_proj))
+        # One token with a cache: the fused decode kernel (kda_decode.py) updates the stored state in place
+        fast = cache is not None and T == 1 and token_mask is None and kda_decode.usable(x, dk, dk)
         S_init = None
-        if cache is not None and self.layer_idx in cache.kda_state:
+        if cache is not None and self.layer_idx in cache.kda_state and not fast:
             S_init = load_state(cache.kda_state[self.layer_idx])
         with torch.autocast(device_type=x.device.type, enabled=False):
             from .retention import CHUNK_MANUAL
@@ -124,11 +141,16 @@ class KDAMixer(nn.Module):
             else:
                 lam = lam_h.to(hi)[:, None] * F.softplus(xh[..., None] + aup.to(hi)) / math.log(2)
             beta = torch.sigmoid(self.b_proj(u).to(hi))
-            o, S = _recurrence(q, k, v, lam, beta, doc_pos, S_init, self.chunk, False, raw)
+            if fast:
+                S, scale = self._decode_state(cache, B, x.device)
+                o = kda_decode.step(S, scale, q[:, 0], k[:, 0], v[:, 0], lam[:, 0].clamp(max=KDA_LAM_MAX), beta[:, 0],
+                                    doc_pos[:, 0] <= 1)[:, None].to(hi)
+            else:
+                o, S = _recurrence(q, k, v, lam, beta, doc_pos, S_init, self.chunk, False, raw)
             y = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + self.eps) * self.gain.to(o.dtype)
         if self.head_gate is not None:
             y = y * torch.sigmoid(self.head_gate(u).to(y.dtype))[..., None]
-        if cache is not None:
+        if cache is not None and not fast:
             cache.kda_state[self.layer_idx] = store_state(S.detach(), self.state_dtype)
         out = self.o_proj(y.reshape(B, T, H * dk).to(self.o_proj.weight.dtype))
         return self.g.to(y.dtype) * out.to(y.dtype)

@@ -30,6 +30,7 @@ Budgie 1 keeps training in its own repository; nothing here touches it.
 | Long exact layer | MQA, window 131,072 at dilation 4 (reach 512k, the whole context), 1 KV head | replaced the MLA first proposed: 256 B per token, a quarter of an MLA latent's cache, and exact recall of single tokens at long range; the window was 262,144 (reach 1M) until the context was cut |
 | Positions | partial RoPE (32 dims) on CSA / HCA / MQA, YaRN x8 from 64k to 512k on those only | NoPE long layers would make YaRN a no-op; SWA's full RoPE never needs stretching |
 | KV sharing | blocks 2, 4, ... read the MQA K/V and CSA entries of the block before | halves the long-range cache; Budgie 1's mechanism |
+| KDA arithmetic | fp16 matmul operands, fp32 log decay / solve / state / accumulators (on by default on GPU) | 16-bit decay factors round to 1 for long half-lives; the rest in fp16 costs ~5e-4 (CPU emulation) and runs on tensor cores |
 | KDA cache state | fp16 + one fp32 scale per (head, key row) | 7.5e-4 relative RMS output error after 64k decoded tokens (tests/test_kda.py); halves the fixed cache |
 | n-grams | Engram-style: 2-4-grams, 8 hash heads, 94 M tables, gated reads at layers 0, 20, 60 | replaces Budgie 1's input-only n-grams; sized so the total lands at ~2.2 B |
 | Indexer loss | DeepSeek-V3.2's KL to the detached attention mass over the selected entries, detached inputs | the V4 text available did not give the loss; this keeps the indexer from steering the trunk |
@@ -69,9 +70,11 @@ In rough order of need:
 2. **A GPU path for CSA / HCA.** The PyTorch reference scores every entry and masks, O(T^2 / m) per layer; long-context
    training needs a gathered top-k attention (or FlexAttention with a selection block mask) and a fused lightning
    indexer.
-3. **GPU validation.** `tests/test_kernels.py`, the fused KDA kernels at 24 heads, memory and speed of a real step,
-   once a card is free.
+3. **GPU validation.** The fast KDA path is on by default but has only been checked by CPU emulation: run
+   `fused/kda/test_fused.py`, `tests/test_kernels.py`, `tests/test_state_scan.py` and the decode kernel on a GPU at
+   Budgie 2's shapes (24 heads), then memory and speed of a real step, once a card is free.
 4. **Indexer warm-up schedule.** `csa_dense=True` exists; when to switch it off is a training decision.
-5. **Decoding speed.** Eager only; Budgie 1's CUDA-graph decoder would need porting to the new cache.
+5. **Decoding speed.** The KDA state update is one fused Triton kernel (`kda_decode.py`, untimed); the rest is eager,
+   and Budgie 1's CUDA-graph decoder would need porting to the new cache.
 6. **Padded batches** in CSA / HCA (block alignment per row), long-sequence training mode (activation offload, chunked
    layers), the vision tower's integration with the new trunk.

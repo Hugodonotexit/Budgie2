@@ -2,11 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- `kda_decode.py`: one decoding step of KDA as a single Triton kernel (state read and written once, fp32 in registers,
+  fp16 + scale or fp32 storage); tested through Triton's CPU interpreter.
+
 ### Changed
 
 - Context 512k instead of 1M (`max_position_embeddings` 524,288, tokenizer `model_max_length` too); the MQA window is
   131,072 at dilation 4 (reach 512k), was 262,144 (reach 1M). YaRN x8 now means 64k -> 512k. Cache per token is
   unchanged (1,780 B); one 512k-token sequence needs 0.97 GiB.
+- KDA's fast GPU path is on by default for CUDA inputs (hand-written backward, fused fp16 chunk kernels, fp16
+  tensor-core matmuls, Triton state scan), with fallbacks when a kernel cannot build; the log decay, solve, carried
+  state and accumulators stay fp32. CPU emulation: ~5e-4 relative output error. Not yet run on a GPU.
 - SWA: window 1,024 undilated instead of 256 at dilation 4. Same reach and cache (a 1k-token ring), every recent token
   a separate key; ~2% more forward FLOPs.
 

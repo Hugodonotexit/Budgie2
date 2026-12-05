@@ -30,12 +30,12 @@ if False:   # never runs: transformers copies only `from .x import` modules next
 
 # BUDGIE2_BRANCH_INV=1: compute (I + A)^{-1} once by one triangular solve against I and use matmuls for X and for the
 # backward's dR (instead of a solve with 256 right-hand sides in each pass); saves the [.., L, L] inverse for backward.
-INVERSE = os.environ.get("BUDGIE2_BRANCH_INV", "0") == "1"
-SCAN_TRITON = os.environ.get("BUDGIE2_BRANCH_SCAN", "") == "triton"
+INVERSE = os.environ.get("BUDGIE2_BRANCH_INV", "1") == "1"
+SCAN_TRITON = os.environ.get("BUDGIE2_BRANCH_SCAN", "triton") == "triton"
 # BUDGIE2_BRANCH_FUSED=1 (2026-12-04, gdn_v100 step 4): full 128-token chunks of 128-dim fp16 heads through the fused CUDA
 # kernels (gdn_v100/fused: per-(chunk, head) WMMA kernels, build/gdn_fused.so, fp64-checked below the error of this
 # path); anything else (remainder chunk, other shapes / dtypes, unaligned views, CPU) stays on GatedDeltaChunks.
-FUSED = os.environ.get("BUDGIE2_BRANCH_FUSED", "0") == "1"
+FUSED = os.environ.get("BUDGIE2_BRANCH_FUSED", "1") == "1"   # on by default (retention.py)
 _fused_mod = None
 
 
@@ -50,6 +50,19 @@ def _fused():
         spec.loader.exec_module(_fused_mod)
         _fused_mod.load()
     return _fused_mod
+
+
+def _loadable():
+    """The fused library loads (built on first use); a failed build warns once and turns FUSED off."""
+    global FUSED
+    try:
+        _fused()
+        return True
+    except Exception as e:
+        import warnings
+        warnings.warn(f"budgie2: fused Gated DeltaNet kernels unusable ({type(e).__name__}: {e}); using the hand-written path")
+        FUSED = False
+        return False
 
 
 def _fused_ok(q, k, v, dp, lam, beta):
@@ -108,9 +121,15 @@ def _M_Qeff(p, Uv, W):
 def _scan(M, N, S0, reverse):
     """states[:, c] = S before chunk c; S = M_c S + N_c (reverse: chunks backwards and M_c^T). Returns (states, S).
     BUDGIE2_BRANCH_SCAN=triton: one Triton kernel (state_scan.py) instead of n batched matmuls."""
+    global SCAN_TRITON
     if SCAN_TRITON and M.is_cuda:
-        from . import state_scan
-        return state_scan.state_scan(M, N, S0, reverse=reverse, transpose=reverse)
+        try:
+            from . import state_scan
+            return state_scan.state_scan(M, N, S0, reverse=reverse, transpose=reverse)
+        except Exception as e:        # no usable Triton: the batched-matmul loop below, once and for all
+            import warnings
+            warnings.warn(f"budgie2: Triton state scan unusable ({type(e).__name__}: {e}); using the PyTorch scan")
+            SCAN_TRITON = False
     n = M.shape[1]
     states = [None] * n
     S = S0
@@ -281,7 +300,7 @@ def gated_delta_chunked_raw(q, k, v, lam, beta, doc_pos, S_init=None, chunk=64, 
             args = (q[:, lo:hi].reshape(B, n, L, H, dk), k[:, lo:hi].reshape(B, n, L, H, dk),
                     v[:, lo:hi].reshape(B, n, L, H, dv), doc_pos[:, lo:hi].reshape(B, n, L),
                     lam[:, lo:hi].reshape(B, n, L, H), beta[:, lo:hi].reshape(B, n, L, H))
-            if FUSED and _fused_ok(*args):
+            if FUSED and _fused_ok(*args) and _loadable():
                 o, S = _fused().FusedChunks.apply(*args, S, eps)
             else:
                 o, S = GatedDeltaChunks.apply(*args, S, eps)

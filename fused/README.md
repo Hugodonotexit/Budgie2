@@ -21,7 +21,8 @@ e^(g_i − g_j) = e^(g_i − g_b) · e^(g_b − g_j). Both factors are ≤ 1, so
 ## Use
 
 ```bash
-BUDGIE2_BRANCH_MANUAL=1 BUDGIE2_BRANCH_FUSED=1 python <your trainer> ...   # plus BUDGIE2_BRANCH_MM=fp16, _INV=1, _SCAN=triton as Budgie 1 trained
+# Budgie 2: on by default for CUDA inputs (with BUDGIE2_BRANCH_MANUAL=1, _MM=fp16, _INV=1, _SCAN=triton); to turn off:
+BUDGIE2_BRANCH_FUSED=0 python <your trainer> ...
 ```
 
 The loaders read only this repository's own `fused/` copies, never Budgie 1's development copies next to it. The

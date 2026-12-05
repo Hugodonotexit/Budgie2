@@ -167,6 +167,21 @@ def _fused():
     return _fused_mod
 
 
+def _fused_usable(x):
+    """Whether the fused kernels may be tried for tensor x: BUDGIE2_BRANCH_FUSED on, x on CUDA, and the library loads
+    (it is built on first use; a failed build, e.g. no nvcc, warns once and turns the fused path off for the process)."""
+    if not (G.FUSED and x.is_cuda):
+        return False
+    try:
+        _fused()
+        return True
+    except Exception as e:
+        import warnings
+        warnings.warn(f"budgie2: fused KDA kernels unusable ({type(e).__name__}: {e}); using the hand-written path")
+        G.FUSED = False
+        return False
+
+
 _compiled = {}
 _PARTS = {"fwd_a": _fwd_a, "bwd_a": _bwd_a, "bwd_b": _bwd_b}
 
@@ -233,7 +248,7 @@ def kda_chunked_manual(q, k, v, lam, beta, doc_pos, S_init=None, chunk=64, eps=N
     dv = v.shape[-1]
     dt = torch.promote_types(q.dtype, torch.float32)
     if isinstance(lam, KDAGate):
-        if G.FUSED and eps is not None and chunk == 128 and T % chunk == 0 and _fused().gate_ok(lam.xh, lam.aup, lam.lam_h):
+        if eps is not None and chunk == 128 and T % chunk == 0 and _fused_usable(q) and _fused().gate_ok(lam.xh, lam.aup, lam.lam_h):
             n = T // chunk
             args = (q.reshape(B, n, chunk, H, dk), k.reshape(B, n, chunk, H, dk), v.reshape(B, n, chunk, H, dv),
                     doc_pos.reshape(B, n, chunk))
@@ -253,7 +268,7 @@ def kda_chunked_manual(q, k, v, lam, beta, doc_pos, S_init=None, chunk=64, eps=N
             args = (q[:, lo:hi].reshape(B, n, L, H, dk), k[:, lo:hi].reshape(B, n, L, H, dk),
                     v[:, lo:hi].reshape(B, n, L, H, dv), doc_pos[:, lo:hi].reshape(B, n, L),
                     lam[:, lo:hi].reshape(B, n, L, H, dk), beta[:, lo:hi].reshape(B, n, L, H))
-            if G.FUSED and eps is not None and _fused().ok(*args):    # BUDGIE2_BRANCH_FUSED: full chunks of fp16 heads
+            if eps is not None and _fused_usable(q) and _fused().ok(*args):    # BUDGIE2_BRANCH_FUSED: full chunks of fp16 heads
                 PATHS['fused'] = PATHS.get('fused', 0) + 1
                 o, S = _fused().FusedKDAChunks.apply(*args, S, eps)
             else:

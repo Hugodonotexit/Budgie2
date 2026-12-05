@@ -54,9 +54,31 @@ starts at its head's half-life; `b_proj`'s bias at zero (beta ~0.5); `gain` at 1
 The recurrence is computed `kda_chunk` = 128 tokens at a time (`retention.kda_chunked`; `retention.kda_reference` is
 the token-by-token fp64 oracle). Within a chunk the decay factors are formed relative to the chunk's middle token,
 which keeps them inside fp32's range; it also means later tokens of a chunk move the rounding (not the result) of
-earlier ones, so KDA is causal to ~1e-6 in fp32 rather than bit for bit. `BUDGIE2_BRANCH_MANUAL=1` uses the
-hand-written backward (`kda_manual.py`), `BUDGIE2_BRANCH_FUSED=1` the fused CUDA kernels in `fused/kda` (128-dim
-heads, 128-token chunks, fp16; built on first use from the repository's own copy).
+earlier ones, so KDA is causal to ~1e-6 in fp32 rather than bit for bit.
+
+**Precision and speed on a GPU.** For CUDA inputs without a cache the fast path is on by default (each switch is an
+environment variable, `=0` / `=""` to turn it off; the CPU and cached decoding always take the plain fp32 path):
+
+| Switch (default) | Effect |
+|---|---|
+| `BUDGIE2_BRANCH_MANUAL=1` | hand-written backward (`kda_manual.py`): the raw projections go in, only they are kept for backward |
+| `BUDGIE2_BRANCH_FUSED=1` | fused CUDA chunk kernels (`fused/kda`) for full 128-token chunks of fp16 128-dim heads; built on first use, a failed build warns and falls back |
+| `BUDGIE2_BRANCH_MM=fp16` | chunk matmuls with fp16 operands and fp32 accumulation (tensor cores); `bf16` or `""` also possible |
+| `BUDGIE2_BRANCH_INV=1` | (I + A)^-1 once per chunk, then matmuls |
+| `BUDGIE2_BRANCH_SCAN=triton` | the chunk-to-chunk state recurrence as one Triton kernel (`state_scan.py`); falls back without Triton |
+
+Not everything can be 16-bit. A per-token decay of a long half-life is 1 - 7e-7 at 1M tokens, which fp16 and bf16
+round to exactly 1 (every head above a few thousand tokens would stop forgetting), so the cumulative log decay and its
+exp stay fp32, as do the triangular solve, the carried state and every accumulator: under 1% of the work, since the
+matmuls grow with the chunk length squared. The rest in fp16 costs ~5e-4 relative RMS output error (bf16 ~4e-3),
+the same at every half-life (`tests/test_kda.py`, an emulation on the CPU; the fused kernels measured <= 7.5e-4 against
+fp64 on Budgie 1's shapes). Not yet run on a GPU with Budgie 2's 24 heads.
+
+**Decoding kernel.** A single token with a cache goes through `kda_decode.py`: one Triton program per (sequence, head)
+loads the stored state (fp16 + row scales, or fp32), restarts it at a document start, decays, updates and reads it in
+fp32 in registers, and stores it back in place, so the state is read once and written once per token
+(`BUDGIE2_KDA_DECODE_KERNEL=0` turns it off). Tested on the CPU through Triton's interpreter against the fp64 reference
+and the eager path; not yet timed on a GPU.
 
 **Cached state.** A decoding cache stores S as `kda_state_dtype`: `float16` (default), S / scale in fp16 with one fp32
 scale per (head, key row) chosen so the row's largest entry is 2^14, or `float32`. The arithmetic is fp32 either way.
@@ -153,7 +175,7 @@ id; KDA's state restarts there; RoPE positions restart at 0. Without a cache or 
 `(window - 1) * dilation` K/V; CSA / HCA owners every entry (and index key), the last `window - 1` tokens and the
 per-token features of the unfinished block (plus the last complete one, for the overlap); KDA layers their state
 (`kda_state`). Plus the last 3 ids (Engram) and each sequence's position in its document (KDA). It cannot be cropped.
-Decoding is eager; Budgie 1's CUDA-graph decoder was not ported.
+Decoding is eager apart from the KDA state update (`kda_decode.py`); Budgie 1's CUDA-graph decoder was not ported.
 
 At 512k tokens (the context) one sequence needs 0.97 GiB: per token past the SWA windows MQA 1,280 B (5 owners x (64 + 64) x 2 B),
 CSA 480 B (5 owners x (128 + 64) x 2 B / 4), HCA 20 B (10 x 128 x 2 B / 128) = 1,780 B, plus the SWA rings (~63 MB)

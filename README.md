@@ -9,8 +9,9 @@ tokenizer and chat template in Hugging Face format: no weights, training code or
 
 > Status (2026-12-05): new repository, forked from Budgie 1 (`hsa-transformers/budgie` at `ea574c7`). The model code
 > and CPU tests work; nothing has been trained, and the trainer is not wired to it yet. The compressed layers run a
-> plain PyTorch reference implementation (no fused GPU kernel), and decoding is eager (Budgie 1's CUDA-graph decoder is
-> not ported). Budgie 1 is unaffected and keeps training from its own repository.
+> plain PyTorch reference implementation (no fused GPU kernel), and decoding is eager apart from a fused KDA state
+> update (Budgie 1's CUDA-graph decoder is not ported). The GPU paths (fp16 KDA kernels, the decode kernel) are on by
+> default but not yet run on a GPU with Budgie 2's shapes. Budgie 1 is unaffected and keeps training from its own repository.
 
 ## The model
 
@@ -77,8 +78,9 @@ separately. Some fused paths are on by default whenever they can run, each with 
 the attention sink's rescaling as one Triton kernel each way (`sink_fused.py`, `BUDGIE2_SINK_FUSED=0`), document-masked
 convolutions through causal-conv1d's `seq_idx` (`BUDGIE2_DOC_CONV_KERNEL=0`), and two patches to Liger's fused linear
 cross entropy that remove GPU-host syncs and redundant copies with bitwise-equal results (`BUDGIE2_FLCE_NOSYNC=0`,
-`BUDGIE2_FLCE_LEAN=0`). KDA has its own backward paths and switches (`BUDGIE2_BRANCH_*`, see `kda.py` and `kda_manual.py`); all are off by
-default.
+`BUDGIE2_FLCE_LEAN=0`). KDA's GPU training path is **on by default** for CUDA inputs: hand-written backward, fused fp16 chunk kernels, fp16
+tensor-core matmuls, a Triton state scan (`BUDGIE2_BRANCH_*=0` each turns one off), and a fused Triton decode step
+(`BUDGIE2_KDA_DECODE_KERNEL=0`); see [docs/architecture.md](docs/architecture.md#kda) for what stays fp32 and why.
 
 Liger kernels the architecture has no use for (SwiGLU / GeGLU, LayerNorm, modulated RMSNorm, multi-token attention, softmax,
 sparsemax, mHC, the int2 x int8 matmul) are not used. `tests/test_kernels.py` (needs a CUDA GPU) compares the Liger and
@@ -210,7 +212,8 @@ save / load. `tests/test_compressed.py`: CSA and HCA against a per-query float64
 window, sink, top-k selection, partial RoPE with YaRN and the inverse rotation), the indexer loss reaching only the
 indexer, the dense switch, invariance to shifting every position. `tests/test_kda.py`: the KDA recurrence against its
 fp64 reference, the layer against a reference built from its projections, the half-life grid, and the fp16 + scale
-state (round trip; 7.5e-4 relative RMS output error after 64k decoded tokens). `tests/test_documents.py`: packed
+state (round trip; 7.5e-4 relative RMS output error after 64k decoded tokens), the GPU path's 16-bit precision by
+emulation, and the Triton decode kernel through Triton's CPU interpreter. `tests/test_documents.py`: packed
 documents give the outputs and gradients of each document alone. Also the vision tests, `tests/test_branch_manual.py`
 (KDA's hand-written backward), `tests/test_repo.py` (config.json, tokenizer, chat template, the size report), and
 GPU-only tests (`test_kernels.py`, `test_state_scan.py`) that are skipped without a GPU.
@@ -222,7 +225,7 @@ GPU-only tests (`test_kernels.py`, `test_state_scan.py`) that are skipped withou
 | `configuration_budgie2.py` | `Budgie2Config`: mixer kinds, block pattern, KV sharing, KDA / Engram / indexer settings, validation |
 | `modeling_budgie2.py` | `Budgie2Model`, `Budgie2ForCausalLM`, Auto registration |
 | `decoder.py` | one layer: mixer + FFN |
-| `kda.py`, `retention.py`, `kda_manual.py`, `gated_delta_manual.py`, `state_scan.py`, `fused/` | KDA: the layer, the recurrence (references, chunked forms, hand-written backward, Triton scan, fused CUDA kernels) |
+| `kda.py`, `retention.py`, `kda_manual.py`, `gated_delta_manual.py`, `state_scan.py`, `kda_decode.py`, `fused/` | KDA: the layer, the recurrence (references, chunked forms, hand-written backward, Triton scan, Triton decode step, fused CUDA kernels) |
 | `attention.py`, `patterns.py`, `sdpa.py`, `sink_fused.py` | SWA / MQA, windowed and dilated patterns, attention with sinks |
 | `compressed.py` | CSA / HCA |
 | `engram.py`, `embeddings.py`, `head.py` | Engram memory, adaptive input, adaptive-softmax head |
