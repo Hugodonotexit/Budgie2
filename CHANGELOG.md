@@ -7,6 +7,8 @@
 - Context 512k instead of 1M (`max_position_embeddings` 524,288, tokenizer `model_max_length` too); the MQA window is
   131,072 at dilation 4 (reach 512k), was 262,144 (reach 1M). YaRN x8 now means 64k -> 512k. Cache per token is
   unchanged (1,780 B); one 512k-token sequence needs 0.97 GiB.
+- SWA: window 1,024 undilated instead of 256 at dilation 4. Same reach and cache (a 1k-token ring), every recent token
+  a separate key; ~2% more forward FLOPs.
 
 ## 0.1.0 (2026-12-05)
 

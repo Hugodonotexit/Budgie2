@@ -22,7 +22,7 @@ with RMSNorm and an fp32 residual stream (`fp32_residual`). The mixer is the kin
 | Kind | Mixer | Window / compression | Heads (q / kv x dim) | RoPE dims | YaRN | Conv |
 |---|---|---|---|---|---|---|
 | `KDA` | `kda` | state, no window | 24 x 128 (state 128 x 128) | none | - | 4 |
-| `SWA` | `attention` | window 256, dilation 4: sees 1,021 tokens back | 24 / 12 x 64 | 64 (all) | no | 4 |
+| `SWA` | `attention` | window 1,024, dilation 1: every one of the last 1,024 tokens | 24 / 12 x 64 | 64 (all) | no | 4 |
 | `CSA` | `csa` | 4:1 with overlap, top 512 entries + 128 tokens | 24 x 128 / 1 shared entry of 128 | 32 | yes | 4 |
 | `HCA` | `hca` | 128:1, all entries + 128 tokens | 24 x 128 / 1 shared entry of 128 | 32 | yes | 4 |
 | `MQA` | `attention` | window 131,072, dilation 4: reach 512k (the context) | 24 / 1 x 64 | 32 | yes | 4 |

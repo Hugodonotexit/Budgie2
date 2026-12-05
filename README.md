@@ -20,7 +20,7 @@ tokenizer and chat template in Hugging Face format: no weights, training code or
 | Kind | Layers | What it is | Heads | Cache per sequence |
 |---|---|---|---|---|
 | KDA | 50 | Kimi Delta Attention: a delta-rule linear-attention state per head, decayed per key channel | 24 x 128 | fixed: state (fp16 + per-row scale) |
-| SWA | 20 | sliding window 256 at dilation 4 (sees 1,021 tokens back), full RoPE | 24 q / 12 KV x 64 | ring of 1,021 tokens |
+| SWA | 20 | sliding window 1,024, undilated (every recent token exactly), full RoPE | 24 q / 12 KV x 64 | ring of 1,023 tokens |
 | CSA | 10 | compressed sparse: 4 tokens pooled (over an overlapping 8) into one 128-dim K = V entry; a lightning indexer picks the top 512 entries per query; plus the last 128 tokens and a sink | 24 x 128 q, 1 shared entry | 1 entry + 1 index key per 4 tokens |
 | HCA | 10 | heavily compressed: 128 tokens pooled into one entry, every entry attended; plus the last 128 tokens and a sink | 24 x 128 q, 1 shared entry | 1 entry per 128 tokens |
 | MQA | 10 | window 131,072 at dilation 4 (reach 512k, the whole context), one KV head | 24 q / 1 KV x 64 | K + V per token |
@@ -38,7 +38,7 @@ dims), and those are the dims `rope_extension` (YaRN) stretches; SWA's full RoPE
 |---|---|
 | parameters | FFN 922 M, KDA 806 M, SWA 118 M, CSA 90 M, HCA 82 M, MQA 40 M, Engram 106 M, embedding + head 36 M: **2.20 B** |
 | decoding cache | **1,780 B per token** past the SWA windows (MQA 1,280, CSA 480, HCA 20) + ~42 MiB fixed: 0.15 GiB at 32k, 0.32 GiB at 128k, **0.97 GiB at 512k** (Budgie 1: 1.37 and 2.94 GiB at 32k and 128k) |
-| forward FLOPs / token | ~4.6 G at 4k, 5.5 G at 32k, 8.7 G at 128k, 13 G at 512k |
+| forward FLOPs / token | ~4.7 G at 4k, 5.6 G at 32k, 8.8 G at 128k, 13.5 G at 512k |
 
 ## Install
 

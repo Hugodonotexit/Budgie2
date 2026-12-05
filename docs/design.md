@@ -24,7 +24,7 @@ Budgie 1 keeps training in its own repository; nothing here touches it.
 | FFN | [1600] x 3 after every layer | the same 1.25x per hidden layer as Budgie 1; parameter-equivalent to a ~2.8x plain FFN, inside the usual 2.75-4x range |
 | KDA | 24 heads x 128, gate rank 64 | Budgie 1's KDA math; 128-dim heads and 128-token chunks are what the fused kernels need |
 | KDA half-lives | one grid over all 50 KDA layers, 16 tokens to 1M | as a main mixer (not a branch beside local attention) KDA needs short memory too; Budgie 1's branch started at 1k |
-| SWA | window 256, dilation 4, 12 KV heads, full RoPE | sees 1,021 tokens back for 256 keys per query; the local mechanism next to KDA |
+| SWA | window 1,024, undilated, 12 KV heads, full RoPE | the exact local mechanism next to KDA. Was window 256 at dilation 4 (same 1k reach) until 2026-12-05: a query never saw the 3 tokens before it as separate keys, only blended by the K/V conv. Undilated costs the same cache (a decoder keeps every token in reach either way) and ~2% more FLOPs |
 | Sparse + compressed | DeepSeek-V4's CSA (4:1, top 512) and HCA (128:1) | chosen over an NSA-style compressed + selected layer (Budgie 1's `sparse_global`) because V4's shared K = V entry and learned indexer cut both cache and selection cost |
 | Context | 512k (`max_position_embeddings` 524,288) | 2026-12-05: cut from 1M, which is rarely needed; the 1M design cost 1.84 GiB of cache per sequence, 512k costs 0.97 |
 | Long exact layer | MQA, window 131,072 at dilation 4 (reach 512k, the whole context), 1 KV head | replaced the MLA first proposed: 256 B per token, a quarter of an MLA latent's cache, and exact recall of single tokens at long range; the window was 262,144 (reach 1M) until the context was cut |

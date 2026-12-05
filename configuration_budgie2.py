@@ -5,7 +5,7 @@ FFN; the model is `num_blocks` (10) such blocks. Every layer kind is an entry of
 
     KDA  Kimi Delta Attention (kda.py): a linear-attention layer with a fixed-size state per head, decayed per key
          channel and written with the delta rule. No positions (the decay supplies recency), no KV cache.
-    SWA  sliding-window attention (attention.py): window 256 at dilation 4 (sees 1,021 tokens back), full RoPE,
+    SWA  sliding-window attention (attention.py): window 1,024, undilated (every one of the last 1,024 tokens), full RoPE,
          grouped-query (24 query heads of 64, 12 KV heads).
     CSA  compressed sparse attention (compressed.py, after DeepSeek-V4): every 4 tokens are pooled (over an
          overlapping 8-token span) into one 128-dim entry that is both key and value; a lightning indexer picks
@@ -33,7 +33,7 @@ MIXERS = ("kda", "attention", "csa", "hca")
 #   kda:       nothing; KDA's settings are the kda_* fields of the config (one KDA shape for the whole model).
 DEFAULT_MIXER_TYPES = {
     "KDA": {"mixer": "kda"},
-    "SWA": {"mixer": "attention", "window": 256, "dilation": 4, "kv_heads": 12, "head_dim": 64, "rope_dims": 64,
+    "SWA": {"mixer": "attention", "window": 1024, "dilation": 1, "kv_heads": 12, "head_dim": 64, "rope_dims": 64,
             "extend": False, "conv": 4},
     "CSA": {"mixer": "csa", "head_dim": 128, "compress": 4, "overlap": True, "top_k": 512, "window": 128,
             "index_heads": 8, "index_dim": 64, "rope_dims": 32, "extend": True, "conv": 4},
