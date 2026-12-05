@@ -35,7 +35,7 @@ With the fused kernels on (kernels.py), the rotary runs on Liger's RoPE kernel a
 attention on xformers: every window (or image) laid end to end with no padding, one call with a block-diagonal mask.
 
 The pixel shuffle then concatenates each 2 x 2 square of neighbouring patch outputs into one vector, and the
-projector LayerNorm -> Linear -> GELU -> Linear maps those to hidden_size. BudgieModel puts the result in place of the
+projector LayerNorm -> Linear -> GELU -> Linear maps those to hidden_size. Budgie2Model puts the result in place of the
 <|image|> placeholders, in order.
 """
 
@@ -47,7 +47,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .activations import CenteredDSiLU
-from .configuration_budgie import BudgieConfig
+from .configuration_budgie2 import Budgie2Config
 from .convolution import causal_conv, causal_conv1d_fn
 from .kernels import block_attention, rope_packed, use, use_blocks
 from .norms import QKNorm, RMSNorm
@@ -117,7 +117,7 @@ class Layout:
         # kernels cost one read back to the host each (.tolist(), nonzero, a max), every one of them draining the GPU's
         # queue. spatial_shapes / keep on the host cost no read back at all; on the GPU, one each.
         device = torch.device(device)
-        self.dense_global = dense_global                # global layers: full attention whatever the size (see BudgieViT)
+        self.dense_global = dense_global                # global layers: full attention whatever the size (see Budgie2ViT)
         if torch.is_tensor(spatial_shapes):
             spatial_shapes = spatial_shapes.tolist()
         self.shapes = [tuple(int(n) for n in hw) for hw in spatial_shapes]
@@ -219,7 +219,7 @@ _conv2d_cpu = torch.compiler.disable(_conv2d)
 def _conv_block(x, weight, rows: bool):
     """x [n, H, W, C] (channels last), weight [m, C, k, k] (m filters per channel, k odd) -> [n, H, W, m, C]: filter
     set j convolves every channel, zero outside each image. One kernel call for all m filter sets (see
-    depthwise_conv2d). BudgieViT.compile_layers compiles it, so the copies around the kernel fuse."""
+    depthwise_conv2d). Budgie2ViT.compile_layers compiles it, so the copies around the kernel fuse."""
     n, H, W, C = x.shape
     m, k = weight.shape[0], weight.shape[-1]
     p = k // 2
@@ -240,7 +240,7 @@ def _conv_block(x, weight, rows: bool):
     return out
 
 
-# _conv_block, or its compiled form once BudgieViT.compile_layers has run (shared by every conv of every layer)
+# _conv_block, or its compiled form once Budgie2ViT.compile_layers has run (shared by every conv of every layer)
 _CONV_BLOCK = {"fn": _conv_block}
 
 
@@ -305,7 +305,7 @@ class DepthwiseConv2d(nn.Module):
 
 
 def patches_to_image(patches, h, w, patch, channels):
-    """[images, h*w, patch*patch*channels] row-major patches, each (y, x, channel) flattened (processing_budgie's
+    """[images, h*w, patch*patch*channels] row-major patches, each (y, x, channel) flattened (processing_budgie2's
     layout) -> the images [images, h*patch, w*patch, channels] (channels last)."""
     n = patches.shape[0]
     return (patches.reshape(n, h, w, patch, patch, channels).permute(0, 1, 3, 2, 4, 5)
@@ -605,7 +605,7 @@ class VisionAttention(nn.Module):
         self.pool_score = nn.Parameter(torch.zeros(self.heads, self.head_dim)) if is_global else None
 
     def project(self, xq, xkv, cos, sin):
-        """The per-patch part (no layout): projections, QK-norm, rotary. BudgieViT.compile_layers compiles it.
+        """The per-patch part (no layout): projections, QK-norm, rotary. Budgie2ViT.compile_layers compiles it.
         q, k and k_raw come out in v's dtype (under autocast the norms' fp32 weights would otherwise make them fp32)."""
         n = xq.shape[0]
         q = self.q_proj(xq).view(n, self.heads, self.head_dim)
@@ -620,7 +620,7 @@ class VisionAttention(nn.Module):
 
     def forward(self, x, cos, sin, layout, windowed=None):
         """-> the attention output before o_proj, [patches, heads * head_dim]. windowed = (order, cos, sin) (the
-        window_packing order and the angles in it; BudgieViT passes it when windowed_fused): Q, K and V are made
+        window_packing order and the angles in it; Budgie2ViT passes it when windowed_fused): Q, K and V are made
         directly in window order (the order folded into the convs' gather) and the output stays in it; VisionLayer
         puts it back with the inverse inside its compiled mid."""
         order = None
@@ -656,7 +656,7 @@ class VisionFeedForward(nn.Module):
         self.activations = nn.ModuleList([CenteredDSiLU() if i == hidden // 2 else nn.SiLU() for i in range(hidden)])
 
     def core(self, x, residual=None):
-        """The linear layers and activations (no layout), plus `residual` if given. BudgieViT.compile_layers compiles it."""
+        """The linear layers and activations (no layout), plus `residual` if given. Budgie2ViT.compile_layers compiles it."""
         for linear, activation in zip(self.layers[:-1], self.activations):
             x = activation(linear(x))
         x = self.layers[-1](x)
@@ -694,7 +694,7 @@ class VisionLayer(nn.Module):
         return self.ffn(h, layout, residual=x)
 
 
-class BudgieViT(nn.Module):
+class Budgie2ViT(nn.Module):
     """The vision tower: the patch embedding (a ConvStem, or a Linear when `stem` is None), num_hidden_layers
     VisionLayers (every global_every-th one global, the rest windowed), a final RMSNorm. Works on the packed patches
     of all images."""
@@ -793,12 +793,12 @@ def shuffle_index(shapes, s, device):
     return torch.cat(idx)
 
 
-class BudgieVision(nn.Module):
-    def __init__(self, config: BudgieConfig):
+class Budgie2Vision(nn.Module):
+    def __init__(self, config: Budgie2Config):
         super().__init__()
         v = config.vision_config
         self.shuffle = v["pixel_shuffle"]
-        self.tower = BudgieViT(v["tower"])
+        self.tower = Budgie2ViT(v["tower"])
         width = v["tower"]["hidden_size"] * self.shuffle**2
         self.proj_norm = nn.LayerNorm(width)
         self.fc1 = nn.Linear(width, config.hidden_size)
@@ -808,7 +808,7 @@ class BudgieVision(nn.Module):
         self.compute_dtype = None
 
     def compile(self, **kwargs):
-        """torch.compile the tower (BudgieViT.compile_layers) and the projector. Calling it again does nothing."""
+        """torch.compile the tower (Budgie2ViT.compile_layers) and the projector. Calling it again does nothing."""
         self.tower.compile_layers(**kwargs)
         if not getattr(self, "_compiled", False):
             self.project = torch.compile(self.project, **{"dynamic": True, **kwargs})
@@ -827,7 +827,7 @@ class BudgieVision(nn.Module):
         for (h, w), valid in zip(shapes, pixel_attention_mask.sum(1).tolist()):
             if h % s or w % s or h * w != valid:
                 raise ValueError(f"image patch grid {h} x {w} must be a multiple of pixel_shuffle {s} each way and match its "
-                                 f"{valid} unpadded patches (BudgieProcessor sizes images this way)")
+                                 f"{valid} unpadded patches (Budgie2Processor sizes images this way)")
         dt = self.compute_dtype
         with torch.autocast(pixel_values.device.type, dtype=dt or torch.float32, enabled=dt is not None):
             out = self.tower(pixel_values, pixel_attention_mask, spatial_shapes)

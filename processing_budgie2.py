@@ -1,4 +1,4 @@
-"""BudgieProcessor: text + images -> input_ids, attention_mask, pixel_values, pixel_attention_mask, spatial_shapes.
+"""Budgie2Processor: text + images -> input_ids, attention_mask, pixel_values, pixel_attention_mask, spatial_shapes.
 
 Text marks each image with one <|image|> (the chat template writes one per {"type": "image"} part). Each image is
 resized, keeping its aspect ratio, to whole 32 x 32 px tokens (patch 16 x pixel_shuffle 2) with between
@@ -10,7 +10,7 @@ screenshot stays at full resolution (60 x 34 tokens). Its <|image|> becomes
 and its pixels become rows*2 x cols*2 patches of 16 x 16 x 3 in [-1, 1], padded to the
 batch's largest image.
 
-    proc = BudgieProcessor.from_pretrained("path/to/checkpoint")
+    proc = Budgie2Processor.from_pretrained("path/to/checkpoint")
     text = proc.apply_chat_template([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Click Save."}]}],
                                     add_generation_prompt=True)
     inputs = proc(text, images=[screenshot], add_special_tokens=False)   # the template already starts with <bos>
@@ -25,7 +25,7 @@ import torch
 from PIL import Image
 from transformers import AutoTokenizer
 
-from .configuration_budgie import BudgieConfig
+from .configuration_budgie2 import Budgie2Config
 
 IMAGE, IMAGE_START, IMAGE_END, IMAGE_ROW = "<|image|>", "<|image_start|>", "<|image_end|>", "<|image_row|>"
 MAX_ASPECT = 200
@@ -77,8 +77,8 @@ def image_patches(image, rows, cols, patch=16, shuffle=2):
     return x.reshape(3, gh, patch, gw, patch).permute(1, 3, 2, 4, 0).reshape(gh * gw, patch * patch * 3)
 
 
-class BudgieProcessor:
-    def __init__(self, tokenizer, config: BudgieConfig):
+class Budgie2Processor:
+    def __init__(self, tokenizer, config: Budgie2Config):
         if not config.has_vision:
             raise ValueError("this config has no vision_config")
         self.tokenizer, self.config = tokenizer, config
@@ -92,7 +92,7 @@ class BudgieProcessor:
     @classmethod
     def from_pretrained(cls, path, tokenizer_path=None):
         """A checkpoint directory: config.json there, the tokenizer there or in its tokenizer/ subdirectory."""
-        config = BudgieConfig.from_pretrained(path)
+        config = Budgie2Config.from_pretrained(path)
         try:
             tok = AutoTokenizer.from_pretrained(tokenizer_path or path)
         except (OSError, ValueError):

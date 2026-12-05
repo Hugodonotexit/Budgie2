@@ -6,8 +6,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from budgie import vision
-from budgie.vision import Layout, global_attention, window_attention
+from budgie2 import vision
+from budgie2.vision import Layout, global_attention, window_attention
 
 SHAPES = torch.tensor([[6, 20], [4, 4], [6, 20], [17, 5], [3, 3]])
 

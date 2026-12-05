@@ -1,4 +1,4 @@
-"""state_scan.py (the Triton kernel for the branch's chunk-to-chunk state recurrence, BUDGIE_BRANCH_SCAN=triton)
+"""state_scan.py (the Triton kernel for the branch's chunk-to-chunk state recurrence, BUDGIE2_BRANCH_SCAN=triton)
 against a plain loop in fp64, forward and reverse, with and without the transpose. Needs CUDA and Triton; skipped
 without them. Also the manual Gated DeltaNet path with the Triton scan against the same path with the loop scan."""
 
@@ -24,7 +24,7 @@ def loop_scan(M, N, S0, reverse, transpose):
 @pytest.mark.parametrize("K, V", [(16, 16), (64, 32), (128, 128)])
 def test_state_scan_matches_a_loop(reverse, transpose, K, V):
     pytest.importorskip("triton")
-    from budgie.state_scan import state_scan
+    from budgie2.state_scan import state_scan
     g = torch.Generator().manual_seed(0)
     B, n, H = 2, 9, 3
     M = torch.randn(B, n, H, K, K, generator=g) * (0.1 / K ** 0.5) + 0.9 * torch.eye(K)
@@ -41,8 +41,8 @@ def test_manual_gated_delta_with_the_triton_scan(monkeypatch):
     pytest.importorskip("triton")
     from torch.nn import functional as F
 
-    from budgie import gated_delta_manual
-    from budgie.retention import document_positions
+    from budgie2 import gated_delta_manual
+    from budgie2.retention import document_positions
     g = torch.Generator().manual_seed(1)
     B, T, H, dk, dv = 1, 256, 2, 32, 32
     q, k = (F.normalize(torch.randn(B, T, H, dk, generator=g), dim=-1) for _ in range(2))

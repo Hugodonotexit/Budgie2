@@ -1,8 +1,8 @@
-"""Budgie. Importing this package registers BudgieConfig / BudgieModel / BudgieForCausalLM with the Auto classes."""
+"""Budgie. Importing this package registers Budgie2Config / Budgie2Model / Budgie2ForCausalLM with the Auto classes."""
 
-from .cache import BudgieCache
-from .configuration_budgie import DEFAULT_VISION_CONFIG, BudgieConfig
-from .modeling_budgie import BudgieForCausalLM, BudgieModel, BudgiePreTrainedModel
-from .processing_budgie import BudgieProcessor
+from .cache import Budgie2Cache
+from .configuration_budgie2 import DEFAULT_VISION_CONFIG, Budgie2Config
+from .modeling_budgie2 import Budgie2ForCausalLM, Budgie2Model, Budgie2PreTrainedModel
+from .processing_budgie2 import Budgie2Processor
 
-__all__ = ["BudgieConfig", "BudgieModel", "BudgieForCausalLM", "BudgiePreTrainedModel", "BudgieCache", "BudgieProcessor", "DEFAULT_VISION_CONFIG"]
+__all__ = ["Budgie2Config", "Budgie2Model", "Budgie2ForCausalLM", "Budgie2PreTrainedModel", "Budgie2Cache", "Budgie2Processor", "DEFAULT_VISION_CONFIG"]

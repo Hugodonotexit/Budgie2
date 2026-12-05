@@ -79,3 +79,22 @@ class RotaryEmbedding(nn.Module):
         cos, sin = cos[:, None], sin[:, None]
         xf = x.float()
         return (xf * cos + cls.rotate_half(xf) * sin).to(x.dtype)
+
+    @classmethod
+    def apply_partial(cls, x, cos, sin):
+        """Partial RoPE: the last cos.shape[-1] dims of x [batch, heads, seq, head_dim] rotated, the others as they are
+        (all of them when the table is as wide as the head)."""
+        r = cos.shape[-1]
+        if r == x.shape[-1]:
+            return cls.apply(x, cos, sin)
+        return torch.cat([x[..., :-r], cls.apply(x[..., -r:].contiguous(), cos, sin)], -1)
+
+    @classmethod
+    def unapply_partial(cls, x, cos, sin):
+        """The inverse of apply_partial for tables made by forward(): rotates the last dims back by the same angle and
+        undoes the YaRN multiplier on cos and sin twice (once for this table, once for the table the rotated value was
+        made with), so R(p_i) v rotated back at p_q is exactly R(p_i - p_q) v. (Shared K = V layers: compressed.py.)"""
+        # mscale^2 at every position; clamped because the zero-padded positions of documents.per_document have all-zero
+        # tables, and 0 / 0 there (discarded in forward) would turn backward's gradients into NaN
+        m2 = (cos[..., :1] ** 2 + sin[..., :1] ** 2).clamp_min(1e-30)
+        return cls.apply_partial(x, cos / m2, -sin / m2)

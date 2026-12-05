@@ -1,8 +1,8 @@
-"""CPU tests of the KDA branch (lin_rule="kda", Kimi Delta Attention, 2026-12-05): the chunked recurrence against its
-token-by-token fp64 reference (outputs, state and gradients, with document starts inside chunks and a carried state),
-equal channels == Gated DeltaNet, the per-token cap KDA_LAM_MAX, a Gated DeltaNet model converted to KDA, decays the
-model really produces (random a_up), cached decoding and the configuration round trip. Ported from the development
-scripts gdn_v100/kda/test_kda.py."""
+"""CPU tests of KDA (Kimi Delta Attention): the chunked recurrence against its token-by-token fp64 reference (outputs,
+state and gradients, with document starts inside chunks and a carried state), equal channels == Gated DeltaNet, the
+per-token cap KDA_LAM_MAX (from Budgie 1's branch tests); and the Budgie 2 layer (kda.KDAMixer): its output against
+the reference built from its own projections, the half-life grid over all KDA layers, and the fp16 + scale state of
+a decoding cache (round trip and drift over 64k tokens)."""
 
 import json
 import math
@@ -11,13 +11,11 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from budgie import BudgieCache, BudgieConfig, BudgieForCausalLM
-from budgie import retention
-from budgie.retention import (KDA_LAM_MAX, document_positions, gated_delta_chunked, gated_delta_reference, kda_chunked,
+from budgie2 import Budgie2Config
+from budgie2.kda import KDAMixer, kda_half_lives, load_state, store_state
+from budgie2.retention import (KDA_LAM_MAX, document_positions, gated_delta_chunked, gated_delta_reference, kda_chunked,
                               kda_reference)
-from test_model import tiny_model, tokens
-
-GATE = ("a_down.weight", "a_up.weight", "a_up.bias")
+from test_model import exact_model, tiny_config
 
 
 def inputs(B, T, H, dk, dv, starts=(), seed=0, low=-7.0, high=-0.3):
@@ -103,128 +101,91 @@ def test_decay_is_capped_at_kda_lam_max():
     assert rel(dlam[~over], capped[2][3][~over]) < 1e-9
 
 
-def _random_gdn(seed=3):
-    """A tiny Gated DeltaNet model with a trained-looking per-head gate (decays below the cap)."""
-    model = tiny_model(lin_rule="gated_delta", seed=seed, lin_half_life_range=(16, 256))
-    g = torch.Generator().manual_seed(seed + 1)
+def test_layer_matches_reference_built_from_its_projections():
+    model = exact_model()
+    layer = model.model.layers[0]
+    mix: KDAMixer = layer.mixer
+    B, T = 2, 37
+    x = torch.randn(B, T, model.config.hidden_size, generator=torch.Generator().manual_seed(1), dtype=torch.float64)
+    is_bos = torch.zeros(B, T, dtype=torch.bool)
+    is_bos[1, 11] = True
+    dp = document_positions(is_bos)
     with torch.no_grad():
-        for br in model.model.branches:
-            br.a_proj.weight.copy_(torch.randn(br.a_proj.weight.shape, generator=g) * 0.05)
-            br.dt_bias.copy_(torch.randn(br.dt_bias.shape, generator=g) * 0.5)
-    return model
+        got = mix(x, None, dp)
+        H, dk = mix.heads, mix.head_dim
+        u = mix.conv(x)
+        q = F.normalize(mix.q_proj(u).view(B, T, H, dk), dim=-1)
+        k = F.normalize(mix.k_proj(u).view(B, T, H, dk), dim=-1)
+        v = mix.v_proj(u).view(B, T, H, dk)
+        lam_h = math.log(2) / torch.tensor(mix._half_life, dtype=torch.float64)
+        lam = lam_h[:, None] * F.softplus(mix.a_proj(u)[..., None] + mix.dt_bias[:, None]
+                                          + mix.a_up(mix.a_down(u)).view(B, T, H, dk)) / math.log(2)
+        o, _ = kda_reference(q, k, v, lam.clamp(max=KDA_LAM_MAX), torch.sigmoid(mix.b_proj(u)), dp)
+        y = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + mix.eps) * mix.gain
+        y = y * torch.sigmoid(mix.head_gate(u))[..., None]
+        want = mix.g * mix.o_proj(y.reshape(B, T, H * dk))
+    assert (got - want).abs().max() < 1e-8         # the layer's half-life table is fp32
 
 
-def _converted(gdn, rank=4, seed=0):
-    """gdn converted to KDA as convert_kda.py does: same weights, a_down random, a_up zero."""
-    cfg = gdn.config.to_dict()
-    cfg.update(lin_rule="kda", lin_gate_rank=rank)
-    kda = BudgieForCausalLM(BudgieConfig.from_dict(cfg)).eval()
-    missing, unexpected = kda.load_state_dict(gdn.state_dict(), strict=False)
-    assert not unexpected
-    assert sorted(missing) == sorted(f"model.branches.{b}.{n}" for b in range(cfg["num_blocks"]) for n in GATE)
-    g = torch.Generator().manual_seed(seed)
-    with torch.no_grad():
-        for br in kda.model.branches:
-            br.a_down.weight.copy_(torch.randn(br.a_down.weight.shape, generator=g) * 0.2)
-            br.a_up.weight.zero_()
-            br.a_up.bias.zero_()
-    return kda
+def test_new_layer_starts_at_its_heads_half_lives():
+    torch.manual_seed(0)
+    from budgie2 import Budgie2ForCausalLM
+    mix = Budgie2ForCausalLM(tiny_config()).model.layers[0].mixer
+    for t in (mix.a_proj.weight, mix.dt_bias, mix.a_up.weight, mix.a_up.bias, mix.b_proj.bias):
+        assert (t == 0).all()
+    assert (mix.gain == 1).all() and (mix.g == tiny_config().kda_output_init).all()
 
 
-def test_zero_a_up_converts_gated_deltanet_exactly():
-    gdn = _random_gdn()
-    kda = _converted(gdn)
-    ids = tokens(2, 40, bos_at=[17])
-    with torch.no_grad():
-        a, b = gdn(input_ids=ids).logits, kda(input_ids=ids).logits
-        la, lb = gdn(input_ids=ids, labels=ids).loss, kda(input_ids=ids, labels=ids).loss
-    assert (a - b).abs().max() < 1e-5
-    assert abs(la.item() - lb.item()) < 1e-6
+def test_half_lives_of_all_layers_form_one_even_grid():
+    cfg = Budgie2Config()
+    n = len(cfg.kda_layers())
+    every = sorted(h for o in range(n) for h in kda_half_lives(cfg, o))
+    assert len(every) == n * cfg.kda_heads == 1200
+    logs = torch.tensor([math.log2(h) for h in every], dtype=torch.float64)
+    step = (math.log2(cfg.kda_half_life_range[1]) - math.log2(cfg.kda_half_life_range[0])) / len(every)
+    assert logs[0] == math.log2(cfg.kda_half_life_range[0])
+    assert (logs.diff() - step).abs().max() < 1e-9
 
 
-def test_new_model_starts_with_a_up_at_zero():
-    model = tiny_model(lin_rule="kda", lin_gate_rank=4)
-    for br in model.model.branches:
-        assert br.a_down.weight.shape == (model.config.hidden_size, 4)[::-1]
-        assert br.a_up.weight.shape == (model.config.lin_heads * model.config.lin_head_dim, 4)
-        assert br.a_up.weight.abs().max() == 0 and br.a_up.bias.abs().max() == 0
-        assert br.a_down.weight.abs().max() > 0
+def test_fp16_state_round_trip():
+    g = torch.Generator().manual_seed(0)
+    S = torch.randn(2, 3, 8, 16, generator=g) * torch.logspace(-6, 3, 8)[None, None, :, None]   # rows of any scale
+    S[0, 0, 2] = 0
+    stored = store_state(S, "float16")
+    assert stored[0].dtype == torch.float16 and stored[1].shape == (2, 3, 8, 1)
+    back = load_state(stored)
+    rows = S.abs().amax(-1, keepdim=True)
+    assert ((back - S).abs() <= rows * 2.0**-11 + 1e-30).all()          # half an fp16 ulp of each row's largest entry
+    assert load_state(store_state(S, "float32")) is S
 
 
-def test_model_decays_with_random_a_up_match_the_reference(monkeypatch):
-    """The decays the model really computes (per channel, from a random a_up): through the chunked form they give the
-    token reference's outputs and state, and they are lam_h * softplus(x + a_up(a_down(u))) / ln 2 with x per head."""
-    kda = _converted(_random_gdn(seed=5), seed=1)
-    g = torch.Generator().manual_seed(2)
-    with torch.no_grad():
-        for br in kda.model.branches:
-            br.a_up.weight.copy_(torch.randn(br.a_up.weight.shape, generator=g) * 0.5)
-            br.a_up.bias.copy_(torch.randn(br.a_up.bias.shape, generator=g) * 0.5)
-    calls = []
-    real = retention.kda_chunked
-
-    def spy(q, k, v, lam, beta, doc_pos, S_init=None, chunk=64):
-        calls.append([t.detach().clone() if torch.is_tensor(t) else t for t in (q, k, v, lam, beta, doc_pos, S_init)])
-        return real(q, k, v, lam, beta, doc_pos, S_init, chunk)
-
-    monkeypatch.setattr(retention, "kda_chunked", spy)
-    ids = tokens(2, 37, bos_at=[11, 12, 30])
-    with torch.no_grad():
-        kda(input_ids=ids)
-    assert len(calls) == kda.config.num_blocks
-    for q, k, v, lam, beta, dp, S0 in calls:
-        assert lam.dim() == 4
-        assert (lam.std(-1) > 1e-4).any()                                   # the channels of a head really differ
-        o_c, S_c = real(*(t.double() for t in (q, k, v, lam, beta)), dp, None, kda.config.lin_chunk)
-        o_r, S_r = kda_reference(*(t.double() for t in (q, k, v, lam.clamp(max=KDA_LAM_MAX), beta)), dp)
-        assert (o_c - o_r).abs().max() < 1e-10 and (S_c - S_r).abs().max() < 1e-10
-    # the formula, for the first block (its branch reads the embedding output)
-    br = kda.model.branches[0]
-    captured = {}
-    h = br.a_up.register_forward_hook(lambda m, i, o: captured.update(aup=o.detach()))
-    h2 = br.a_proj.register_forward_hook(lambda m, i, o: captured.update(x=o.detach()))
-    calls.clear()
-    with torch.no_grad():
-        kda(input_ids=ids)
-    h.remove()
-    h2.remove()
-    B, T = ids.shape
-    H, dk = kda.config.lin_heads, kda.config.lin_head_dim
-    lam_h = math.log(2) / br._half_life_at(ids.device)
-    x = captured["x"].float() + br.dt_bias.float()
-    want = lam_h[:, None] * F.softplus(x[..., None] + captured["aup"].view(B, T, H, dk).float()) / math.log(2)
-    assert (calls[0][3] - want).abs().max() < 1e-6
-
-
-def test_cached_decoding_matches_full_forward():
-    kda = _converted(_random_gdn(seed=7), seed=2)
-    g = torch.Generator().manual_seed(3)
-    with torch.no_grad():
-        for br in kda.model.branches:
-            br.a_up.weight.copy_(torch.randn(br.a_up.weight.shape, generator=g) * 0.5)
-            br.a_up.bias.copy_(torch.randn(br.a_up.bias.shape, generator=g) * 0.5)
-    ids = tokens(2, 40, bos_at=[0, 17])
-    with torch.no_grad():
-        full = kda(input_ids=ids).logits
-        cache = BudgieCache(kda.config)
-        steps = [kda(input_ids=ids[:, :13], past_key_values=cache, use_cache=True).logits]
-        for t in range(13, ids.shape[1]):
-            steps.append(kda(input_ids=ids[:, t:t + 1], past_key_values=cache, use_cache=True).logits)
-    assert (torch.cat(steps, 1) - full).abs().max() < 1e-4
-
-
-def test_config_round_trip(tmp_path):
-    kda = tiny_model(lin_rule="kda", lin_gate_rank=4)
-    kda.save_pretrained(tmp_path / "kda")
-    saved = json.loads((tmp_path / "kda" / "config.json").read_text())
-    assert saved["lin_rule"] == "kda" and saved["lin_gate_rank"] == 4
-    back = BudgieForCausalLM.from_pretrained(tmp_path / "kda").eval()
-    assert back.config.lin_rule == "kda" and back.config.lin_gate_rank == 4
-    for name, p in kda.state_dict().items():
-        assert torch.equal(p, back.state_dict()[name]), name
-    gdn = tiny_model(lin_rule="gated_delta")
-    gdn.config.save_pretrained(tmp_path / "gdn")
-    assert "lin_gate_rank" not in json.loads((tmp_path / "gdn" / "config.json").read_text())
-    assert BudgieConfig.from_pretrained(tmp_path / "gdn").lin_gate_rank == 64           # the default when absent
-    with pytest.raises(ValueError):
-        tiny_model(lin_rule="kdx")
+def test_fp16_state_drift_over_64k_decoded_tokens():
+    """The decoding cache rounds the state to fp16 (+ per-row scale) after every token; over 65,536 tokens the outputs
+    stay within 1% (relative RMS) of an fp32 state, with half-lives from 16 to 1M tokens."""
+    B, H, dk, dv, T = 1, 4, 16, 16, 65536
+    g = torch.Generator().manual_seed(0)
+    half = torch.tensor([16.0, 1024.0, 65536.0, 1048576.0])
+    lam = (math.log(2) / half)[None, :, None].expand(B, H, dk) * torch.exp(torch.randn(B, H, dk, generator=g) * 0.3)
+    S32 = torch.zeros(B, H, dk, dv)
+    S16 = store_state(S32.clone(), "float16")
+    err = ref = 0.0
+    for t in range(T):
+        q = F.normalize(torch.randn(B, H, dk, generator=g), dim=-1)
+        k = F.normalize(torch.randn(B, H, dk, generator=g), dim=-1)
+        v = torch.randn(B, H, dv, generator=g)
+        beta = torch.sigmoid(torch.randn(B, H, generator=g))
+        outs = []
+        for which in (0, 1):
+            S = S32 if which == 0 else load_state(S16)
+            S = torch.exp(-lam)[..., None] * S
+            S = S + beta[..., None, None] * k[..., :, None] * (v - torch.einsum("bhk,bhkv->bhv", k, S))[..., None, :]
+            outs.append(torch.einsum("bhk,bhkv->bhv", q, S))
+            if which == 0:
+                S32 = S
+            else:
+                S16 = store_state(S, "float16")
+        if t >= T - 4096:
+            err += (outs[1] - outs[0]).pow(2).sum().item()
+            ref += outs[0].pow(2).sum().item()
+    print(f"fp16 state: relative RMS error {math.sqrt(err / ref):.2e} over the last 4096 of {T} tokens")
+    assert math.sqrt(err / ref) < 0.01, math.sqrt(err / ref)

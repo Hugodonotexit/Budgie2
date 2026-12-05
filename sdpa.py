@@ -83,7 +83,7 @@ def sdpa_window(q, k, v, scale, sinks, window, tail=False):
 # Both directions are custom ops so torch.compile treats each as one opaque node: traced directly, the
 # aten backward op fails in torch 2.13's fake-tensor meta function (a `scale` argument mismatch).
 
-@torch.library.custom_op("budgie::window_attention", mutates_args=())
+@torch.library.custom_op("budgie2::window_attention", mutates_args=())
 def _window_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, scale: float,
                       window: int | None, mask_type: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
     """q [B, Tq, H, D], k, v [B, Tk, H, D] contiguous; mask_type 1 = causal from the top left (Tq == Tk), 2 = from
@@ -110,7 +110,7 @@ def _(q, k, v, sinks, scale, window, mask_type=1):
     return torch.empty_like(q), q.new_empty(B, H, T, dtype=torch.float32)
 
 
-@torch.library.custom_op("budgie::window_attention_backward", mutates_args=())
+@torch.library.custom_op("budgie2::window_attention_backward", mutates_args=())
 def _window_attention_backward(grad: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor,
                                total: torch.Tensor, sinks: torch.Tensor, scale: float, window: int | None,
                                mask_type: int = 1) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:

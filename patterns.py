@@ -24,7 +24,7 @@ class AttentionPattern:
 
     @classmethod
     def from_spec(cls, spec):
-        """From one entry of BudgieConfig.attention_types."""
+        """From one entry of Budgie2Config.mixer_types (mixer "attention")."""
         return cls(spec["window"], spec["dilation"])
 
     def __repr__(self):

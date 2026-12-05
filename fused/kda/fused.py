@@ -1,10 +1,10 @@
 """Build / load the fused KDA chunk kernels (kda_fused.cu) and the autograd Function around them.
 
-Optional (BUDGIE_BRANCH_FUSED=1, see fused/README.md). Needs nvcc matching PyTorch's CUDA major version and a GPU of
+Optional (BUDGIE2_BRANCH_FUSED=1, see fused/README.md). Needs nvcc matching PyTorch's CUDA major version and a GPU of
 compute capability 7.0+ (WMMA fp16). The first load() builds build/kda_fused.so with torch.utils.cpp_extension if it is
 missing (a few minutes); or build it ahead of time, e.g. without a GPU for the V100 and the RTX 30 series:
     TORCH_CUDA_ARCH_LIST="7.0;8.6" python fused/kda/fused.py build
-BUDGIE_FUSED_CXX picks nvcc's host compiler (-ccbin, e.g. g++-12 when the default gcc is newer than nvcc supports);
+BUDGIE2_FUSED_CXX picks nvcc's host compiler (-ccbin, e.g. g++-12 when the default gcc is newer than nvcc supports);
 KDA_FUSED_SO points load() at another build of the library."""
 import os
 import sys
@@ -22,7 +22,7 @@ def build(verbose=True, prof=False):
     from torch.utils.cpp_extension import load
     bdir = os.path.join(HERE, "build_prof") if prof else BUILD
     os.makedirs(bdir, exist_ok=True)
-    cxx = os.environ.get("BUDGIE_FUSED_CXX")
+    cxx = os.environ.get("BUDGIE2_FUSED_CXX")
     host = ["-ccbin", cxx] if cxx else []
     load(name="kda_fused", sources=[os.path.join(HERE, "kda_fused.cu")], build_directory=bdir,
          extra_cuda_cflags=["-O3", "-lineinfo"] + host + (["-DKDA_PROF"] if prof else []),
@@ -52,7 +52,7 @@ def ok(q, k, v, dp, lam, beta):
 
 
 def _forward(ops, q, k, v, dp, g, beta, S, eps):
-    from budgie import gated_delta_manual as G
+    from budgie2 import gated_delta_manual as G
     X, Oi, Qe, M, N = ops.fwd(q, k, v, dp, g, beta, eps)
     prev, S = G._scan(M, N, S.contiguous(), reverse=False)
     prev = prev.contiguous()
@@ -61,7 +61,7 @@ def _forward(ops, q, k, v, dp, g, beta, S, eps):
 
 def _backward(ops, q, k, v, dp, g, beta, X, prev, Qe, dO, dS, eps):
     """-> dq, dk, dv, dg, dbeta, dS0"""
-    from budgie import gated_delta_manual as G
+    from budgie2 import gated_delta_manual as G
     B, n, L, H, d = q.shape
     dS = torch.zeros_like(prev[:, 0]) if dS is None else dS.float().contiguous()
     dO = dO.float().reshape(B, n, L, H, d)

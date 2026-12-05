@@ -28,14 +28,14 @@ from . import retention as _r
 if False:   # never runs: transformers copies only `from .x import` modules next to a saved checkpoint (save_pretrained)
     from .state_scan import __doc__ as _state_scan_doc  # noqa: F401
 
-# BUDGIE_BRANCH_INV=1: compute (I + A)^{-1} once by one triangular solve against I and use matmuls for X and for the
+# BUDGIE2_BRANCH_INV=1: compute (I + A)^{-1} once by one triangular solve against I and use matmuls for X and for the
 # backward's dR (instead of a solve with 256 right-hand sides in each pass); saves the [.., L, L] inverse for backward.
-INVERSE = os.environ.get("BUDGIE_BRANCH_INV", "0") == "1"
-SCAN_TRITON = os.environ.get("BUDGIE_BRANCH_SCAN", "") == "triton"
-# BUDGIE_BRANCH_FUSED=1 (2026-12-04, gdn_v100 step 4): full 128-token chunks of 128-dim fp16 heads through the fused CUDA
+INVERSE = os.environ.get("BUDGIE2_BRANCH_INV", "0") == "1"
+SCAN_TRITON = os.environ.get("BUDGIE2_BRANCH_SCAN", "") == "triton"
+# BUDGIE2_BRANCH_FUSED=1 (2026-12-04, gdn_v100 step 4): full 128-token chunks of 128-dim fp16 heads through the fused CUDA
 # kernels (gdn_v100/fused: per-(chunk, head) WMMA kernels, build/gdn_fused.so, fp64-checked below the error of this
 # path); anything else (remainder chunk, other shapes / dtypes, unaligned views, CPU) stays on GatedDeltaChunks.
-FUSED = os.environ.get("BUDGIE_BRANCH_FUSED", "0") == "1"
+FUSED = os.environ.get("BUDGIE2_BRANCH_FUSED", "0") == "1"
 _fused_mod = None
 
 
@@ -44,11 +44,8 @@ def _fused():
     if _fused_mod is None:
         import importlib.util
         here = os.path.dirname(os.path.abspath(__file__))
-        # the development copy next to the package (hsa-transformers/gdn_v100/fused) first, else the repo's fused/gdn
-        for path in (os.path.join(here, "..", "gdn_v100", "fused", "fused.py"), os.path.join(here, "fused", "gdn", "fused.py")):
-            if os.path.exists(path):
-                break
-        spec = importlib.util.spec_from_file_location("budgie_gdn_fused", path)
+        path = os.path.join(here, "fused", "gdn", "fused.py")     # the repo's own copy only (never Budgie 1's)
+        spec = importlib.util.spec_from_file_location("budgie2_gdn_fused", path)
         _fused_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_fused_mod)
         _fused_mod.load()
@@ -110,7 +107,7 @@ def _M_Qeff(p, Uv, W):
 
 def _scan(M, N, S0, reverse):
     """states[:, c] = S before chunk c; S = M_c S + N_c (reverse: chunks backwards and M_c^T). Returns (states, S).
-    BUDGIE_BRANCH_SCAN=triton: one Triton kernel (state_scan.py) instead of n batched matmuls."""
+    BUDGIE2_BRANCH_SCAN=triton: one Triton kernel (state_scan.py) instead of n batched matmuls."""
     if SCAN_TRITON and M.is_cuda:
         from . import state_scan
         return state_scan.state_scan(M, N, S0, reverse=reverse, transpose=reverse)
@@ -222,7 +219,7 @@ _PARTS = {"fwd_a": _fwd_a, "fwd_b": _fwd_b, "bwd_a": _bwd_a, "bwd_b": _bwd_b}
 
 
 def _impl(name, cuda):
-    """One of the four pieces, through torch.compile when retention.CHUNK_COMPILE (BUDGIE_BRANCH_COMPILE=1) on a GPU.
+    """One of the four pieces, through torch.compile when retention.CHUNK_COMPILE (BUDGIE2_BRANCH_COMPILE=1) on a GPU.
     The state scans run between them, outside the compiled graphs."""
     fn = _PARTS[name]
     if not (_r.CHUNK_COMPILE and cuda):

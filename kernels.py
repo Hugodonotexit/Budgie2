@@ -2,7 +2,7 @@
 
 Everything here is off until switched on, and every call site keeps its plain PyTorch path, so a machine without
 these packages (or a GPU a kernel does not support) runs the same model. Switch on with `configure(liger=True,
-xformers=True)`, or per kernel (`configure(rms_norm=True)`), or with BUDGIE_KERNELS=liger,xformers in the environment.
+xformers=True)`, or per kernel (`configure(rms_norm=True)`), or with BUDGIE2_KERNELS=liger,xformers in the environment.
 
     rms_norm   Liger RMSNorm: every RMSNorm / QKNorm.                                  (norms.py)
     rope       Liger RoPE: the rotary embedding of queries and keys.                   (rotary.py)
@@ -74,8 +74,8 @@ def _patch_liger_flce_backward():
     """Liger's fused linear cross entropy backward tests torch.equal(grad_output, torch.tensor(1.0)) to skip a
     rescale: two GPU-host syncs per call (82 per stage-4 step, 2026-12-04 SYNC_DEBUG). Always rescale instead; in
     training grad_output is the loss scale / token count, never 1.0, and x * 1.0 is exact anyway, so values are
-    unchanged. Off with BUDGIE_FLCE_NOSYNC=0."""
-    if LIGER_ERROR is not None or os.environ.get("BUDGIE_FLCE_NOSYNC", "1") != "1":
+    unchanged. Off with BUDGIE2_FLCE_NOSYNC=0."""
+    if LIGER_ERROR is not None or os.environ.get("BUDGIE2_FLCE_NOSYNC", "1") != "1":
         return
     import triton
     from liger_kernel.ops import fused_linear_cross_entropy as flce
@@ -109,8 +109,8 @@ def _patch_liger_flce_forward():
     where the kernel wrote it, and there is no sync: 2 launches + 1 sync less per chunk, ~150 copies per stage-4 micro
     batch. Same kernels and the same order of operations otherwise: bitwise equal. Other arguments (bias, class
     weights, z-loss, label smoothing, accuracy, token scaling, "mean", no fp32 accumulation): Liger's own forward.
-    Off with BUDGIE_FLCE_LEAN=0."""
-    if LIGER_ERROR is not None or os.environ.get("BUDGIE_FLCE_LEAN", "1") != "1":
+    Off with BUDGIE2_FLCE_LEAN=0."""
+    if LIGER_ERROR is not None or os.environ.get("BUDGIE2_FLCE_LEAN", "1") != "1":
         return
     import triton
     from liger_kernel.ops import fused_linear_cross_entropy as flce
@@ -256,7 +256,7 @@ def use(name, x):
 
 
 def _from_environment():
-    tokens = [t.strip() for t in os.environ.get("BUDGIE_KERNELS", "").split(",") if t.strip()]
+    tokens = [t.strip() for t in os.environ.get("BUDGIE2_KERNELS", "").split(",") if t.strip()]
     if tokens:
         configure(**{t: True for t in tokens})
 
@@ -266,7 +266,7 @@ def _from_environment():
 if LIGER_ERROR is None:
     _LLAMA = _str_to_casting_mode["llama"]
 
-    @torch.library.custom_op("budgie::liger_rms_norm", mutates_args=())
+    @torch.library.custom_op("budgie2::liger_rms_norm", mutates_args=())
     def _liger_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
         """x [..., d] -> (x / rms(x) * weight in x's dtype, the fp32 inverse rms of every row)."""
         y, _, rstd, _, _, _ = rms_norm_forward(x.contiguous(), weight, eps, 0.0, "llama", None)
@@ -276,7 +276,7 @@ if LIGER_ERROR is None:
     def _(x, weight, eps):
         return torch.empty(x.shape, dtype=x.dtype, device=x.device), x.new_empty(x.numel() // x.shape[-1], dtype=torch.float32)
 
-    @torch.library.custom_op("budgie::liger_rms_norm_backward", mutates_args=())
+    @torch.library.custom_op("budgie2::liger_rms_norm_backward", mutates_args=())
     def _liger_rms_norm_backward(dy: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         d = x.shape[-1]
         block, warps = calculate_settings(d)
@@ -308,7 +308,7 @@ def rms_norm(x, weight, eps):
 # --------------------------------------------------------------------------- RoPE
 
 if LIGER_ERROR is None:
-    @torch.library.custom_op("budgie::liger_rope", mutates_args=())
+    @torch.library.custom_op("budgie2::liger_rope", mutates_args=())
     def _liger_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, inverse: bool) -> torch.Tensor:
         """x [B, T, H, D] -> a rotated copy (inverse: rotated the other way, which is the gradient). cos, sin
         [B or 1, T, D], fp32. Liger's kernel works in place, hence the copy."""
@@ -726,7 +726,7 @@ def _check_sparse_flex(device):
 
 
 def _compare_sparse_flex(device):
-    from .configuration_budgie import DEFAULT_SPARSE_GLOBAL
+    from .configuration_budgie2 import DEFAULT_SPARSE_GLOBAL
     from .sparse import compress_kv, sparse_attention
     small = {"every": 1, "compress": 16, "select": 2, "group": 4, "local": 16}
     for spec, (B, H, Hkv, T, D), dtype, tol in ((small, (2, 4, 2, 300, 64), torch.float32, 1e-2),
@@ -769,7 +769,7 @@ def _check_vision_flex(device):
 
 
 def _compare_vision_flex(device):
-    from .configuration_budgie import DEFAULT_VISION_CONFIG
+    from .configuration_budgie2 import DEFAULT_VISION_CONFIG
     from .vision import flex_sparse_attention_2d, sparse_attention_2d
     tower = DEFAULT_VISION_CONFIG["tower"]
     small = dict(tower, select=3)

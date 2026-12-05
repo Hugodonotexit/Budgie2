@@ -5,8 +5,8 @@ import math
 import pytest
 import torch
 
-from budgie.rotary import RotaryEmbedding
-from budgie.vision import BudgieViT, apply_rotary, rotary_angles
+from budgie2.rotary import RotaryEmbedding
+from budgie2.vision import Budgie2ViT, apply_rotary, rotary_angles
 
 from test_model import tiny_config
 from test_vision import TINY_VISION, pixels
@@ -86,7 +86,7 @@ def test_scores_still_depend_only_on_the_row_and_column_offset():
 
 def tower(ext, **over):
     torch.manual_seed(0)
-    return BudgieViT({**TINY_VISION["tower"], "rope_extension": ext, **over}).double().eval()
+    return Budgie2ViT({**TINY_VISION["tower"], "rope_extension": ext, **over}).double().eval()
 
 
 def run(model, grids):

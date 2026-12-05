@@ -4,7 +4,7 @@ from torch import nn
 
 from .activations import CenteredDSiLU
 from .cache import FFN_CONV
-from .configuration_budgie import BudgieConfig
+from .configuration_budgie2 import Budgie2Config
 from .convolution import CausalConv
 
 
@@ -12,7 +12,7 @@ class FeedForward(nn.Module):
     """A causal conv, then d -> w1 -> ... -> wn -> d, n + 1 linear layers where the usual FFN has two.
     SiLU after every hidden layer except the middle one (n // 2), which gets the centered dSiLU."""
 
-    def __init__(self, config: BudgieConfig, layer_idx: int):
+    def __init__(self, config: Budgie2Config, layer_idx: int):
         super().__init__()
         d = config.hidden_size
         widths = [d, *config.ffn_shapes[layer_idx], d]

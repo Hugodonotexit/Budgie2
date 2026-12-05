@@ -1,83 +1,79 @@
-"""The decoding cache: windowed K/V plus causal-conv states, per layer."""
+"""The decoding cache: per layer, what its mixer needs to continue a sequence.
 
-from transformers.cache_utils import (
-    Cache,
-    LinearAttentionAndFullAttentionLayer,
-    LinearAttentionAndSlidingWindowAttentionLayer,
-    LinearAttentionLayer,
-)
+    KDA        the state S [B, H, dk, dv] (kda_state; fp32, or fp16 + per-row scale, config.kda_state_dtype)
+    SWA / MQA  K/V of the last keep_past tokens (AttentionPattern.keep_past); a reader keeps none
+    CSA / HCA  every compressed entry so far (CSA also its index keys), the last window - 1 tokens, and the
+               per-token features of the block in progress (plus the last complete block, for CSA's overlap)
+    every layer  the states of its causal convs (before the mixer's Q / K/V or KDA input, before the FFN)
 
-from .patterns import AttentionPattern
+plus the last token ids for the Engram hashes and each sequence's position within its current document (KDA's
+state restarts at a document start)."""
 
-# Slots of the three causal convs in a layer's cache: before Q, before the FFN, before K/V.
+from transformers.cache_utils import Cache, LinearAttentionAndSlidingWindowAttentionLayer, LinearAttentionLayer
+
+# Slots of the causal convs in a layer's cache: before Q (KDA: its input conv), before the FFN, before K/V.
 Q_CONV, FFN_CONV, KV_CONV = 0, 1, 2
 N_CONV_STATES = 3
-BRANCH_CONV = 3  # the retention branch's conv; a slot is only allocated when config.has_branch
 
 
-class BudgieCache(Cache):
-    """Per layer: K/V for exactly as many past tokens as a later query can still see
-    (`AttentionPattern.keep_past`; everything for global layers; none for a KV-sharing reader),
-    plus the three causal-conv states. Also the last few token ids, which the n-gram embeddings need.
-
-    With the retention branch on there is a fourth conv slot per layer, and the branch of each block
-    keeps its fp32 state in slot 0 of `recurrent_states` of the layer after that block's SUM. `last_doc_pos`
-    is each sequence's position within its current document after the last call (int64 [B])."""
-
+class Budgie2Cache(Cache):
     def __init__(self, config):
-        n_states = N_CONV_STATES + (1 if config.has_branch else 0)
+        from .patterns import AttentionPattern
         layers = []
         for i in range(config.num_hidden_layers):
-            pattern = AttentionPattern.from_spec(config.layer_spec(i))
-            if config.kv_owner(i) is not None:
-                layers.append(LinearAttentionLayer(number_of_states=n_states))
-            elif pattern.is_global:
-                layers.append(LinearAttentionAndFullAttentionLayer(number_of_states=n_states))
-            else:  # the layer keeps sliding_window - 1 past tokens
-                layers.append(LinearAttentionAndSlidingWindowAttentionLayer(
-                    sliding_window=pattern.keep_past + 1, number_of_states=n_states))
+            spec = config.layer_spec(i)
+            if spec["mixer"] == "attention" and config.kv_owner(i) is None:
+                pattern = AttentionPattern(spec["window"], spec["dilation"])
+                if pattern.is_global:
+                    from transformers.cache_utils import LinearAttentionAndFullAttentionLayer
+                    layers.append(LinearAttentionAndFullAttentionLayer(number_of_states=N_CONV_STATES))
+                else:  # keeps sliding_window - 1 past tokens
+                    layers.append(LinearAttentionAndSlidingWindowAttentionLayer(
+                        sliding_window=pattern.keep_past + 1, number_of_states=N_CONV_STATES))
+            else:
+                layers.append(LinearAttentionLayer(number_of_states=N_CONV_STATES))
         super().__init__(layers=layers)
+        self.seen = 0                # tokens this cache holds (every layer has seen the same tokens)
         self.last_ids = None
         self.last_doc_pos = None
-        # Compressed + selected layers (sparse.py): layer -> (query group, S of the group before it, partial S of it)
-        self.sparse_state = {}
-        self.fast_engine = None  # the decode.FastDecoder currently holding this cache's state, if any
-        self.no_fast = False     # set when this cache must stay on the eager path (padded batch, beam search...)
+        self.kda_state = {}          # layer -> (S, scale or None), kda.store_state
+        self.compressed = {}         # layer -> dict (compressed.CompressedAttention._view)
 
     def get_seq_length(self, layer_idx=0):
-        if self.fast_engine is not None:
-            return self.fast_engine.pos_host
-        return super().get_seq_length(layer_idx)
+        return self.seen
 
-    def _leave_fast(self):
-        """Take the state back from the decode engine before anything edits the cache directly."""
-        if self.fast_engine is not None:
-            self.fast_engine.release()
-        self.no_fast = True
+    def _map(self, fn):
+        """fn applied to every batch-major tensor of the KDA, compressed and id state."""
+        self.kda_state = {i: (fn(S), None if sc is None else fn(sc)) for i, (S, sc) in self.kda_state.items()}
+        for st in self.compressed.values():
+            for key in ("E", "IK", "tok", "tail"):
+                if st.get(key) is not None:
+                    st[key] = fn(st[key])
+        if self.last_ids is not None:
+            self.last_ids = fn(self.last_ids)
+        if self.last_doc_pos is not None:
+            self.last_doc_pos = fn(self.last_doc_pos)
 
-    def _map_sparse(self, fn):
-        self.sparse_state = {i: (g, fn(prev), fn(part)) for i, (g, prev, part) in self.sparse_state.items()}
-
-    def crop(self, *args, **kwargs):
-        self._leave_fast()
-        self.sparse_state = {}   # a selection state cannot be rolled back; a sparse layer refuses to continue
-        return super().crop(*args, **kwargs)
+    def crop(self, max_length):
+        if max_length < 0:
+            max_length = self.seen + max_length
+        if max_length >= self.seen:
+            return
+        raise NotImplementedError("a Budgie 2 cache cannot be cropped: KDA states and compressed entries cannot be rolled back")
 
     def batch_repeat_interleave(self, repeats):
-        self._leave_fast()
-        self._map_sparse(lambda t: t.repeat_interleave(repeats, dim=0))
+        self._map(lambda t: t.repeat_interleave(repeats, dim=0))
         return super().batch_repeat_interleave(repeats)
 
     def batch_select_indices(self, indices):
-        self._leave_fast()
-        self._map_sparse(lambda t: t[indices])
+        self._map(lambda t: t[indices])
         return super().batch_select_indices(indices)
 
     def reorder_cache(self, beam_idx):
-        self._leave_fast()
         super().reorder_cache(beam_idx)
-        if self.last_ids is not None:
-            self.last_ids = self.last_ids.index_select(0, beam_idx.to(self.last_ids.device))
-        if self.last_doc_pos is not None:
-            self.last_doc_pos = self.last_doc_pos.index_select(0, beam_idx.to(self.last_doc_pos.device))
-        self._map_sparse(lambda t: t.index_select(0, beam_idx.to(t.device)))
+        self._map(lambda t: t.index_select(0, beam_idx.to(t.device)))
+
+    def reset(self):
+        super().reset()
+        self.seen, self.last_ids, self.last_doc_pos = 0, None, None
+        self.kda_state, self.compressed = {}, {}

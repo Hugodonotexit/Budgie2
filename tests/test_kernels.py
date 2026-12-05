@@ -1,4 +1,4 @@
-"""The optional fused kernels (budgie/kernels.py: Liger RMSNorm / RoPE / cross entropy, xformers attention) against the
+"""The optional fused kernels (kernels.py: Liger RMSNorm / RoPE / cross entropy, xformers attention) against the
 plain PyTorch paths, on the real model code in fp16 (the training dtype) at the live model's proportions (head_dim 128,
 adaptive softmax, fp32 residual stream). Each test runs the model with the kernels off, then on, and compares
 loss, per-token NLL and every parameter's gradient; the fp32 model is the yardstick, so "no worse than PyTorch's own fp16
@@ -16,19 +16,23 @@ import torch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 
-from budgie import BudgieConfig, BudgieForCausalLM, kernels  # noqa: E402
+from budgie2 import Budgie2Config, Budgie2ForCausalLM, kernels  # noqa: E402
 
 if kernels.LIGER_ERROR or kernels.XFORMERS_ERROR:
     pytest.skip(f"kernel packages unusable: {kernels.LIGER_ERROR or kernels.XFORMERS_ERROR}", allow_module_level=True)
 
 DEV = "cuda"
 AT_IMPORT = dict(kernels.FLAGS)   # what the package does by itself, before any test configures anything
-TYPES = {   # windows shorter than the 192-token test sequences, so the windowed paths really cut keys
-    "S": {"window": 64, "dilation": 1, "conv": 3, "rope": True, "kv_heads": 2},
-    "D1-4": {"window": 24, "dilation": 4, "conv": 4, "rope": True, "kv_heads": 2},
-    "D4-16": {"window": 32, "dilation": 4, "conv": 4, "rope": True, "kv_heads": 2},
-    "D16-64": {"window": 40, "dilation": 4, "conv": 4, "rope": True, "kv_heads": 2},
-    "G_shared": {"window": None, "dilation": 1, "conv": 4, "rope": False, "kv_heads": 4},
+TYPES = {   # windows shorter than the 192-token test sequences, so the windowed paths really cut keys; 128-dim heads
+    "KDA": {"mixer": "kda"},
+    "SWA": {"mixer": "attention", "window": 32, "dilation": 4, "kv_heads": 2, "head_dim": 128, "rope_dims": 128,
+            "extend": False, "conv": 4},
+    "CSA": {"mixer": "csa", "head_dim": 128, "compress": 4, "overlap": True, "top_k": 16, "window": 32,
+            "index_heads": 2, "index_dim": 64, "rope_dims": 32, "extend": True, "conv": 4},
+    "HCA": {"mixer": "hca", "head_dim": 128, "compress": 16, "overlap": False, "window": 32, "rope_dims": 32,
+            "extend": True, "conv": 4},
+    "MQA": {"mixer": "attention", "window": 40, "dilation": 4, "kv_heads": 1, "head_dim": 128, "rope_dims": 32,
+            "extend": True, "conv": 4},
 }
 
 
@@ -40,12 +44,12 @@ def restore_flags():
 
 
 def make_model(dtype=torch.float16, seed=0, **kw):
-    cfg = dict(vocab_size=6000, hidden_size=256, num_attention_heads=4, head_dim=128, attention_types=TYPES, num_blocks=1,
-               intermediate_size=(512, 512, 512), adaptive_cutoffs=(256, 1024), ngram_buckets=4096, block_pattern=("S", "D1-4", "S", "D4-16", "D16-64", "G_shared"),
-               max_position_embeddings=1024)
+    cfg = dict(vocab_size=6000, hidden_size=256, num_attention_heads=4, mixer_types=TYPES, num_blocks=1,
+               intermediate_size=(512, 512, 512), adaptive_cutoffs=(256, 1024), kda_heads=2, kda_head_dim=128,
+               engram_buckets=4096, engram_heads=4, engram_dim=16, engram_layers=(0, 5), max_position_embeddings=1024)
     cfg.update(kw)
     torch.manual_seed(seed)
-    m = BudgieForCausalLM(BudgieConfig(**cfg))
+    m = Budgie2ForCausalLM(Budgie2Config(**cfg))
     with torch.no_grad():   # identity convs, zero sinks and a zero cluster table would hide wiring mistakes
         for n, p in m.named_parameters():
             if "conv" in n:
@@ -134,7 +138,7 @@ def test_kernels_add_no_fp16_overflow_at_a_high_loss_scale(reference):
 def test_embedding_gradient_with_heavily_repeated_rows():
     """Liger's embedding backward adds into the table's own dtype (fp16) with atomics; F.embedding sums each row in fp32.
     Zipf-skewed ids make a few rows collect thousands of terms, the case where that difference would show."""
-    from budgie.kernels import embedding
+    from budgie2.kernels import embedding
     torch.manual_seed(5)
     N, V, d = 8192, 2048, 128
     ids = (torch.rand(N, device=DEV) ** 6 * V).long().clamp_max(V - 1)      # row 0 gets a large share
@@ -180,8 +184,8 @@ def test_loss_without_adaptive_clusters_and_all_ignored_rows():
 
 
 def test_rms_norm_and_rope_leave_their_inputs_alone():
-    from budgie.norms import QKNorm, RMSNorm
-    from budgie.rotary import RotaryEmbedding
+    from budgie2.norms import QKNorm, RMSNorm
+    from budgie2.rotary import RotaryEmbedding
     kernels.configure(liger=True)
     x = torch.randn(2, 50, 4, 128, device=DEV, dtype=torch.float16)
     before = x.clone()
@@ -198,7 +202,7 @@ def test_rms_norm_and_rope_leave_their_inputs_alone():
 
 @pytest.mark.parametrize("window,tail", [(None, False), (48, False), (None, True)])
 def test_xformers_attention_equals_the_aten_kernel(window, tail):
-    from budgie.sdpa import sdpa_window
+    from budgie2.sdpa import sdpa_window
     B, H, T, D = 2, 4, 200, 128
     torch.manual_seed(3)
     q, k, v = (torch.randn(B, H, T, D, device=DEV, dtype=torch.float16) for _ in range(3))
@@ -257,13 +261,13 @@ def test_self_check_passes_on_this_gpu():
 
 
 def test_everything_is_off_unless_asked_for(monkeypatch):
-    assert not any(AT_IMPORT.values()) or os.environ.get("BUDGIE_KERNELS"), f"kernels on without being asked: {AT_IMPORT}"
+    assert not any(AT_IMPORT.values()) or os.environ.get("BUDGIE2_KERNELS"), f"kernels on without being asked: {AT_IMPORT}"
     for name in kernels.FLAGS:
         kernels.FLAGS[name] = False
-    monkeypatch.delenv("BUDGIE_KERNELS", raising=False)
+    monkeypatch.delenv("BUDGIE2_KERNELS", raising=False)
     kernels._from_environment()
     assert kernels.active() == []
-    monkeypatch.setenv("BUDGIE_KERNELS", "rms_norm, xformers")
+    monkeypatch.setenv("BUDGIE2_KERNELS", "rms_norm, xformers")
     kernels._from_environment()
     assert kernels.active() == ["rms_norm", "attention"]
     with pytest.raises(ValueError):

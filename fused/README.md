@@ -19,7 +19,7 @@ e^(g_i − g_j) = e^(g_i − g_b) · e^(g_b − g_j). Both factors are ≤ 1, so
 ## Use
 
 ```bash
-BUDGIE_BRANCH_MANUAL=1 BUDGIE_BRANCH_FUSED=1 python train.py ...   # plus BUDGIE_BRANCH_MM=fp16, _INV=1, _SCAN=triton as in training
+BUDGIE2_BRANCH_MANUAL=1 BUDGIE2_BRANCH_FUSED=1 python train.py ...   # plus BUDGIE2_BRANCH_MM=fp16, _INV=1, _SCAN=triton as in training
 ```
 
 The kernels run only where they apply: CUDA, fp16 raw projections, 128-token chunks, 128-dim heads, no cache and no
@@ -38,7 +38,7 @@ TORCH_CUDA_ARCH_LIST="7.0;8.6" python fused/gdn/fused.py build
 
 Two environment variables adjust the build and load:
 
-- `BUDGIE_FUSED_CXX=g++-12` sets nvcc's host compiler, for when the default gcc is newer than nvcc supports.
+- `BUDGIE2_FUSED_CXX=g++-12` sets nvcc's host compiler, for when the default gcc is newer than nvcc supports.
 - `KDA_FUSED_SO` / `GDN_FUSED_SO` load a library built elsewhere.
 
 ## Tests

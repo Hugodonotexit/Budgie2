@@ -1,5 +1,5 @@
 """Fused chunk path (fused.FusedChunks: fwd + out kernels, Triton scans, bwd_pre + bwd_post kernels) vs the production
-path (gated_delta_manual.GatedDeltaChunks with BUDGIE_BRANCH_MM=fp16, INV, Triton scan), both against GatedDeltaChunks
+path (gated_delta_manual.GatedDeltaChunks with BUDGIE2_BRANCH_MM=fp16, INV, Triton scan), both against GatedDeltaChunks
 in fp64 (plain matmuls, solves, loop scan) on the same raw fp16 inputs, at the stage-4 shape. Reports max |error| /
 max |reference| for the outputs and every gradient, then fwd+bwd times.
     PKG=<repo with budgie> python fused/gdn/test_bwd.py [--T 4096] [--H 32]"""
@@ -9,8 +9,8 @@ if os.environ.get("PKG"):                                   # else the installed
     sys.path.insert(0, os.environ["PKG"])
 sys.path.insert(0, HERE)
 import torch
-from budgie import retention as R
-from budgie import gated_delta_manual as G
+from budgie2 import retention as R
+from budgie2 import gated_delta_manual as G
 import fused
 
 ap = argparse.ArgumentParser()

@@ -1,7 +1,7 @@
 """Document masking: packed documents that do not see each other.
 
 A row of training data can hold several documents back to back (image + caption pairs, chats). Given
-`document_starts` [B, T] (True at the first token of each document), BudgieModel runs every document as if it
+`document_starts` [B, T] (True at the first token of each document), Budgie2Model runs every document as if it
 were alone in the row:
 
     attention        each layer attends within each document only, dilated and compressed + selected layers too:

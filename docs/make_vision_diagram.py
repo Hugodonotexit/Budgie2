@@ -1,4 +1,4 @@
-"""Draws docs/vision.svg from DEFAULT_VISION_CONFIG (configuration_budgie.py) and config.json. Standard library only:
+"""Draws docs/vision.svg from DEFAULT_VISION_CONFIG (configuration_budgie2.py) and config.json. Standard library only:
     python docs/make_vision_diagram.py
 
 Three parts: how an image becomes tokens of the text model (left), what the tower's two attention kinds read
@@ -11,7 +11,7 @@ import pathlib
 from xml.sax.saxutils import escape
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-src = (ROOT / "configuration_budgie.py").read_text()
+src = (ROOT / "configuration_budgie2.py").read_text()
 tree = ast.parse(src)
 V = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
          and any(getattr(t, "id", None) == "DEFAULT_VISION_CONFIG" for t in n.targets))
@@ -70,7 +70,7 @@ text(32, 34, f"Budgie image input: {n_layers}-layer vision tower, width {d}, one
 LX, LW, CX = 32, 470, 32 + 235
 y = 62
 def native(w, h):
-    """Tokens of a w x h px image kept at its own size (processing_budgie: each side rounded to whole tokens)."""
+    """Tokens of a w x h px image kept at its own size (processing_budgie2: each side rounded to whole tokens)."""
     return max(1, round(h / unit)) * max(1, round(w / unit))
 
 
@@ -91,7 +91,7 @@ y += 80
 ty = y
 th = 326
 rect(LX, ty, LW, th, TOWER, 12, dash=True)
-text(LX + 14, ty + 24, f"BudgieViT × {n_layers} layers", 14, "bold", "start")
+text(LX + 14, ty + 24, f"Budgie2ViT × {n_layers} layers", 14, "bold", "start")
 text(LX + LW - 14, ty + 24, "patches of all images packed: no padding", 11.5, "normal", "end", MUTED)
 iy = ty + 40
 box(LX + 16, iy, LW - 32, 30, ["RMSNorm → attention → + x"], PLAIN, 12, "normal")

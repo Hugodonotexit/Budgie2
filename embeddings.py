@@ -1,10 +1,11 @@
-"""Input embeddings: an adaptive (frequency-clustered) token table plus hashed n-grams."""
+"""Input embeddings: an adaptive (frequency-clustered) token table, plus the Engram tables (engram.py)."""
 
 import torch
 from torch import nn
 
-from .cache import BudgieCache
-from .configuration_budgie import NGRAM_HASH_BASES, BudgieConfig
+from .cache import Budgie2Cache
+from .configuration_budgie2 import Budgie2Config
+from .engram import EngramMemory
 from .kernels import embedding, use
 
 
@@ -22,7 +23,7 @@ class AdaptiveInput(nn.Module):
     wide embeddings, rare ones narrow. The output head reuses these same tables and projections
     (AdaptiveSoftmaxHead), so this module owns the weights of both ends of the model."""
 
-    def __init__(self, config: BudgieConfig):
+    def __init__(self, config: Budgie2Config):
         super().__init__()
         self.cuts = config.adaptive_cuts
         self.register_buffer("rank_of", torch.arange(config.vocab_size))
@@ -54,89 +55,23 @@ class AdaptiveInput(nn.Module):
         return self.lookup(self.rank_of[ids])
 
 
-class HashedNgramEmbedding(nn.Module):
-    """Hashed n-gram embeddings, added to the residual stream.
+class Budgie2Embedding(nn.Module):
+    """The model's input: AdaptiveInput (cast to fp32 for an fp32 residual stream) and, with config.engram_orders,
+    the Engram tables (engram.EngramMemory), whose memory vectors the model's EngramInjection layers read."""
 
-    For each order n there is one table of `ngram_buckets` narrow rows (`ngram_dim` wide), split
-    into `ngram_heads` equal slices, one per head. The last n token ids are hashed by `ngram_heads`
-    independent hash functions, head k into slice k, and the rows found are concatenated and
-    projected up to hidden_size by a learned Linear. Slices are not shared between heads, so a row
-    is always read through the same slice of the projection. The same parameter budget as a few
-    wide rows buys many more buckets, and a collision under one hash is undone by the others.
-    Positions before the start of the text see the pad id as history, exactly as left padding does."""
-
-    def __init__(self, config: BudgieConfig):
-        super().__init__()
-        self.orders, self.buckets, self.pad_id = config.ngram_orders, config.ngram_buckets, config.pad_token_id
-        self.heads, dim = config.ngram_heads, config.ngram_dim
-        self.rows_per_head = self.buckets // self.heads
-        self.tables = nn.ModuleList([nn.Embedding(self.buckets, dim) for _ in self.orders])
-        self.proj = nn.ModuleList([nn.Linear(self.heads * dim, config.hidden_size, bias=False) for _ in self.orders])
-
-    @staticmethod
-    def _mix(h):
-        """Avalanche a 31-bit hash (the murmur3 finalizer, cut to 31 bits): every output bit depends on
-        every input bit. Without it the low bits of a polynomial hash keep lattice structure, and taking
-        them mod a power of two collides badly for n-grams that differ in one token only."""
-        mask = 0x7FFFFFFF
-        h = h ^ (h >> 15)
-        h = (h * 0x2C1B3C6D) & mask
-        h = h ^ (h >> 12)
-        h = (h * 0x297A2D39) & mask
-        return h ^ (h >> 15)
-
-    def raw_hashes(self, ctx, n, keep, T, sample_pos=None):
-        """The hash of the n-gram ending at each of the T positions, per head: [B, T, heads], in
-        [0, 2^31). `ctx` is the previous `keep` token ids followed by the T current ones. Each head
-        is a polynomial hash mod 2^31 - 1 with its own multiplier, then mixed (all products stay below
-        2^61, so int64 never overflows). sample_pos [B, T] (documents.py): history from before a token's
-        document start is the pad id."""
-        back = [ctx[:, keep - j : keep - j + T] for j in range(n)]   # current token, then one further back each time
-        if sample_pos is not None:
-            back = [b if j == 0 else torch.where(sample_pos > j, b, self.pad_id) for j, b in enumerate(back)]
-        out = []
-        for base in NGRAM_HASH_BASES[: self.heads]:
-            h = torch.full_like(ctx[:, keep:], 7919 * n)
-            for b in back:
-                h = (h * base + b + 1) % 2147483647
-            out.append(self._mix(h))
-        return torch.stack(out, -1)
-
-    def bucket_ids(self, ctx, n, keep, T, sample_pos=None):
-        """Row indices [B, T, heads]: head k's hash taken mod the slice size and offset into slice k."""
-        offsets = torch.arange(self.heads, device=ctx.device) * self.rows_per_head
-        return self.raw_hashes(ctx, n, keep, T, sample_pos) % self.rows_per_head + offsets
-
-    def forward(self, x, ids, cache: BudgieCache | None = None, sample_pos=None):
-        """Returns x plus the n-gram embeddings of `ids` [B, T]. With a cache, the previous tokens
-        come from it and it is updated, so decoding one token at a time matches a full forward."""
-        if not self.orders:
-            return x
-        keep, (B, T) = max(self.orders) - 1, ids.shape
-        hist = cache.last_ids if cache is not None and cache.last_ids is not None else ids.new_full((B, keep), self.pad_id)
-        ctx = torch.cat([hist, ids], 1)  # the previous `keep` ids, then these
-        for n, table, proj in zip(self.orders, self.tables, self.proj):
-            rows = look_up(table, self.bucket_ids(ctx, n, keep, T, sample_pos))  # [B, T, heads, dim]
-            x = x + proj(rows.reshape(B, T, -1))
-        if cache is not None and keep:
-            cache.last_ids = ctx[:, -keep:].clone()
-        return x
-
-
-class BudgieEmbedding(nn.Module):
-    """AdaptiveInput plus HashedNgramEmbedding: the model's input."""
-
-    def __init__(self, config: BudgieConfig):
+    def __init__(self, config: Budgie2Config):
         super().__init__()
         self.fp32_residual = config.fp32_residual
         self.adaptive = AdaptiveInput(config)
-        self.ngram = HashedNgramEmbedding(config)
+        self.engram = EngramMemory(config) if config.has_engram else None
 
     def set_vocab_order(self, order):
         self.adaptive.set_vocab_order(order)
 
-    def forward(self, ids, cache: BudgieCache | None = None, sample_pos=None):
+    def forward(self, ids):
         x = self.adaptive(ids)
-        if self.fp32_residual:
-            x = x.float()
-        return self.ngram(x, ids, cache, sample_pos)
+        return x.float() if self.fp32_residual else x
+
+    def memory(self, ids, cache: Budgie2Cache | None = None, sample_pos=None):
+        """Engram memory vectors [B, T, memory_dim] of ids, or None without Engram."""
+        return None if self.engram is None else self.engram(ids, cache, sample_pos)

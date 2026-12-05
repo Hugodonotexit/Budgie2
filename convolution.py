@@ -18,7 +18,7 @@ except Exception as e:  # not installed, or its compiled extension was built aga
     _CAUSAL_CONV1D_ERROR = f"{type(e).__name__}: {e}"
 
 logger = logging.get_logger(__name__)
-DOC_KERNEL = os.environ.get("BUDGIE_DOC_CONV_KERNEL", "1") != "0"   # document-masked rows through the kernel (seq_idx)
+DOC_KERNEL = os.environ.get("BUDGIE2_DOC_CONV_KERNEL", "1") != "0"   # document-masked rows through the kernel (seq_idx)
 if causal_conv1d_fn is None:
     logger.warning(f"causal-conv1d is not usable ({_CAUSAL_CONV1D_ERROR}); using the PyTorch fallback")
 
@@ -33,7 +33,7 @@ if causal_conv1d_fn is not None:
     # it as a single opaque node and fuses the code around it. Called directly, causal-conv1d's
     # autograd.Function writes into a strided `out=` buffer, which torch.compile cannot trace: every
     # conv was a graph break.
-    @torch.library.custom_op("budgie::causal_conv1d", mutates_args=())
+    @torch.library.custom_op("budgie2::causal_conv1d", mutates_args=())
     def _kernel_conv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return causal_conv1d_fwd_function(_kernel_layout(x), weight, None, None, None, None, False)
 
@@ -41,7 +41,7 @@ if causal_conv1d_fn is not None:
     def _(x, weight):
         return torch.empty_like(_kernel_layout(x))
 
-    @torch.library.custom_op("budgie::causal_conv1d_backward", mutates_args=())
+    @torch.library.custom_op("budgie2::causal_conv1d_backward", mutates_args=())
     def _kernel_conv_backward(x: torch.Tensor, weight: torch.Tensor, dout: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         dx, dweight, _, _ = causal_conv1d_bwd_function(_kernel_layout(x), weight, None, _kernel_layout(dout),
                                                         None, None, None, None, False, False)
@@ -64,7 +64,7 @@ if causal_conv1d_fn is not None:
     # reads across a document start. Needs the channel-last layout. Replaces the shifted-and-masked PyTorch path for
     # document-masked rows, which saved every shifted copy for backward (2.6 GiB of the 3-V100 run's activations,
     # 2026-11-29).
-    @torch.library.custom_op("budgie::causal_conv1d_doc", mutates_args=())
+    @torch.library.custom_op("budgie2::causal_conv1d_doc", mutates_args=())
     def _kernel_conv_doc(x: torch.Tensor, weight: torch.Tensor, seq_idx: torch.Tensor) -> torch.Tensor:
         return causal_conv1d_fwd_function(x, weight, None, seq_idx, None, None, False)
 
@@ -72,7 +72,7 @@ if causal_conv1d_fn is not None:
     def _(x, weight, seq_idx):
         return torch.empty_like(x)
 
-    @torch.library.custom_op("budgie::causal_conv1d_doc_backward", mutates_args=())
+    @torch.library.custom_op("budgie2::causal_conv1d_doc_backward", mutates_args=())
     def _kernel_conv_doc_backward(x: torch.Tensor, weight: torch.Tensor, seq_idx: torch.Tensor,
                                   dout: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if dout.stride(1) != 1:                       # the kernel wants dout channel-last too

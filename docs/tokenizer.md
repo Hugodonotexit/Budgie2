@@ -31,7 +31,7 @@
   fill-in-the-middle sentinels. `<|image|>`, `<|image_start|>`, `<|image_end|>` and `<|image_row|>` (2026-11-06,
   ids 18–21, never seen in any training shard) mark images: see the README's Images section. Message content may be a list of parts
   (`{"type": "text", "text": ...}`, `{"type": "image"}`); the template writes one `<|image|>` per image and
-  `BudgieProcessor` expands it to the image's span (rows of `<|image|>`, each ended by `<|image_row|>`).
+  `Budgie2Processor` expands it to the image's span (rows of `<|image|>`, each ended by `<|image_row|>`).
 * **Plain `tok(text)` returns `<bos> text`**, with no trailing `<eos>`: the post-processor adds `<bos>` only (for a
   pair, `tok(a, b)` is `<bos> a b`). So a prompt can be continued as it is, and benchmark harnesses that tokenize
   with special tokens on (lm-evaluation-harness with `add_bos_token=True`) give every context and continuation a

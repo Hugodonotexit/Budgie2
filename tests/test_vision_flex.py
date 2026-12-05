@@ -4,8 +4,8 @@ computed densely). 2026-12-01."""
 import pytest
 import torch
 
-from budgie.configuration_budgie import DEFAULT_VISION_CONFIG
-from budgie.vision import _window_order, flex_fits, flex_length, flex_sparse_attention_2d, sparse_attention_2d
+from budgie2.configuration_budgie2 import DEFAULT_VISION_CONFIG
+from budgie2.vision import _window_order, flex_fits, flex_length, flex_sparse_attention_2d, sparse_attention_2d
 
 TOWER = DEFAULT_VISION_CONFIG["tower"]
 
@@ -58,7 +58,7 @@ def test_tiles_cover_the_mask(h, w, select, monkeypatch):
     """The tile lists the GPU kernel walks: every (query, key) pair the mask allows is in a listed tile, and every tile
     listed as full allows every pair (FlexAttention skips mask_mod there)."""
     from torch.nn.attention.flex_attention import create_mask
-    from budgie import sparse
+    from budgie2 import sparse
     seen = {}
     real = sparse.dense_flex
 

@@ -1,20 +1,20 @@
-"""The linear branch's hand-written backward paths (BUDGIE_BRANCH_MANUAL): gated_delta_manual.GatedDeltaChunks and
+"""The linear branch's hand-written backward paths (BUDGIE2_BRANCH_MANUAL): gated_delta_manual.GatedDeltaChunks and
 kda_manual.KDAChunks against autograd through the chunked forms and the token-by-token fp64 references, on the CPU in
 fp64. Outputs, final state and the gradients of q, k, v, lam, beta and the carried-in state; normalized inputs (eps
 None) and raw projections normalized inside (eps); document starts inside chunks, a leftover partial chunk, KDA decays
 above the cap; torch.autograd.gradcheck of both Functions. Ported from the development scripts
 gdn_v100/kda/test_kda_manual.py.
 
-What needs CUDA is not tested here: the Triton state scan (BUDGIE_BRANCH_SCAN=triton, tests/test_state_scan.py),
-torch.compile of the pieces (BUDGIE_BRANCH_COMPILE) and the fused kernels (BUDGIE_BRANCH_FUSED), which are not in this
+What needs CUDA is not tested here: the Triton state scan (BUDGIE2_BRANCH_SCAN=triton, tests/test_state_scan.py),
+torch.compile of the pieces (BUDGIE2_BRANCH_COMPILE) and the fused kernels (BUDGIE2_BRANCH_FUSED), which are not in this
 repository. On the CPU the manual paths take the plain loop scan and run uncompiled."""
 
 import pytest
 import torch
 from torch.nn import functional as F
 
-from budgie import gated_delta_manual, kda_manual
-from budgie.retention import (KDA_LAM_MAX, document_positions, gated_delta_chunked, gated_delta_reference, kda_chunked,
+from budgie2 import gated_delta_manual, kda_manual
+from budgie2.retention import (KDA_LAM_MAX, document_positions, gated_delta_chunked, gated_delta_reference, kda_chunked,
                               kda_reference)
 
 B, T, H, DK, DV = 2, 45, 3, 8, 6

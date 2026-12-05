@@ -1,5 +1,5 @@
 """Fused KDA kernels vs the fp64 hand-written path (kda_manual.KDAChunks in fp64 on the GPU, == kda_reference), with
-the production path (KDAChunks, fp32 / BUDGIE_BRANCH_MM products) for reference: prints "<name> <fused err> <manual err>"
+the production path (KDAChunks, fp32 / BUDGIE2_BRANCH_MM products) for reference: prints "<name> <fused err> <manual err>"
 (max abs error / max abs of the fp64 value) for O, S, dq, dk, dv, dlam, dbeta, dS0, then PASS if every fused error is below
 1e-3: the live Gated DeltaNet path's level (its fp16-operand errors vs fp64 were up to 9.6e-4, preflight_kda.py); the
 manual KDA path runs the decayed q.k / k.k products in fp32, so its own errors are smaller than any fp16-operand path's. Raw fp16 q, k, v, per-channel decays up to 0.6/token (2x the largest measured),
@@ -12,14 +12,14 @@ if os.environ.get("AIENV_SITE"):
 if os.environ.get("PKG"):                                   # else the installed budgie (pip install -e .)
     sys.path.insert(0, os.environ["PKG"])
 sys.path.insert(0, HERE)
-os.environ.setdefault("BUDGIE_BRANCH_MM", "fp16")
+os.environ.setdefault("BUDGIE2_BRANCH_MM", "fp16")
 import torch
-from budgie import kda_manual
-from budgie.retention import document_positions
+from budgie2 import kda_manual
+from budgie2.retention import document_positions
 import fused
 
 dev = "cuda"
-print("gpu", torch.cuda.get_device_name(), "| BUDGIE_BRANCH_MM", os.environ.get("BUDGIE_BRANCH_MM"))
+print("gpu", torch.cuda.get_device_name(), "| BUDGIE2_BRANCH_MM", os.environ.get("BUDGIE2_BRANCH_MM"))
 
 
 def inputs(B, n, H, starts, seed=0, lam_lo=-12.0, lam_hi=-0.5, carried=0):
@@ -94,7 +94,7 @@ if "--no-time" not in sys.argv:
 # same lam computed by torch; gradients of xh and aup included
 import math
 import torch.nn.functional as F
-from budgie.retention import KDA_LAM_MAX
+from budgie2.retention import KDA_LAM_MAX
 B, n, H = 2, 3, 3
 q, k, v, dp, _, beta, S0, gO, gS = inputs(B, n, H, [(0, 0), (0, 200), (1, 77)], carried=50)
 gen = torch.Generator(device="cpu").manual_seed(7)

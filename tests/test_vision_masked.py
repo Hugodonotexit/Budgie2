@@ -1,10 +1,10 @@
-"""BudgieViT with `keep` (masked image modelling, train_tower_mae.py): only the kept patches go through the tower."""
+"""Budgie2ViT with `keep` (masked image modelling, train_tower_mae.py): only the kept patches go through the tower."""
 
 import pytest
 import torch
 
-from budgie import DEFAULT_VISION_CONFIG
-from budgie.vision import BudgieViT, Layout, apply_rotary, rotary_angles, window_attention
+from budgie2 import DEFAULT_VISION_CONFIG
+from budgie2.vision import Budgie2ViT, Layout, apply_rotary, rotary_angles, window_attention
 
 # 8 px patches; layer 0 windowed (4 x 4), layer 1 global (dense up to 64 patches); 3 x 3 convs, a 3-stage conv stem
 TOWER = {**DEFAULT_VISION_CONFIG["tower"], "hidden_size": 16, "intermediate_size": [24, 32, 24], "num_hidden_layers": 2,
@@ -15,7 +15,7 @@ PATCH_DIM = 8 * 8 * 3
 
 def tower(seed=0, **over):
     torch.manual_seed(seed)
-    t = BudgieViT({**TOWER, **over}).double().eval()
+    t = Budgie2ViT({**TOWER, **over}).double().eval()
     with torch.no_grad():                               # convs off identity, so they mix neighbours
         for m in t.modules():
             if hasattr(m, "k") and hasattr(m, "weight") and m.weight.dim() == 3:

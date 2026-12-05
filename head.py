@@ -5,7 +5,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from .kernels import IGNORE, linear_cross_entropy, use
-from .configuration_budgie import BudgieConfig
+from .configuration_budgie2 import Budgie2Config
 from .embeddings import AdaptiveInput
 
 LOSS_CHUNK = 2048  # tokens whose vocabulary logits exist at the same time when computing the loss
@@ -23,7 +23,7 @@ class AdaptiveSoftmaxHead(nn.Module):
 
     The table is passed to each call, not stored, so its weights are not registered twice."""
 
-    def __init__(self, config: BudgieConfig):
+    def __init__(self, config: Budgie2Config):
         super().__init__()
         self.cuts, self.softcap = config.adaptive_cuts, config.logit_softcap
         # sequence_nll goes through Liger's kernel only for rows at least this long (None / 0: never). It costs 7-12 ms per

@@ -6,7 +6,7 @@ import pathlib
 import pytest
 from transformers import AutoTokenizer, GenerationConfig
 
-from budgie import BudgieConfig
+from budgie2 import Budgie2Config
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 THINK = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]
@@ -18,31 +18,20 @@ def tok():
 
 
 def test_config_json_loads_and_points_at_files_in_this_repo():
-    cfg = BudgieConfig.from_pretrained(ROOT)
-    assert cfg.model_type == "budgie" and cfg.num_hidden_layers == len(cfg.layer_pattern) * cfg.num_blocks
+    cfg = Budgie2Config.from_pretrained(ROOT)
+    assert cfg.model_type == "budgie2" and cfg.num_hidden_layers == len(cfg.layer_pattern) * cfg.num_blocks
     for target in json.loads((ROOT / "config.json").read_text())["auto_map"].values():
         assert (ROOT / (target.split(".")[0] + ".py")).exists(), target
 
 
-def test_default_layer_structure():
-    cfg = BudgieConfig()
-    assert cfg.block_pattern == ["S", "D2-4", "D4-16", "D16-64", "D4-16", "D2-4", "S", "SUM", "D32-128", "D64-256", "G_shared"]
-    assert cfg.num_hidden_layers == 80 and cfg.has_branch and cfg.branch_pos == 7 and cfg.layer_pattern[cfg.branch_pos] == "D32-128"
-    assert (cfg.hidden_size, cfg.num_attention_heads, cfg.head_dim) == (1024, 8, 128) and cfg.intermediate_size == [1280] * 3
-    assert cfg.attention_types["S"]["kv_heads"] == 4 and cfg.lin_rule == "gated_delta" and cfg.adaptive_cutoffs == [16384, 32768, 40000] and cfg.vision_config is None
-    assert cfg.attention_types["D2-4"] == {"window": 2048, "dilation": 2, "conv": 2, "rope": True, "kv_heads": 4}
-    assert cfg.attention_types["D4-16"] == {"window": 4096, "dilation": 4, "conv": 4, "rope": True, "kv_heads": 4}
-    assert cfg.attention_types["D16-64"] == {"window": 16384, "dilation": 4, "conv": 4, "rope": True, "kv_heads": 2}
-    assert cfg.attention_types["D32-128"] == {"window": 32768, "dilation": 4, "conv": 4, "rope": True, "kv_heads": 2}
-    assert cfg.attention_types["D64-256"] == {"window": 65536, "dilation": 4, "conv": 4, "rope": True, "kv_heads": 1}
-    assert cfg.attention_types["G_shared"] == {"window": None, "dilation": 1, "conv": 4, "rope": False, "kv_heads": 4}
-    kinds = cfg.layer_kinds
-    readers = {i for i in cfg.kv_share}
-    assert {kinds[i] for i in readers} == {"D32-128", "D64-256", "G_shared"}   # the short and mid kinds keep their own
-    size = len(cfg.layer_pattern)
-    sparse = [i for i in range(cfg.num_hidden_layers) if cfg.sparse_spec(i)]
-    assert sparse == [b * size + size - 1 for b in (1, 3, 5, 7)] and all(i in readers for i in sparse)   # blocks 2, 4, 6, 8's global layers
-    assert json.loads((ROOT / "config.json").read_text())["block_pattern"] == cfg.block_pattern, "config.json is stale: regenerate it"
+def test_config_json_is_the_default_config():
+    """config.json is Budgie2Config() written out (regenerate it with Budgie2Config().to_json_file after changing a
+    default); the layer structure itself is checked in test_model.test_default_config."""
+    on_disk = json.loads((ROOT / "config.json").read_text())
+    fresh = Budgie2Config().to_dict()
+    for key in ("block_pattern", "mixer_types", "kv_share", "hidden_size", "num_blocks", "intermediate_size",
+                "engram_layers", "kda_state_dtype"):
+        assert json.loads(json.dumps(fresh[key])) == on_disk[key], f"config.json is stale ({key}): regenerate it"
 
 
 def test_generation_config_stops_on_eos_and_end_of_turn(tok):
@@ -51,7 +40,7 @@ def test_generation_config_stops_on_eos_and_end_of_turn(tok):
 
 
 def test_tokenizer_matches_the_config(tok):
-    cfg = BudgieConfig.from_pretrained(ROOT)
+    cfg = Budgie2Config.from_pretrained(ROOT)
     assert len(tok) == cfg.vocab_size
     assert (tok.pad_token_id, tok.bos_token_id, tok.eos_token_id) == (cfg.pad_token_id, cfg.bos_token_id, cfg.eos_token_id)
 
@@ -78,7 +67,7 @@ def test_plain_tokenization_is_bos_text_without_eos(tok):
 
 
 def test_model_max_length_matches_the_config(tok):
-    assert tok.model_max_length == BudgieConfig.from_pretrained(ROOT).max_position_embeddings == 1048576
+    assert tok.model_max_length == Budgie2Config.from_pretrained(ROOT).max_position_embeddings == 1048576
     assert len(tok("word " * 3000)["input_ids"]) > 1024
 
 
@@ -132,3 +121,20 @@ def test_tool_calls_and_responses(tok):
     assert ('<|assistant|>\n<think>\n\n</think>\n\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>\n'
             '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Rome"}}\n</tool_call><|end|>\n') in out
     assert out.endswith("<|user|>\n<tool_response>\n18C\n</tool_response>\n<tool_response>\n20C\n</tool_response><|end|>\n<|assistant|>\n<think>\n")
+
+
+def test_size_report_of_the_default_config():
+    """tools/count_params.py on Budgie2Config(): 2.20B parameters, 1,780 cache bytes per token at long range."""
+    import importlib.util
+    import torch
+    spec = importlib.util.spec_from_file_location("count_params", ROOT / "tools" / "count_params.py")
+    cp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp)
+    cfg = Budgie2Config()
+    with torch.device("meta"):
+        model = cp.Budgie2ForCausalLM(cfg)
+    total = sum(p.numel() for p in model.parameters())
+    assert 2.19e9 < total < 2.21e9, total
+    assert round(cp.long_range_bytes(cfg)) == 1780      # MQA keeps (262,144 - 1) * 4 tokens: 4 short of 1M
+    grow, fixed = cp.cache_bytes(cfg, 1 << 20)
+    assert 1.8 < (grow + fixed) / 2**30 < 1.9

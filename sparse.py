@@ -41,8 +41,8 @@ from . import kernels
 
 # attention-score (and gathered K/V) elements per batch of query groups; with grad on, batches are checkpointed whenever
 # more than one is needed, so a budget that covers the whole sequence saves the recompute (and costs that memory).
-# BUDGIE_SPARSE_BUDGET overrides (2026-11-29, V100 speed work).
-BUDGET = int(os.environ.get("BUDGIE_SPARSE_BUDGET", 1 << 25))
+# BUDGIE2_SPARSE_BUDGET overrides (2026-11-29, V100 speed work).
+BUDGET = int(os.environ.get("BUDGIE2_SPARSE_BUDGET", 1 << 25))
 NEG = float("-inf")
 
 
@@ -133,9 +133,9 @@ def _gather_eager(x, tok):
 # checkpoint() that sparse_attention wraps _attend_groups in makes dynamo run the WHOLE checkpointed function eagerly
 # (every sparse-global layer at 4096 tokens: ~300 eager ops and ~370 copies per micro batch, forward + recompute +
 # backward; 2026-12-04, gdn_v100/copy_trace.py). As a custom op it is one opaque node instead: no fusion, no graph
-# break. Forward torch.gather, backward the scatter-add torch.gather's own autograd does. BUDGIE_SPARSE_GATHER_OP=0:
+# break. Forward torch.gather, backward the scatter-add torch.gather's own autograd does. BUDGIE2_SPARSE_GATHER_OP=0:
 # the old disabled function.
-@torch.library.custom_op("budgie::gather_tokens", mutates_args=())
+@torch.library.custom_op("budgie2::gather_tokens", mutates_args=())
 def _gather_op(x: torch.Tensor, tok: torch.Tensor) -> torch.Tensor:
     return _gather_eager(x, tok)
 
@@ -147,7 +147,7 @@ def _(x, tok):
     return x.new_empty(B, Hkv, nG, L, D)
 
 
-@torch.library.custom_op("budgie::gather_tokens_backward", mutates_args=())
+@torch.library.custom_op("budgie2::gather_tokens_backward", mutates_args=())
 def _gather_op_backward(grad: torch.Tensor, tok: torch.Tensor, Tk: int) -> torch.Tensor:
     B, Hkv, nG, L, D = grad.shape
     idx = tok.reshape(B, 1, nG * L, 1).expand(B, Hkv, nG * L, D)
@@ -173,7 +173,7 @@ def _gather_backward(ctx, grad):
 
 _gather_op.register_autograd(_gather_backward, setup_context=_gather_setup)
 
-GATHER_OP = os.environ.get("BUDGIE_SPARSE_GATHER_OP", "1") == "1"
+GATHER_OP = os.environ.get("BUDGIE2_SPARSE_GATHER_OP", "1") == "1"
 _gather = _gather_op if GATHER_OP else torch.compiler.disable(_gather_eager)
 
 
@@ -321,8 +321,8 @@ def _attend_chunks(qg, k, v, kc, vc, c_mask, tok, tok_ok, locc, loc_ok, sinks, s
 # propagation through an indirect index), which left the whole call eager. So the chunk loop is a graph break of its
 # own and _attend_groups runs as a separately compiled function (one graph per chunk shape) under checkpoint: the
 # attention maths compiled, the selection code compiled with the layer, nothing fused across. Eager callers (no
-# compiled layer) keep the plain function. BUDGIE_SPARSE_SEPARATE_COMPILE=0: _attend_groups traced into the layer.
-SEPARATE_COMPILE = os.environ.get("BUDGIE_SPARSE_SEPARATE_COMPILE", "1") == "1"
+# compiled layer) keep the plain function. BUDGIE2_SPARSE_SEPARATE_COMPILE=0: _attend_groups traced into the layer.
+SEPARATE_COMPILE = os.environ.get("BUDGIE2_SPARSE_SEPARATE_COMPILE", "1") == "1"
 
 
 @functools.cache
@@ -359,7 +359,7 @@ def initial_state(q_before, p0, kc, blk_ok, scale, spec, q_ok=None):
 
 FLEX_BLOCK = 128            # tile size of the block mask; must be a multiple of `group` and `compress`
 FLEX_FORCE = False          # tests: use the FlexAttention path on any device (eager flex on the CPU)
-FLEX_KERNEL_OPTIONS = json.loads(os.environ["BUDGIE_FLEX_OPTIONS"]) if os.environ.get("BUDGIE_FLEX_OPTIONS") else None
+FLEX_KERNEL_OPTIONS = json.loads(os.environ["BUDGIE2_FLEX_OPTIONS"]) if os.environ.get("BUDGIE2_FLEX_OPTIONS") else None
 
 
 def use_flex(q, spec):

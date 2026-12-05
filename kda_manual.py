@@ -3,7 +3,7 @@
 Same math, arguments and results as retention.kda_chunked (see retention._kda_chunk_terms), as one autograd.Function
 that keeps only the raw q, k, v (fp16 in training), lam, beta, doc_pos, X = [Uv | W] and the states entering each chunk;
 the backward recomputes the S-independent chunk terms. The state scans are gated_delta_manual's (Triton with
-BUDGIE_BRANCH_SCAN=triton): the KDA scan S' = M S + N has the same form, only M = Diag(a) - Kt^T W is no longer a
+BUDGIE2_BRANCH_SCAN=triton): the KDA scan S' = M S + N has the same form, only M = Diag(a) - Kt^T W is no longer a
 multiple of I plus a low-rank term (it was a full matrix there already).
 
 Per chunk and head (row i, column j, channel c, L tokens; S = state entering the chunk; m = the middle row L // 2):
@@ -153,19 +153,14 @@ PATHS = {}    # which path each call took (counted when traced under torch.compi
 
 
 def _fused():
-    """gdn_v100/kda/fused/fused.py (FusedKDAChunks, build/kda_fused.so), loaded by path: next to the live package
-    (hsa-transformers/budgie -> gdn_v100/kda/fused), to the development copy (gdn_v100/kda/budgie -> ../fused), else
-    the repo's own fused/kda."""
+    """The repo's own fused/kda/fused.py (FusedKDAChunks, FusedKDAGate), loaded by path. Budgie 2 never loads Budgie 1's
+    development copies next to the repo, so a kernel built for the live Budgie 1 run is not picked up by accident."""
     global _fused_mod
     if _fused_mod is None:
         import importlib.util
         import os
-        here = os.path.dirname(os.path.abspath(__file__))
-        for path in (os.path.join(here, "..", "gdn_v100", "kda", "fused", "fused.py"), os.path.join(here, "..", "fused", "fused.py"),
-                     os.path.join(here, "fused", "kda", "fused.py")):     # last: the repo's own copy (fused/kda)
-            if os.path.exists(path):
-                break
-        spec = importlib.util.spec_from_file_location("budgie_kda_fused", path)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fused", "kda", "fused.py")
+        spec = importlib.util.spec_from_file_location("budgie2_kda_fused", path)
         _fused_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_fused_mod)
         _fused_mod.load()
@@ -258,7 +253,7 @@ def kda_chunked_manual(q, k, v, lam, beta, doc_pos, S_init=None, chunk=64, eps=N
             args = (q[:, lo:hi].reshape(B, n, L, H, dk), k[:, lo:hi].reshape(B, n, L, H, dk),
                     v[:, lo:hi].reshape(B, n, L, H, dv), doc_pos[:, lo:hi].reshape(B, n, L),
                     lam[:, lo:hi].reshape(B, n, L, H, dk), beta[:, lo:hi].reshape(B, n, L, H))
-            if G.FUSED and eps is not None and _fused().ok(*args):    # BUDGIE_BRANCH_FUSED: full chunks of fp16 heads
+            if G.FUSED and eps is not None and _fused().ok(*args):    # BUDGIE2_BRANCH_FUSED: full chunks of fp16 heads
                 PATHS['fused'] = PATHS.get('fused', 0) + 1
                 o, S = _fused().FusedKDAChunks.apply(*args, S, eps)
             else:

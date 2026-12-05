@@ -1,7 +1,7 @@
 """Fused forward kernels (gdn_fused fwd + out) vs gated_delta_manual's forward, at the stage-4 shape on one GPU.
 
 Reference: _fwd_a in fp64 (plain matmuls, triangular solve) on the same raw fp16 inputs. Compared against it: the fused
-kernel and the current production path (_fwd_a with fp16 matmul operands, BUDGIE_BRANCH_MM=fp16). Reports, per output,
+kernel and the current production path (_fwd_a with fp16 matmul operands, BUDGIE2_BRANCH_MM=fp16). Reports, per output,
 max |error| / max |reference|. Then the whole forward (chunk terms -> state scan -> outputs) both ways, and timings.
     PKG=<repo with budgie> python fused/gdn/test_fwd.py [--T 4096] [--docs 3]"""
 import argparse, os, sys, time
@@ -10,8 +10,8 @@ if os.environ.get("PKG"):                                   # else the installed
     sys.path.insert(0, os.environ["PKG"])
 sys.path.insert(0, HERE)
 import torch
-from budgie import retention as R
-from budgie import gated_delta_manual as G
+from budgie2 import retention as R
+from budgie2 import gated_delta_manual as G
 import fused
 
 ap = argparse.ArgumentParser()

@@ -1,4 +1,4 @@
-"""Image input (vision.py, processing_budgie.py) on a tiny model with a tiny random vision tower, on the CPU."""
+"""Image input (vision.py, processing_budgie2.py) on a tiny model with a tiny random vision tower, on the CPU."""
 
 import copy
 import pathlib
@@ -10,10 +10,10 @@ import torch
 from PIL import Image
 from transformers import AutoTokenizer
 
-from budgie import DEFAULT_VISION_CONFIG, BudgieConfig, BudgieForCausalLM, BudgieProcessor
-from budgie import vision
-from budgie.vision import DepthwiseConv2d, Layout, depthwise_conv2d, patches_to_image, apply_rotary, global_attention, rotary_angles, sparse_attention_2d, window_attention
-from budgie.processing_budgie import (IMAGE, IMAGE_END, IMAGE_ROW, IMAGE_START, collapse_images, expand_images, fit_image,
+from budgie2 import DEFAULT_VISION_CONFIG, Budgie2Config, Budgie2ForCausalLM, Budgie2Processor
+from budgie2 import vision
+from budgie2.vision import DepthwiseConv2d, Layout, depthwise_conv2d, patches_to_image, apply_rotary, global_attention, rotary_angles, sparse_attention_2d, window_attention
+from budgie2.processing_budgie2 import (IMAGE, IMAGE_END, IMAGE_ROW, IMAGE_START, collapse_images, expand_images, fit_image,
                                       image_patches, image_span)
 
 from test_model import VOCAB, tiny_config, tiny_model
@@ -63,8 +63,8 @@ def pixels(grids, seed=4, longest=None):
     return {"pixel_values": px, "pixel_attention_mask": mask, "spatial_shapes": torch.tensor([[2 * r, 2 * c] for r, c in grids])}
 
 
-def test_default_text_plus_vision_is_under_2b():
-    cfg = BudgieConfig(vision_config=DEFAULT_VISION_CONFIG)
+def test_default_vision_tower_and_projector_sizes():
+    cfg = Budgie2Config(vision_config=DEFAULT_VISION_CONFIG)
     t, d = cfg.vision_config["tower"], cfg.hidden_size
     widths = [t["hidden_size"], *t["intermediate_size"], t["hidden_size"]]
     k2 = t["conv"] ** 2
@@ -79,12 +79,12 @@ def test_default_text_plus_vision_is_under_2b():
     wide = 4 * t["hidden_size"]
     projector = 2 * wide + wide * d + d + d * d + d
     with torch.device("meta"):
-        text = sum(p.numel() for p in BudgieForCausalLM(BudgieConfig()).parameters())
-        full = BudgieForCausalLM(cfg)
+        text = sum(p.numel() for p in Budgie2ForCausalLM(Budgie2Config()).parameters())
+        full = Budgie2ForCausalLM(cfg)
     assert sum(p.numel() for p in full.model.vision.tower.stem.parameters()) == stem
     assert sum(p.numel() for p in full.model.vision.tower.parameters()) == tower
     assert sum(p.numel() for p in full.parameters()) - text == tower + projector
-    assert text + tower + projector < 2_000_000_000
+    assert tower + projector < 100_000_000            # Budgie 2: ~2.2B text + ~89M vision (Budgie 1 kept the sum < 2B)
     assert cfg.image_pixels_per_token == 32
 
 
@@ -301,10 +301,10 @@ def test_default_tower_has_four_global_layers_and_pool_scores_start_at_zero():
 
 
 def test_text_only_config_is_unchanged_and_vision_config_round_trips(tmp_path):
-    assert "vision_config" not in BudgieConfig().to_dict()
+    assert "vision_config" not in Budgie2Config().to_dict()
     cfg = tiny_config(vision_config=TINY_VISION)
     cfg.save_pretrained(tmp_path)
-    assert BudgieConfig.from_pretrained(tmp_path).vision_config == cfg.vision_config
+    assert Budgie2Config.from_pretrained(tmp_path).vision_config == cfg.vision_config
 
 
 @pytest.mark.parametrize("bad", [{"pixel_shuffle": 0}, {"min_image_tokens": 100}, {"image_token_id": 1},
@@ -332,21 +332,23 @@ def test_images_go_in_at_the_placeholders_and_only_affect_later_tokens():
         b = model(ids, **pixels(grids, seed=9)).logits
         c = model(ids).logits                                      # placeholders as plain token embeddings
     first = int((ids[0] == IMG).nonzero()[0])
-    assert torch.equal(a[:, :first], b[:, :first])                # causal: nothing before the first image changes
+    # causal: nothing before the first image changes (up to rounding: KDA's chunked form scales each chunk around its
+    # middle token, so later tokens of a chunk move the rounding, not the result)
+    assert (a[:, :first] - b[:, :first]).abs().max() < 1e-5
     assert not torch.allclose(a[:, first:], b[:, first:]) and not torch.allclose(a, c)
     second = int((ids[0] == IMG).nonzero()[6])                    # the second image only reaches what comes after it
     p1, p2 = pixels(grids), pixels(grids)
     p2["pixel_values"][1] = pixels(grids, seed=11)["pixel_values"][1]
     with torch.no_grad():
         a, b = model(ids, **p1).logits, model(ids, **p2).logits
-    assert torch.equal(a[:, :second], b[:, :second]) and not torch.allclose(a[:, second:], b[:, second:])
+    assert (a[:, :second] - b[:, :second]).abs().max() < 1e-5 and not torch.allclose(a[:, second:], b[:, second:])
 
 
 def test_projected_features_land_row_major_and_rows_tokens_stay_text():
     model = vision_model()
     grids = [(2, 3)]
     ids, px = image_ids(3, grids, 2), pixels(grids)
-    x = model.model.embed(ids, None)
+    x = model.model.embed(ids)
     out = model.model.put_images(x, ids, **px)
     feats = model.model.vision(**px)
     assert torch.allclose(out[0, ids[0] == IMG], feats) and torch.equal(out[0, ids[0] != IMG], x[0, ids[0] != IMG])
@@ -449,7 +451,7 @@ def test_generate_with_an_image_matches_the_uncached_forward():
 def test_save_and_load_with_vision(tmp_path):
     model = vision_model()
     model.save_pretrained(tmp_path)
-    back = BudgieForCausalLM.from_pretrained(tmp_path).eval()
+    back = Budgie2ForCausalLM.from_pretrained(tmp_path).eval()
     grids = [(3, 2)]
     ids = image_ids(3, grids, 3)
     with torch.no_grad():
@@ -490,7 +492,7 @@ def test_chat_template_writes_one_placeholder_per_image(tok):
 
 
 def test_processor_sizes_expands_and_feeds_the_model(tok):
-    proc = BudgieProcessor(tok, tiny_config(vision_config=TINY_VISION))
+    proc = Budgie2Processor(tok, tiny_config(vision_config=TINY_VISION))
     rng = np.random.default_rng(0)
     wide = Image.fromarray(rng.integers(0, 255, (50, 110, 3), dtype=np.uint8))       # 16 px tokens: 3 x 7
     tall = Image.fromarray(rng.integers(0, 255, (64, 30, 3), dtype=np.uint8)).convert("L")
