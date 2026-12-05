@@ -1,15 +1,41 @@
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
+*.egg
 build/
 dist/
-.pytest_cache/
 .venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
 
-# weights and trainer state belong on the Hub / in release assets, not in git
+# fused CUDA kernels (fused/*/fused.py builds build/<lib>.so on first use)
+*.so
+*.o
+*.ninja*
+.ninja_deps
+.ninja_log
+
+# weights, checkpoints and trainer state belong on the Hub / in release assets, not in git
 *.safetensors
 *.bin
 *.pt
 *.pth
+*.ckpt
 *.gguf
 checkpoint-*/
+runs/
+wandb/
+*.log
+
+# local settings and secrets
+.env
+.env.*
+.claude/settings.local.json
+.vscode/
+.idea/
+*.swp
+.DS_Store

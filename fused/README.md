@@ -1,11 +1,13 @@
-# Fused branch kernels
+# Fused KDA kernels
 
-CUDA kernels for the retention branch's chunked training path, one set per rule:
+CUDA kernels for the chunked training path of the linear-attention recurrences, carried over from Budgie 1, where they
+ran its retention branch. Budgie 2 uses the KDA set in its 50 KDA layers (`kda.py`); the Gated DeltaNet set is kept
+because the KDA code shares its scan and loader (`gated_delta_manual.py`).
 
 | Directory | Rule | Kernels (`torch.ops.<lib>.*`) |
 |---|---|---|
-| `gdn/` | Gated DeltaNet (`lin_rule: "gated_delta"`) | `fwd`, `out`, `bwd_pre`, `bwd_post` (`gdn_fused`) |
-| `kda/` | KDA (`lin_rule: "kda"`) | the same four, plus `gate_fwd` / `gate_bwd`: the decay gate λ = min(λ_h · softplus(x + a_up) / ln 2, 1.25) and its cumulative sum, fused (`kda_fused`) |
+| `gdn/` | Gated DeltaNet | `fwd`, `out`, `bwd_pre`, `bwd_post` (`gdn_fused`) |
+| `kda/` | KDA (Budgie 2's KDA layers) | the same four, plus `gate_fwd` / `gate_bwd`: the decay gate λ = min(λ_h · softplus(x + a_up) / ln 2, 1.25) and its cumulative sum, fused (`kda_fused`) |
 
 They replace the per-chunk math of the hand-written backward path (`gated_delta_manual.py`, `kda_manual.py`). There is one
 8-warp block per (row, 128-token chunk, head), and the dot products run as fp16 WMMA with fp32 accumulation. The
@@ -19,8 +21,12 @@ e^(g_i − g_j) = e^(g_i − g_b) · e^(g_b − g_j). Both factors are ≤ 1, so
 ## Use
 
 ```bash
-BUDGIE2_BRANCH_MANUAL=1 BUDGIE2_BRANCH_FUSED=1 python train.py ...   # plus BUDGIE2_BRANCH_MM=fp16, _INV=1, _SCAN=triton as in training
+BUDGIE2_BRANCH_MANUAL=1 BUDGIE2_BRANCH_FUSED=1 python <your trainer> ...   # plus BUDGIE2_BRANCH_MM=fp16, _INV=1, _SCAN=triton as Budgie 1 trained
 ```
+
+The loaders read only this repository's own `fused/` copies, never Budgie 1's development copies next to it. The
+libraries keep Budgie 1's op namespaces (`kda_fused`, `gdn_fused`), so load only one of the two packages' kernels in a
+process.
 
 The kernels run only where they apply: CUDA, fp16 raw projections, 128-token chunks, 128-dim heads, no cache and no
 padding mask. Every other call takes the manual path. Requirements:
@@ -59,8 +65,8 @@ The results on an RTX 3060 (2026-12-05):
 
 ## Speed
 
-One retention branch, forward and backward, at 4,096 tokens and 32 heads × 128, measured on an RTX 3060 with the branch
-module compiled:
+Budgie 1's retention branch, forward and backward, at 4,096 tokens and 32 heads × 128, measured on an RTX 3060 with the
+branch module compiled (a Budgie 2 KDA layer has 24 heads × 128; not measured yet):
 
 | Rule | Path | Time | Held for backward |
 |---|---|---|---|

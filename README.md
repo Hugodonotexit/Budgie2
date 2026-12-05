@@ -29,6 +29,8 @@ Each block is `KDA, SWA, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA`, every layer fo
 K/V and the CSA entries + index keys of the block before. CSA, HCA and MQA put RoPE on part of each head only (32
 dims), and those are the dims `rope_extension` (YaRN) stretches; SWA's full RoPE is never stretched.
 
+![Budgie 2 structure: the layer stack, one layer, and what each mixer kind reads](docs/structure.svg)
+
 `python tools/count_params.py` prints the breakdown (computed, not measured on a GPU):
 
 | | |
@@ -228,7 +230,8 @@ GPU-only tests (`test_kernels.py`, `test_state_scan.py`) that are skipped withou
 | `kernels.py` | optional fused kernels and their self-checks |
 | `tools/count_params.py` | parameter, cache and FLOP report |
 | `tokenizer/`, `config.json`, `generation_config.json` | tokenizer and chat template, default architecture, generation settings |
-| `docs/` | architecture and tokenizer notes, the image-input diagram |
+| `docs/` | [architecture](docs/architecture.md), [design notes and open work](docs/design.md), [tokenizer](docs/tokenizer.md); `structure.svg` (drawn from `config.json` by `make_structure_diagram.py`) and `vision.svg` (by `make_vision_diagram.py`) |
+| `CHANGELOG.md` | what changed from Budgie 1 |
 
 ## Licence
 

@@ -2,8 +2,12 @@
 
 All numbers are the defaults of `Budgie2Config()` unless stated; everything is configurable (see the
 [configuration reference](#configuration-reference)). `python tools/count_params.py` prints sizes, cache and FLOPs for
-any config. A structure diagram for Budgie 2 is not drawn yet (Budgie 1's `make_structure_diagram.py` was removed with
-its layout).
+any config; [design.md](design.md) explains the choices and lists the open work.
+
+![Budgie 2 structure](structure.svg)
+
+The diagram is drawn from `config.json` by `docs/make_structure_diagram.py` (standard library only); re-run it after
+changing the defaults.
 
 ## Layout of the stack
 

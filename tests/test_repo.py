@@ -138,3 +138,13 @@ def test_size_report_of_the_default_config():
     assert round(cp.long_range_bytes(cfg)) == 1780      # MQA keeps (262,144 - 1) * 4 tokens: 4 short of 1M
     grow, fixed = cp.cache_bytes(cfg, 1 << 20)
     assert 1.8 < (grow + fixed) / 2**30 < 1.9
+
+
+def test_structure_diagram_is_fresh(tmp_path):
+    """docs/structure.svg is what docs/make_structure_diagram.py draws from config.json (re-run it after a change)."""
+    import subprocess
+    import sys
+    before = (ROOT / "docs" / "structure.svg").read_text()
+    subprocess.run([sys.executable, str(ROOT / "docs" / "make_structure_diagram.py")], check=True, capture_output=True)
+    after = (ROOT / "docs" / "structure.svg").read_text()
+    assert after == before, "docs/structure.svg was stale (it has now been redrawn: commit it)"
