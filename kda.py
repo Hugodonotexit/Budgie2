@@ -31,11 +31,11 @@ from .retention import KDA_LAM_MAX, _recurrence
 
 
 def kda_half_lives(config: Budgie2Config, ordinal: int):
-    """Half-lives (tokens) of the heads of the `ordinal`-th KDA layer (0-based, of len(config.kda_layers())): head j
-    at fraction (j + ordinal / n) / H of the way (log2) across kda_half_life_range. The layers are staggered, so the
-    n * H heads together sit on one even grid of the range."""
+    """Half-lives (tokens) of the heads of the `ordinal`-th KDA layer (0-based, of n = config.kda_half_life_layers or
+    len(config.kda_layers())): head j at fraction (j + ordinal / n) / H of the way (log2) across kda_half_life_range.
+    The layers are staggered, so the n * H heads together sit on one even grid of the range."""
     lo, hi = config.kda_half_life_range
-    H, n = config.kda_heads, max(1, len(config.kda_layers()))
+    H, n = config.kda_heads, max(1, getattr(config, "kda_half_life_layers", None) or len(config.kda_layers()))
     span = math.log2(hi) - math.log2(lo)
     return [2.0 ** (math.log2(lo) + span * (j + ordinal / n) / H) for j in range(H)]
 

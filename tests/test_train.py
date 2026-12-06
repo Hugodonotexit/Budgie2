@@ -1,0 +1,415 @@
+"""CPU tests of the trainer (train/) on the tiny model: optimizer (Muon, stochastic rounding, ZeRO-1 sharding), data
+sampler (determinism, document masking, SFT masks, length switches, pools), depth growth, stochastic depth, KD, the
+weight EMA, checkpoint averaging, and whole runs: a step lowers the loss, and a resumed run equals the uninterrupted
+one bit for bit across a growth, a length change, stochastic depth and distillation."""
+
+import json
+import os
+import shutil
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from budgie2 import Budgie2Config, Budgie2ForCausalLM
+from budgie2.train import data, distill, drop_path, growth, hooks, muon, optim, synthetic, train
+from budgie2.train.average import average_last, export_ema
+from budgie2.train.checkpointing import checkpoint_dirs
+from budgie2.train.train_config import STAGES, load_config, piecewise, step_table, wsd
+
+
+@pytest.fixture(autouse=True)
+def few_threads():
+    """A handful of threads: the tiny model's ops are too small for more, and on a loaded host many threads are 40x
+    slower (measured), not faster."""
+    old = torch.get_num_threads()
+    torch.set_num_threads(2)
+    yield
+    torch.set_num_threads(old)
+
+
+@pytest.fixture(scope="module")
+def shards(tmp_path_factory):
+    root = str(tmp_path_factory.mktemp("data"))
+    synthetic.write_shards(root, {"web": (2, 40_000, False), "sft": (1, 20_000, True)})
+    return root
+
+
+def tiny(blocks=2, seed=0, **kw):
+    torch.manual_seed(seed)
+    base = dict(synthetic.TINY_MODEL, **kw)
+    return Budgie2ForCausalLM(Budgie2Config(**growth.model_kwargs(base, blocks))), base
+
+
+# ---------------------------------------------------------------------------------------------------- schedules
+def test_schedules():
+    assert piecewise(((0, 0.0), (10, 1.0)), 5) == 0.5 and piecewise(((0, 0.0), (10, 1.0)), 20) == 1.0
+    assert step_table(((0, 4), (6, 7), (14, 10)), 5) == 4 and step_table(((0, 4), (6, 7), (14, 10)), 14) == 10
+    lr = wsd(1e-3, 100, 1000, decay_fraction=0.1)
+    assert piecewise(lr, 50) == 5e-4 and piecewise(lr, 500) == 1e-3 and piecewise(lr, 1000) == pytest.approx(1e-4)
+    st = STAGES["1"]
+    assert st.seq_len_at(0) == 1024 and st.seq_len_at(st.phases[0].steps) == 2048 and st.seq_len_at(10 ** 9) == 4096
+    assert st.blocks_at(0, 10) == 4 and st.blocks_at(st.steps - 1, 10) == 10
+    for s in st.change_points():                 # every shape splits into whole rows on 3 ranks
+        assert st.tokens_at(s) % (st.seq_len_at(s) * 3) == 0
+
+
+def test_checkpointed_and_offloaded_layers():
+    assert train.checkpointed_layers(10, 0.0) == [] and train.checkpointed_layers(10, 1.0) == list(range(10))
+    half = train.checkpointed_layers(10, 0.5)
+    assert len(half) == 5 and half == [1, 3, 5, 7, 9]
+    off = hooks.offload_layers(10, half, 1.0)
+    assert off == [0, 2, 4, 6, 8] and hooks.offload_layers(10, half, 0.0) == []
+
+
+def test_load_config_overrides():
+    cfg = load_config("1", {"stage.kd.enabled": True, "stage.phases": [[5, 64]], "micro_tokens": 128})
+    assert cfg.stage.kd.enabled and cfg.stage.phases[0].seq_len == 64 and cfg.micro_tokens == 128
+    assert not STAGES["1"].kd.enabled                     # the table itself is untouched
+    with pytest.raises(KeyError):
+        load_config("1", {"no_such_field": 1})
+
+
+# ---------------------------------------------------------------------------------------------------- optimizer
+def test_newton_schulz_orthogonalizes():
+    torch.manual_seed(0)
+    c = torch.randn(3, 48, 80)
+    u = muon.newton_schulz(c, 5, torch.float32)
+    sv = torch.linalg.svdvals(u)
+    assert u.shape == c.shape and sv.min() > 0.5 and sv.max() < 1.3       # the quintic's band around 1
+    tall = muon.newton_schulz(c.mT, 5, torch.float32)
+    torch.testing.assert_close(tall, u.mT, atol=1e-5, rtol=1e-5)
+    assert muon.update_scale((1600, 1280), "rms", 0.2) == pytest.approx(0.2 * 40)
+    assert muon.update_scale((1600, 800), "shape", 0.2) == pytest.approx(2 ** 0.5)
+
+
+def test_stochastic_rounding_is_unbiased():
+    x = torch.full((200_000,), 1.0 + 2.0 ** -13)          # a quarter of fp16's spacing above 1.0
+    dst = torch.empty(200_000, dtype=torch.float16)
+    optim.stochastic_round_(dst, x, torch.Generator().manual_seed(0))
+    assert set(dst.float().unique().tolist()) == {1.0, 1.0 + 2.0 ** -10}
+    assert dst.float().mean().item() == pytest.approx(1.0 + 2.0 ** -13, abs=2e-6)
+    y = torch.tensor([-3.0001, 0.0, 7e-8, 65504.0 * 2])                       # negative, zero, subnormal, beyond range
+    out = torch.empty(4, dtype=torch.float16)
+    optim.stochastic_round_(out, y, torch.Generator().manual_seed(1))
+    assert out[1] == 0 and out[3] == 65504 and abs(float(out[0]) + 3.0001) < 2e-3
+
+
+def test_parameter_groups():
+    model, _ = tiny()
+    groups = {n: g for n, _, g in optim.route(model)}
+    assert groups["head.cluster_vectors"] == "embed"
+    assert all(g == "embed" for n, g in groups.items() if n.startswith("model.embed.adaptive."))
+    assert all(g == "engram_tables" for n, g in groups.items() if ".engram.tables." in n)
+    assert any(g == "indexer" for g in groups.values()) and any(g == "kda_gates" for g in groups.values())
+    for n, p in model.named_parameters():
+        if groups[n] == "muon":                                            # only matrices with both sides >= 32
+            assert p.dim() == 2 and min(p.shape) >= optim.MUON_MIN_DIM
+    assert any(g == "muon" for g in groups.values())
+
+
+def _cfg(tmp, **kw):
+    return load_config("smoke", synthetic.tiny_overrides(str(tmp), str(tmp), **kw))
+
+
+def test_one_step_lowers_the_loss(tmp_path):
+    cfg = _cfg(tmp_path)
+    model, _ = tiny()
+    opt = optim.Optimizer(model, cfg)
+    ids = torch.from_numpy(synthetic.documents(np.random.default_rng(0), 4 * 64, 300, 1).reshape(4, 64))
+    losses = []
+    for _ in range(3):
+        for p in model.parameters():
+            p.grad = None
+        loss, _ = train.forward_loss(model, ids, ids, None, 0.0)
+        loss.backward()
+        losses.append(loss.item())
+        _, _, coef = optim.grad_stats([p for p in model.parameters() if p.grad is not None], 1.0, 1.0)
+        opt.step(3e-3, coef, {n for n, p in model.named_parameters() if p.grad is not None})
+    assert losses[1] < losses[0] and losses[2] < losses[1]
+
+
+def _sharded_worker(rank, world, port, out):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    try:
+        cfg = load_config("smoke", {"model_config": synthetic.TINY_MODEL})
+        results, owned = [], 0
+        for w, shard in ((world, True), (1, False)):
+            cfg.shard_optimizer = shard
+            model, _ = tiny()
+            opt = optim.Optimizer(model, cfg, rank if shard else 0, w)
+            owned = owned or len(opt.owned())
+            ids = torch.from_numpy(synthetic.documents(np.random.default_rng(1), 2 * 48, 300, 1).reshape(2, 48))
+            for _ in range(2):
+                for p in model.parameters():
+                    p.grad = None
+                loss, _ = train.forward_loss(model, ids, ids, None, 0.0)
+                loss.backward()
+                opt.step(1e-3, 1.0, {n for n, p in model.named_parameters() if p.grad is not None})
+            results.append({n: p.detach().clone() for n, p in model.named_parameters()})
+        same = all(torch.equal(results[0][n], results[1][n]) for n in results[0])
+        if rank == 0:
+            torch.save({"same": same, "owned": owned}, out)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sharded_step_equals_unsharded(tmp_path):
+    """ZeRO-1 over 2 gloo ranks: each rank steps its own parameters and broadcasts them; the weights equal those of
+    one process stepping everything, bit for bit (the stochastic rounding is seeded per parameter, not per rank)."""
+    out = str(tmp_path / "r.pt")
+    # fork: the children inherit the `budgie2` package that conftest.py loaded (spawn would have to import it anew)
+    mp.start_processes(_sharded_worker, args=(2, 29000 + os.getpid() % 1000, out), nprocs=2, start_method="fork")
+    r = torch.load(out)
+    assert r["same"] and 0 < r["owned"] < len(optim.route(tiny()[0]))
+
+
+# ---------------------------------------------------------------------------------------------------- data
+def _sampler(root, shape=(4, 64), rank=0, mix=None, doc_mask=r"^sft", pool_dir=None, world=1):
+    mix = mix or [(0.0, {"web": 0.5, "sft": 0.5})]
+    shape_at = shape if callable(shape) else (lambda s: shape)
+    return data.TokenSampler(root, mix, synthetic.TINY_BOS, shape_at, 100, rank, world, 0.01, 7, 0, doc_mask, pool_dir,
+                             log=lambda *a: None)
+
+
+def test_sampler_deterministic_and_rank_dependent(shards):
+    a, b = _sampler(shards).batch(5), _sampler(shards).batch(5)
+    assert np.array_equal(a.ids, b.ids) and np.array_equal(a.labels, b.labels)
+    assert not np.array_equal(a.ids, _sampler(shards, rank=1).batch(5).ids)
+    assert not np.array_equal(a.ids, _sampler(shards).batch(6).ids)
+
+
+def test_sampler_document_and_loss_masks(shards):
+    b = _sampler(shards, shape=(16, 128)).batch(0)
+    names, masked = ["sft", "web"], 0
+    for i, k in enumerate(b.categories):
+        if names[k] == "sft":
+            assert b.document_starts[i, 0] and np.array_equal(b.document_starts[i, 1:], b.ids[i, 1:] == synthetic.TINY_BOS)
+            keep = b.labels[i] != data.IGNORE
+            assert np.array_equal(b.labels[i][keep], b.ids[i][keep])
+            masked += int((~keep).sum())                                 # the masked half of the SFT documents
+        else:
+            assert not b.document_starts[i].any() and np.array_equal(b.labels[i], b.ids[i])
+    assert masked > 0
+    ids, labels, starts = b.micro(0, 16, "cpu")
+    assert ids.shape == (16, 128) and starts is not None
+
+
+def test_sampler_length_switch_and_holdout(shards):
+    s = _sampler(shards, shape=lambda step: (4, 32) if step < 3 else (2, 64))
+    assert s.batch(2).ids.shape == (4, 32) and s.batch(3).ids.shape == (2, 64)
+    w, names = data.holdout_windows(shards, ["web", "sft"], 4, 64, 0.01, seed=0)
+    assert w.shape == (4, 64) and names == ["web", "sft"]
+
+
+class FakePool:
+    """A stand-in for the data component's block StagePool (data/reader.py): block g = tokens g * B ... (g + 1) * B - 1
+    of a counting stream (so every token says where it came from), category rows[g]; every block of category 1 has a
+    loss mask (alternating 0 / 1 by block). read() cuts the blocks into windows and gives rank r its contiguous share,
+    as the real reader does."""
+
+    def __init__(self, block=128, blocks=40):
+        self.block, self.names = block, ["web", "fim:sft"]
+        self.rows = np.arange(blocks) % 3 == 2
+
+    def __len__(self):
+        return len(self.rows)
+
+    def read(self, first_block, n_blocks, seq_len, rank=0, world=1):
+        per = self.block // seq_len
+        rows = n_blocks * per // world
+        ids = np.empty((rows, seq_len), np.uint32)
+        mask = np.ones((rows, seq_len), np.uint8)
+        cats = np.empty(rows, np.int64)
+        for k in range(rows):
+            r = rank * rows + k
+            g, sub = first_block + r // per, r % per
+            lo = g * self.block + sub * seq_len
+            ids[k] = np.arange(lo, lo + seq_len) % 250 + 3
+            cats[k] = int(self.rows[g])
+            if self.rows[g]:
+                mask[k] = g % 2
+        return ids, mask, cats
+
+
+def test_stage_pool_rows_follow_the_stream(shards):
+    """Rows of 32, 64 and 128 tokens from a pool of 128-token blocks read the pool's stream in order, split over ranks
+    without gaps or overlaps; the position comes from the step alone, and a resume anchor continues it."""
+    shape = lambda step: (4, 32) if step < 2 else (2, 64) if step < 4 else (1, 128)
+    world, got = 2, {}
+    for r in range(world):
+        s = _sampler(shards, shape=shape, rank=r, world=world, doc_mask=r"^sft", pool_dir=FakePool())
+        got[r] = [s.batch(i) for i in range(6)]
+    stream = []
+    for i in range(6):
+        for r in range(world):
+            stream.append(got[r][i].ids.reshape(-1))
+    stream = np.concatenate(stream)
+    assert np.array_equal(stream, np.arange(len(stream)) % 250 + 3)
+    sft_rows = [(b, i) for r in got for b in got[r] for i in range(len(b.categories)) if b.categories[i] == 1]
+    assert sft_rows and all(b.document_starts[i, 0] for b, i in sft_rows)          # document masking by category
+    assert any((b.labels[i] == data.IGNORE).any() for b, i in sft_rows)            # the pool's loss mask is applied
+    web = [(b, i) for r in got for b in got[r] for i in range(len(b.categories)) if b.categories[i] == 0]
+    assert web and not any(b.document_starts[i].any() for b, i in web)
+    s = _sampler(shards, shape=shape, world=world, pool_dir=FakePool())
+    state = s.state_dict(3)
+    s2 = _sampler(shards, shape=shape, world=world, pool_dir=FakePool())
+    s2.load_state_dict(state)
+    assert np.array_equal(s2.batch(5).ids, got[0][5].ids)
+    with pytest.raises(ValueError, match="whole"):                      # a step must read whole blocks
+        _sampler(shards, shape=lambda step: (3, 32), world=world, pool_dir=FakePool()).batch(0)
+
+
+# ---------------------------------------------------------------------------------------------------- growth
+def test_growth_model_kwargs_follow_depth():
+    base = dict(synthetic.TINY_MODEL, num_blocks=3, engram_layers=[0, 6, 23])
+    k1, k3 = growth.model_kwargs(base, 1), growth.model_kwargs(base, 3)
+    assert k1["engram_layers"] == [0, 6] and k3["engram_layers"] == [0, 6, 23]
+    assert all(r < 10 for r in k1["kv_share"]) and k1["kda_half_life_layers"] == k3["kda_half_life_layers"]
+    m1, m3 = (Budgie2ForCausalLM(Budgie2Config(**k)) for k in (k1, k3))
+    from budgie2.kda import kda_half_lives
+    assert kda_half_lives(m1.config, 2) == kda_half_lives(m3.config, 2)         # half-lives unchanged by depth
+    assert growth.source_block(1, 1, 2) == 0 and [growth.source_block(b, 4, 7) for b in (4, 5, 6)] == [0, 1, 2]
+    assert [growth.source_block(b, 7, 10) for b in (7, 8, 9)] == [3, 4, 5]
+
+
+def test_stack_zero_growth_preserves_the_function():
+    model, base = tiny(blocks=1, num_blocks=3, engram_layers=[0, 6, 23])
+    ids = torch.from_numpy(synthetic.documents(np.random.default_rng(2), 2 * 48, 300, 1).reshape(2, 48))
+    hidden = lambda m: m.model(input_ids=ids).last_hidden_state      # (the loss would add the new CSA's indexer KL)
+    before = hidden(model)
+    for blocks in (2, 3):                                             # 1 -> 2 (even) -> 3 blocks (odd: an unread owner)
+        model, sources, fresh = growth.grow(model, blocks, base, "stack_zero", seed=blocks)
+        torch.testing.assert_close(hidden(model), before, atol=1e-5, rtol=1e-5)
+    stacked, _, _ = growth.grow(tiny(blocks=1, num_blocks=3, engram_layers=[0, 6, 23])[0], 2, base, "stack")
+    assert not torch.allclose(hidden(stacked), before, atol=1e-3)     # plain stacking changes it
+    w_old = stacked.state_dict()["model.layers.0.mixer.o_proj.weight"]
+    assert torch.equal(stacked.state_dict()["model.layers.10.mixer.o_proj.weight"], w_old)
+    assert stacked.model.embed.adaptive.rank_of.equal(model.model.embed.adaptive.rank_of)
+
+
+def test_new_block_regex():
+    model, base = tiny(blocks=2, num_blocks=3, engram_layers=[0, 6, 23])
+    import re
+    rx = re.compile(growth.new_block_regex(model.config, 1))
+    names = [n for n, _ in model.named_parameters() if rx.search(n)]
+    assert names and all(n.startswith("model.layers.1") for n in names)
+
+
+# ---------------------------------------------------------------------------------------------------- stochastic depth
+def test_drop_mask_same_everywhere_and_protects_kv_owners():
+    a = drop_path.drop_mask(77, 5, 20, 0.5, protected=[9])
+    assert a == drop_path.drop_mask(77, 5, 20, 0.5, protected=[9]) and 9 not in a[0]
+    assert drop_path.drop_mask(77, 5, 20, 0.0)[0] == []
+    hits = np.zeros(20)
+    for s in range(400):
+        for i in drop_path.drop_mask(77, s, 20, 0.4)[0]:
+            hits[i] += 1
+    assert hits[:5].mean() < hits[-5:].mean()                         # deeper layers dropped more often
+
+
+def test_skipped_layer_gets_no_gradient():
+    model, _ = tiny()
+    dp = drop_path.DropPath(model)
+    skip = [i for i in range(len(model.model.layers)) if i not in dp.protected][:2]
+    dp.set(skip, [1.0] * len(model.model.layers))
+    ids = torch.randint(3, 300, (2, 32))
+    model(input_ids=ids, labels=ids).loss.backward()
+    for i, layer in enumerate(model.model.layers):
+        got = [p.grad is not None for p in layer.parameters()]
+        assert (not any(got)) if i in skip else any(got)
+    model.eval()                                                         # never at eval: every layer runs
+    model.zero_grad(set_to_none=True)
+    model(input_ids=ids, labels=ids).loss.backward()
+    assert all(any(p.grad is not None for p in layer.parameters()) for layer in model.model.layers)
+    dp.remove()
+    assert not any(type(layer).__name__.startswith("Droppable") for layer in model.model.layers)
+
+
+# ---------------------------------------------------------------------------------------------------- distillation
+def test_kd_targets_and_loss():
+    model, _ = tiny()
+    ids = np.random.default_rng(0).integers(3, 300, (2, 16))
+    stub = distill.StubClient(k=4, vocab_size=300)
+    kd = distill.unpack(distill.request(stub, ids).result())
+    labels = torch.from_numpy(ids)
+    t = distill.targets_for(kd, slice(0, 2), labels, "cpu")
+    assert t[0].shape == (2 * 15, 4) and torch.equal(t[0][:, 0], labels[:, 1:].reshape(-1))   # aligned with t + 1
+    hidden = model.model(input_ids=labels).last_hidden_state
+    kd_ce, ent = distill.kd_loss(model.head, hidden[:, :-1].reshape(-1, 32), model.model.embed.adaptive, *t)
+    assert kd_ce.item() > ent.item() > 0                                 # cross-entropy >= the teacher's entropy
+    kd_ce.backward()
+    loss, parts = train.forward_loss(model, labels, labels, None, 0.5, t)
+    assert {"ce", "kd", "kd_kl", "loss"} <= set(parts)
+
+
+# ---------------------------------------------------------------------------------------------------- whole runs
+def _run(data_dir, out, **kw):
+    ov = synthetic.tiny_overrides(data_dir, out, **kw)
+    return train.main("smoke", ov)
+
+
+def test_resume_equals_uninterrupted_run(shards, tmp_path):
+    """3 steps in one go vs 1 step, checkpoint, resume, 2 more: identical weights, EMA and loss scale. The run crosses
+    a length change and a growth (at step 1: the resumed run grows after loading), with stochastic depth, the stub
+    teacher, document masking and the EMA on."""
+    kw = dict(steps=3, seq_len=32, mix=[[0.0, {"web": 0.6, "sft": 0.4}]], save_interval=1, ema_decay=0.9, ema_interval=1,
+              model_config=dict(synthetic.TINY_MODEL, num_blocks=2),
+              **{"stage.phases": [[1, 32], [2, 64]], "stage.tokens_per_step": 256, "stage.growth": [[0, 1], [1, 2]],
+                 "stage.drop_path": [[0, 0.5], [3, 0.0]], "stage.kd.enabled": True, "stage.kd.client": "stub",
+                 "stage.kd.alpha_points": [[0, 1.0], [3, 0.0]], "stage.document_mask": "^sft",
+                 "stage.growth_warmup_steps": 2})
+    full = _run(shards, str(tmp_path / "full"), **kw)
+    first = checkpoint_dirs(str(tmp_path / "full"))[0]
+    assert first.endswith("checkpoint-00000001")
+    os.makedirs(tmp_path / "res")
+    shutil.copytree(first, tmp_path / "res" / os.path.basename(first))
+    res = _run(shards, str(tmp_path / "res"), **kw)
+    assert res.model.config.num_blocks == full.model.config.num_blocks == 2
+    for (n, a), (_, b) in zip(full.model.state_dict().items(), res.model.state_dict().items()):
+        assert torch.equal(a, b), n
+    for n, v in full.ema.avg.items():
+        assert torch.equal(v, res.ema.avg[n]), n
+    assert full.scaler.state_dict() == res.scaler.state_dict()
+    log = open(tmp_path / "full" / "train.log").read()
+    assert "GROWTH 1 -> 2" in log and "distillation" in log
+    # checkpoint averaging and the EMA export load as models
+    avg_dir, ema_dir = str(tmp_path / "avg"), str(tmp_path / "ema")
+    assert len(average_last(str(tmp_path / "full"), 2, avg_dir)) == 2
+    assert export_ema(checkpoint_dirs(str(tmp_path / "full"))[-1], ema_dir) > 0
+    from safetensors.torch import load_file
+    a2, a3 = (load_file(os.path.join(d, "model.safetensors")) for d in checkpoint_dirs(str(tmp_path / "full"))[-2:])
+    avg = load_file(os.path.join(avg_dir, "model.safetensors"))
+    k = "model.layers.0.mixer.o_proj.weight"
+    torch.testing.assert_close(avg[k], (a2[k].double() + a3[k].double()).div(2).to(a2[k].dtype))
+
+
+def test_eval_and_kd_stop_rule(shards, tmp_path):
+    """The stub teacher's CE (-log 0.7) is far below a fresh model's: with teacher_ce set above the student's, the
+    first eval stops distillation for good."""
+    tr = _run(shards, str(tmp_path / "o"), steps=2, eval_interval=1, eval_windows=4, ema_decay=0.0,
+              **{"stage.kd.enabled": True, "stage.kd.client": "stub", "stage.kd.teacher_ce": 100.0})
+    assert tr.kd_state["stopped"] and tr.kd_state["stopped_at"] == 1
+    lines = [json.loads(x) for x in open(tmp_path / "o" / "metrics.jsonl")]
+    assert any(r["kind"] == "eval" for r in lines) and any(r["kind"] == "train" for r in lines)
+
+
+def test_compiled_checkpointed_layers_match_eager():
+    """compile=True with activation checkpointing (set_checkpointing wraps checkpoint(layer) in one compiled function; a
+    layer compiled on its own and then checkpointed raised CheckpointError in backward on the V100) gives the eager
+    gradients: one layer checkpointed, the others not."""
+    ids = torch.from_numpy(synthetic.documents(np.random.default_rng(0), 2 * 32, 300, 1).reshape(2, 32))
+    grads = []
+    for compiled in (False, True):
+        model, _ = tiny(blocks=1)
+        train.set_checkpointing(model, 0.5, compiled)
+        loss, _ = train.forward_loss(model, ids, ids, None, 0.0)
+        loss.backward()
+        grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+    assert grads[0].keys() == grads[1].keys()
+    for n in grads[0]:
+        torch.testing.assert_close(grads[1][n], grads[0][n], rtol=1e-3, atol=1e-5, msg=n)

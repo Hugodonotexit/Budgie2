@@ -249,7 +249,10 @@ class CompressedAttention(nn.Module):
             out, kl, n = self._attend(qh, iq, iw, view, torch.arange(past, past + T, device=q.device))
         if cos.shape[-1]:
             out = RotaryEmbedding.unapply_partial(out, cos, sin)
-        if n:
+        # Not inside a backward pass: there this is a gradient-checkpoint recompute, whose KL was counted by the forward
+        # and must still be computed (the recompute replays the forward's ops in order) but not kept, or its graph
+        # would hold every query chunk's scores until the next forward (~2 GiB at 4k tokens on the full model).
+        if n and torch._C._current_graph_task_id() == -1:
             s, c = self.aux if self.aux is not None else (0.0, 0)
             self.aux = (s + kl, c + n)
         return out.transpose(1, 2).reshape(B, T, -1)

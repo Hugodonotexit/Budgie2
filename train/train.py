@@ -1,0 +1,869 @@
+"""Budgie 2's training loop: one stage of train_config.STAGES on this machine's GPUs (docs/training.md).
+
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3 torchrun --nproc_per_node=3 train/train.py
+    BUDGIE2_STAGE=1 BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true}' ...         (train_config.load_config)
+
+Before each step the trainer brings the run to the shape the stage table asks for at that step: the depth (growth.py:
+appended blocks, a rebuilt optimizer whose old parameters keep their state), the micro-batch size and activation
+checkpointing for (depth, sequence length) (TrainConfig.depth_settings), the post-growth freeze, and the layers
+stochastic depth skips (drop_path.py). All of it is a function of the step number (and of the checkpoint the run
+resumed from), so a resumed run takes exactly the path the uninterrupted one would have.
+
+One step on each rank: draw the rank's rows (data.TokenSampler, seeded by the step number, shaped by the length
+curriculum and batch ramp; drawn a step ahead on a thread, together with the teacher's targets when distillation is
+on), run them in micro-batches (forward, loss, backward of loss * scale / micro-batches into the fp16 gradients),
+all-reduce the gradients of the step's active parameters (optim.GradReducer), unscale + clip + check for overflow
+(optim.grad_stats), and step the owned active parameters (optim.Optimizer: Muon + AdamW straight on the fp16 weights,
+ZeRO-1 sharded, owners broadcast). No DDP wrapper: the gradients are reduced once per step, after the last micro-batch,
+which is also what lets a step leave out the layers it skipped.
+
+The loss of a micro-batch (forward_loss):
+
+    (1 - alpha) * CE + alpha * KD + indexer_loss_weight * CSA indexer KL
+
+CE from the model's adaptive softmax (head.loss, Liger's fused kernel on a GPU), KD from distill.kd_loss on the
+teacher's top-k targets, alpha from the stage's KD block (0 when distillation is off or has been stopped). The indexer
+loss trains only the CSA indexers (its inputs are detached), as Budgie2ForCausalLM adds it.
+
+Every log_interval steps rank 0 writes a line to <output_dir>/train.log and a JSON record to metrics.jsonl; every
+eval_interval steps the mean NLL on the eval windows (eval_set.npy of the data root, else windows drawn once from
+the held-out tails of the shards and kept in <output_dir>/eval_set.npy); every save_interval steps an asynchronous
+checkpoint (checkpointing.py) that a restart resumes exactly.
+"""
+
+if __name__ == "__main__" and not __package__:
+    # Run as a file (torchrun train/train.py): load the repository root as the package `budgie2`, as tests/conftest.py
+    # does, then run this module inside it so its relative imports work without `pip install`.
+    import importlib.util, pathlib, runpy, sys
+    _root = pathlib.Path(__file__).resolve().parents[1]
+    if "budgie2" not in sys.modules:
+        _spec = importlib.util.spec_from_file_location("budgie2", _root / "__init__.py", submodule_search_locations=[str(_root)])
+        sys.modules["budgie2"] = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(sys.modules["budgie2"])
+    runpy.run_module("budgie2.train.train", run_name="__main__", alter_sys=True)
+    sys.exit(0)
+
+import dataclasses
+import json
+import math
+import os
+import re
+import signal
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.utils.checkpoint import checkpoint
+
+from .. import kernels
+from ..compressed import CompressedAttention
+from ..configuration_budgie2 import Budgie2Config
+from ..modeling_budgie2 import Budgie2ForCausalLM
+from . import checkpointing, data, distill, drop_path, ema, growth, hooks, optim
+from .train_config import GROUPS, STAGES, load_config, piecewise
+
+
+# ---------------------------------------------------------------------------------------------------- runtime
+@dataclasses.dataclass
+class Runtime:
+    rank: int
+    world: int
+    local_rank: int
+    device: torch.device
+
+    @property
+    def distributed(self):
+        return self.world > 1
+
+
+def init_runtime(cfg):
+    """Rank, world and device from torchrun's environment (one process without it); the process group for world > 1
+    (NCCL on GPUs, gloo on the CPU). NCCL_P2P_DISABLE and NCCL_PROTO from cfg unless already set in the environment
+    (P2P over NVLink on by default; NCCL_P2P_DISABLE=1 is the fallback should NVLink errors come back), and
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True when cfg.expandable_segments."""
+    rank, world = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    os.environ.setdefault("NCCL_P2P_DISABLE", "1" if cfg.nccl_p2p_disable else "0")
+    if cfg.nccl_proto:
+        os.environ.setdefault("NCCL_PROTO", cfg.nccl_proto)
+    if cfg.expandable_segments:        # before the first CUDA allocation: less fragmentation (measured: needed at 10 x 4096)
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if torch.cuda.is_available():
+        device = torch.device("cuda", local_rank)
+        torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
+    if world > 1 and not dist.is_initialized():
+        if device.type == "cuda":
+            dist.init_process_group("nccl", device_id=device)
+        else:
+            dist.init_process_group("gloo")
+    return Runtime(rank, world, local_rank, device)
+
+
+class Logger:
+    """train.log lines and metrics.jsonl records, written by rank 0 (every rank prints its errors)."""
+
+    def __init__(self, rt, output_dir):
+        self.rank = rt.rank
+        self.text = open(os.path.join(output_dir, "train.log"), "a", buffering=1) if rt.rank == 0 else None
+        self.jsonl = open(os.path.join(output_dir, "metrics.jsonl"), "a", buffering=1) if rt.rank == 0 else None
+
+    def __call__(self, msg):
+        if self.rank == 0:
+            line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+            print(line, flush=True)
+            self.text.write(line + "\n")
+
+    def record(self, **fields):
+        if self.jsonl is not None:
+            self.jsonl.write(json.dumps({"time": time.time(), **fields}) + "\n")
+
+    def close(self):
+        for f in (self.text, self.jsonl):
+            if f is not None:
+                f.close()
+
+
+# ---------------------------------------------------------------------------------------------------- model
+def base_model_kwargs(cfg):
+    """Budgie2Config fields of the FULL model: TrainConfig.model_config, then the stage's model fields."""
+    return {**cfg.model_config, **cfg.stage.model}
+
+
+def place(model, cfg, device):
+    """Move a CPU fp32 model to `device`: cfg.weight_dtype parameters on a GPU, fp32 on the CPU (buffers keep their
+    dtype)."""
+    dtype = getattr(torch, cfg.weight_dtype) if device.type == "cuda" else torch.float32
+    for p in model.parameters():
+        p.data = p.data.to(device=device, dtype=dtype)
+    for b in model.buffers():
+        b.data = b.data.to(device)
+    return model
+
+
+def build_model(cfg, blocks, device, fresh=True):
+    """The `blocks`-block model (growth.model_kwargs), initialised in fp32 on the CPU from cfg.seed (identical on every
+    rank, whatever the device), the vocabulary order of cfg.vocab_order set when `fresh` (a checkpoint brings its own
+    rank_of), then placed on `device`."""
+    mcfg = Budgie2Config(**growth.model_kwargs(base_model_kwargs(cfg), blocks))
+    torch.manual_seed(cfg.seed)
+    model = Budgie2ForCausalLM(mcfg)
+    if fresh and cfg.vocab_order:
+        order = np.load(cfg.vocab_order)
+        if len(order) != mcfg.vocab_size:
+            raise ValueError(f"{cfg.vocab_order} orders {len(order)} tokens, the model has {mcfg.vocab_size}")
+        model.model.embed.set_vocab_order(order)
+    return place(model, cfg, device)
+
+
+def set_csa_dense(model, on):
+    """Every CSA layer attends to all of its entries (on: the indexer warm-up, Stage.csa_dense_steps) or to the
+    indexer's top-k (off). Returns whether anything changed."""
+    changed = False
+    for m in model.modules():
+        if isinstance(m, CompressedAttention) and m.indexed and m.dense != bool(on):
+            m.dense, changed = bool(on), True
+    model.config.csa_dense = bool(on)
+    return changed
+
+
+def checkpointed_layers(n_layers, fraction):
+    """The decoder layers recomputed in backward for a checkpoint fraction: spread evenly over the stack (layer i when
+    floor((i + 1) f) > floor(i f)), so every layer kind is about equally represented."""
+    f = min(max(float(fraction), 0.0), 1.0)
+    return [i for i in range(n_layers) if math.floor((i + 1) * f + 1e-9) > math.floor(i * f + 1e-9)]
+
+
+def _checkpoint(fn, *args, **kwargs):
+    return checkpoint(fn, *args, use_reentrant=False, **kwargs)
+
+
+def set_checkpointing(model, fraction, compile=False, compile_mode=None):
+    """Activation checkpointing (non-reentrant) on checkpointed_layers(fraction) only; returns their indices.
+
+    compile: torch.compile the layers. A layer compiled on its own and then checkpointed fails in backward (the recompute
+    does not replay the compiled forward: torch.utils.checkpoint.CheckpointError), so a checkpointed layer is compiled
+    together with its checkpoint (one compiled wrapper around checkpoint(layer), shared by the layers), the others on
+    their own."""
+    on = set(checkpointed_layers(len(model.model.layers), fraction))
+    fn = torch.compile(_checkpoint, mode=compile_mode, dynamic=False) if compile else _checkpoint
+    for i, layer in enumerate(model.model.layers):
+        layer._gradient_checkpointing_func = fn
+        layer.gradient_checkpointing = i in on
+        if compile:
+            if i in on:
+                layer._compiled_call_impl = None
+            elif layer._compiled_call_impl is None:
+                layer.compile(mode=compile_mode, dynamic=False)
+    return sorted(on)
+
+
+def weight_checksum(model):
+    """A sum of the parameters' bit patterns; equal on every rank while the ranks hold identical weights."""
+    total = 0
+    for p in model.parameters():
+        if p.device.type == "meta":
+            continue
+        bits = p.data.view(torch.int16 if p.element_size() == 2 else torch.int32)
+        total += int(bits.sum(dtype=torch.int64))
+    return total
+
+
+class EngramOffload:
+    """The hook for Engram tables kept in host memory (config.engram_offload, engram_offload.HostEngramStore, built
+    on another branch): the tables leave the dense optimizer (they stop requiring gradients) and the store updates the
+    rows each step reads. Calls, in step order: prefetch(micro-batch ids) before the forwards, grad_norm_sq() into
+    the global norm after the all-reduce, step(lr, coef, skip) after it. Inactive unless the model config asks."""
+
+    def __init__(self, model, cfg, device):
+        from ..engram_offload import HostEngramStore          # only on a branch that has it
+        spec = GROUPS["engram_tables"]
+        self.lr_mult = spec["lr_mult"]
+        self.store = HostEngramStore(model, device, betas=cfg.adam_betas, eps=cfg.adam_eps,
+                                     weight_decay=spec["weight_decay"],
+                                     dtype=torch.float16 if device.type == "cuda" else torch.float32)
+
+    def prefetch(self, ids, starts):
+        self.store.prefetch(ids, starts)
+
+    def grad_norm_sq(self):
+        return self.store.grad_norm_sq()
+
+    def step(self, lr, coef, skip):
+        self.store.step(lr=lr * self.lr_mult, grad_scale=coef, skip=skip)
+
+    def state_dict(self):
+        return self.store.state_dict()
+
+    def load_state_dict(self, state):
+        self.store.load_state_dict(state)
+
+    def close(self):
+        self.store.close()
+
+
+# ---------------------------------------------------------------------------------------------------- loss
+def forward_loss(model, ids, labels, document_starts, alpha, kd_targets=None):
+    """One micro-batch's training loss and its parts (detached floats): (1 - alpha) CE + alpha KD + the CSA indexer
+    loss. kd_targets: distill.targets_for(...) of these rows, needed when alpha > 0. At alpha 1 the CE is still
+    computed (it is logged and compared with the teacher), without gradients."""
+    out = model.model(input_ids=ids, document_starts=document_starts, use_cache=False)
+    hidden, table, head = out.last_hidden_state, model.model.embed.adaptive, model.head
+    terms, parts = [], {}
+    if alpha >= 1:
+        with torch.no_grad():
+            ce = head.loss(hidden.detach(), labels, table)
+    else:
+        ce = head.loss(hidden, labels, table)
+        terms.append((1.0 - alpha) * ce)
+    parts["ce"] = ce.detach().float()
+    if alpha > 0:
+        d = hidden.shape[-1]
+        kd, entropy = distill.kd_loss(head, hidden[:, :-1].reshape(-1, d), table, *kd_targets)
+        terms.append(alpha * kd)
+        parts["kd"] = kd.detach().float()
+        parts["kd_kl"] = (kd.detach() - entropy).float()
+    aux = model.model.indexer_loss
+    if aux is not None and model.config.indexer_loss_weight:
+        terms.append(model.config.indexer_loss_weight * aux)
+        parts["indexer"] = aux.detach().float()
+    loss = sum(terms[1:], terms[0])
+    parts["loss"] = loss.detach().float()
+    return loss, parts
+
+
+# ---------------------------------------------------------------------------------------------------- the trainer
+class Trainer:
+    """One stage's run on this rank: model, optimizer, data, checkpoints (see the module docstring)."""
+
+    def __init__(self, cfg, rt):
+        self.cfg, self.rt, self.stage = cfg, rt, cfg.stage
+        st = self.stage
+        if rt.rank == 0:
+            os.makedirs(cfg.output_dir, exist_ok=True)
+        self._barrier()
+        self.log = Logger(rt, cfg.output_dir)
+        self.stage_index = list(STAGES).index(st.name) if st.name in STAGES else 0
+        self.base = base_model_kwargs(cfg)
+        self.full_blocks = Budgie2Config(**self.base).num_blocks
+        for s in st.change_points():
+            rows = st.tokens_at(s) / (st.seq_len_at(s) * rt.world)
+            if rows < 1 or rows != int(rows):
+                raise ValueError(f"stage {st.name} step {s}: {st.tokens_at(s)} tokens per step do not split into {rt.world} "
+                                 f"rank(s) x whole rows of {st.seq_len_at(s)}")
+            if st.blocks_at(s, self.full_blocks) > self.full_blocks:
+                raise ValueError(f"stage {st.name}: growth to {st.blocks_at(s, self.full_blocks)} blocks, the model "
+                                 f"config has {self.full_blocks}")
+        if rt.device.type == "cuda" and cfg.kernels:
+            kernels.configure(**{k: True for k in cfg.kernels})
+
+        # --- weights: resume > init_from > fresh -------------------------------------------------------------
+        resume_dir = checkpointing.latest(cfg.output_dir) if cfg.resume else None
+        init_dir = None if resume_dir else self._init_dir()
+        src = resume_dir or init_dir
+        blocks = (checkpointing.saved_blocks(src) if src else st.blocks_at(0, self.full_blocks))
+        t0 = time.time()
+        model = build_model(cfg, blocks, rt.device, fresh=src is None)
+        if src:
+            checkpointing.load_weights(model, src)
+        self.log(f"model: {sum(p.numel() for p in model.parameters()) / 1e9:.4f}B parameters, {blocks} blocks "
+                 f"({model.config.num_hidden_layers} layers), vocabulary {model.config.vocab_size}; "
+                 + (f"resumed from {resume_dir}" if resume_dir else f"weights from {init_dir}" if init_dir else
+                    f"fresh (seed {cfg.seed}, vocab order {os.path.basename(cfg.vocab_order) or 'identity'})")
+                 + f" in {time.time() - t0:.0f} s; kernels {kernels.active() if rt.device.type == 'cuda' else 'off (CPU)'}")
+
+        # --- trainer state of a resume ---------------------------------------------------------------------
+        self.step = 0
+        self.scaler = optim.LossScaler(cfg.scaler_init, cfg.scaler_growth_interval, cfg.scaler_min, cfg.scaler_max)
+        self.kd_state = {"stopped": False, "streak": 0, "stopped_at": None, "teacher_ce": st.kd.teacher_ce}
+        self.last_growth = None          # (step, blocks before) of the latest growth: the freeze and the LR re-warm
+        owners, opt_parts, sampler_state, engram_state, ema_parts = None, None, None, None, None
+        if resume_dir:
+            ts = torch.load(os.path.join(resume_dir, checkpointing.TRAINER_STATE), map_location="cpu", weights_only=False)
+            if ts["stage"] != st.name:
+                raise ValueError(f"{resume_dir} is a checkpoint of stage {ts['stage']}, this run is stage {st.name}")
+            self.step = ts["step"]
+            self.scaler.load_state_dict(ts["scaler"])
+            self.kd_state.update(ts.get("kd", {}))
+            self.last_growth = ts.get("last_growth")
+            ranks = checkpointing.load_rank_files(resume_dir)
+            opt_parts = [r["optimizer"] for r in ranks.values()]
+            ema_parts = [r["ema"] for r in ranks.values() if "ema" in r]
+            sampler_state = ranks[0]["sampler"]                # the same on every rank (data.py)
+            if ts["world"] == rt.world:
+                owners = ts.get("owners")
+                engram_state = ranks[rt.rank].get("engram")
+            else:
+                self.log(f"resume: checkpoint written by {ts['world']} ranks, this run has {rt.world}: optimizer shards "
+                         f"are re-balanced; the random windows of each rank change (a stage pool's do not)")
+            del ranks
+        elif init_dir and st.init_optimizer_state:
+            ts = torch.load(os.path.join(init_dir, checkpointing.TRAINER_STATE), map_location="cpu", weights_only=False)
+            self.scaler.load_state_dict(ts["scaler"])
+            opt_parts = [r["optimizer"] for r in checkpointing.load_rank_files(init_dir).values()]
+
+        self.drop, self.shape, self.first_step_of_shape, self.offload = None, None, False, None
+        self.graphs = None
+        if cfg.cuda_graphs:
+            self.graphs = hooks.external(cfg.cuda_graph_module)
+            if self.graphs is None:
+                self.log(f"cuda_graphs: {cfg.cuda_graph_module} is not available in this checkout; running without")
+        self._install(model, owners)
+        if opt_parts is not None:
+            fresh = self.opt.load_state_dicts(opt_parts)
+            if fresh:
+                self.log(f"{'resume' if resume_dir else 'init'}: {len(fresh)} parameters had no optimizer state "
+                         f"({fresh[:3]}...), starting from zero")
+            if not resume_dir:
+                self.opt.step_count = 0
+            del opt_parts
+        self.opt.init_state()
+        if engram_state is not None and self.engram is not None:
+            self.engram.load_state_dict(engram_state)
+        self.log(self.opt.describe())
+        self.ema = ema.WeightEMA(cfg.ema_decay, cfg.ema_interval, self.opt) if cfg.ema_decay else None
+        if self.ema is not None:
+            if ema_parts:
+                self.ema.load_state_dicts(ema_parts)
+            self.log(f"weight EMA: decay {cfg.ema_decay} (half-life {math.log(2) / (1 - cfg.ema_decay):.0f} steps), "
+                     f"folded in every {cfg.ema_interval} steps, host memory, sharded like the optimizer"
+                     + (" (resumed)" if ema_parts else ""))
+
+        # --- data, eval, distillation, checkpoints -----------------------------------------------------------
+        self.sampler = data.TokenSampler(cfg.data_dir, st.mix, self.model.config.bos_token_id, self.rows_and_len,
+                                         st.steps, rt.rank, rt.world, cfg.holdout_fraction, cfg.data_seed,
+                                         self.stage_index, st.document_mask, st.pool_dir, log=self.log)
+        if sampler_state is not None:
+            self.sampler.load_state_dict(sampler_state)
+        self.eval_windows, self.eval_sources = self._eval_set() if cfg.eval_interval or cfg.eval_at_start else (None, None)
+        self.kd_client = (distill.make_client(st.kd, self.model.config.vocab_size)
+                          if st.kd.enabled and not self.kd_state["stopped"] else None)
+        if st.kd.enabled:
+            self.log(f"distillation: alpha {list(st.kd.alpha_points)}, client {st.kd.client}"
+                     + (f" {list(st.kd.addresses)}" if st.kd.addresses else "")
+                     + (", STOPPED at step %s" % self.kd_state["stopped_at"] if self.kd_state["stopped"] else ""))
+        self.ckpt = checkpointing.AsyncCheckpointer(cfg.output_dir, rt.rank, rt.world, cfg.keep_checkpoints,
+                                                    cfg.tokenizer_dir, log=self.log)
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="prefetch")
+        self.pending = None
+        self.stop_requested = False
+        if cfg.graceful_stop:
+            signal.signal(signal.SIGTERM, self._on_term)
+        self.log(f"stage {st.name}: steps {self.step} -> {st.steps} on {rt.world} rank(s); phases "
+                 f"{[(p.steps, p.seq_len) for p in st.phases]}, tokens per step "
+                 f"{list(st.batch_ramp) if st.batch_ramp else st.tokens_per_step}, growth "
+                 f"{list(st.growth) or self.full_blocks} ({st.growth_init}, freeze {st.growth_freeze_steps}, re-warm "
+                 f"{st.growth_warmup_steps}), drop path {list(st.drop_path) or 'off'}, LR {list(st.lr)}; "
+                 f"output {cfg.output_dir}")
+
+    # ------------------------------------------------------------------ model installation
+    def _install(self, model, owners=None, previous=None):
+        """Make `model` the run's model: train mode, gradient buffers, optimizer (owners fixed by `owners`,
+        state adopted from the `previous` optimizer), gradient reducer, stochastic-depth hooks, Engram offload. Called
+        at start-up and after every growth; the per-step settings (checkpointing, freeze, drop mask) follow in
+        prepare()."""
+        cfg, rt = self.cfg, self.rt
+        self.model = model
+        model.train()
+        self.shape = None                              # checkpointing is set again by prepare()
+        if rt.distributed:
+            sums = [None] * rt.world
+            dist.all_gather_object(sums, weight_checksum(model))
+            if len(set(sums)) != 1:
+                raise RuntimeError(f"ranks hold different weights: {sums}")
+        prev_engram = getattr(self, "engram", None)
+        self.engram = EngramOffload(model, cfg, rt.device) if getattr(model.config, "engram_offload", False) else None
+        if prev_engram is not None:
+            if self.engram is not None:
+                self.engram.load_state_dict(prev_engram.state_dict())
+            prev_engram.close()
+        self.names = {p: n for n, p in model.named_parameters()}
+        self.all_params = [p for p in model.parameters() if p.requires_grad]
+        for p in self.all_params:
+            p.grad = torch.zeros_like(p)          # kept for the whole run: autograd accumulates into them in place
+        self.opt = optim.Optimizer(model, cfg, rt.rank, rt.world, owners=owners)
+        if previous is not None:
+            self.opt.adopt(previous)
+        self.reducer = optim.GradReducer(self.all_params, rt.world, rt.device, cfg.allreduce_bucket_elements)
+        self.drop = drop_path.DropPath(model, cfg.drop_path_scale) if self.stage.drop_path else None
+        self.frozen_from = None                   # first trainable block while a growth freeze holds, else None
+        self.layer_of = {}                        # parameter -> decoder layer index (stochastic depth)
+        for i, layer in enumerate(model.model.layers):
+            for p in layer.parameters():
+                self.layer_of[p] = i
+
+    def grow_to(self, blocks, step):
+        """Append blocks up to `blocks` (growth.grow), keep every old parameter's optimizer state and owner."""
+        cfg, rt = self.cfg, self.rt
+        old_blocks, t0 = self.model.config.num_blocks, time.time()
+        if self.drop is not None:
+            self.drop.remove()
+        if self.offload is not None:
+            self.offload.remove()
+            self.offload = None
+        if self.graphs is not None:
+            self.graphs.remove(self.model)
+        new, sources, fresh = growth.grow(self.model, blocks, self.base, self.stage.growth_init, seed=cfg.seed + step)
+        previous, owners = self.opt, self.opt.owner_map()
+        for p in self.all_params:
+            p.grad = None
+        self.model = self.opt = self.reducer = None
+        self.all_params = []
+        if rt.device.type == "cuda":
+            torch.cuda.empty_cache()
+        self._install(place(new, cfg, rt.device), owners, previous)
+        del previous
+        self.opt.init_state()
+        if self.ema is not None:
+            self.ema.attach(self.opt)
+        self.last_growth = (step, old_blocks)
+        self.log(f"step {step}: GROWTH {old_blocks} -> {blocks} blocks ({sum(p.numel() for p in self.model.parameters()) / 1e9:.4f}B), "
+                 f"{self.stage.growth_init}, new blocks copy {sources}; {len(fresh)} parameters fresh; "
+                 f"{time.time() - t0:.0f} s")
+        self.log.record(kind="growth", step=step, blocks_before=old_blocks, blocks=blocks, sources=sources)
+
+    # ------------------------------------------------------------------ per-step settings
+    def rows_and_len(self, step):
+        """(rows of this rank, sequence length) at `step`."""
+        st = self.stage
+        n = st.seq_len_at(step)
+        return st.tokens_at(step) // (n * self.rt.world), n
+
+    def micro_rows(self, rows, seq_len, blocks):
+        """Rows per micro-batch: TrainConfig.depth_setting's micro_tokens // seq_len, lowered to a divisor of rows."""
+        want = max(1, self.cfg.depth_setting(blocks, seq_len)[0] // seq_len)
+        return max(d for d in range(1, min(want, rows) + 1) if rows % d == 0)
+
+    def freeze_window(self, step):
+        """The first block that trains when `step` lies in the growth_freeze_steps window after the last growth, else
+        None."""
+        g, n = self.last_growth, self.stage.growth_freeze_steps
+        if g is None or not n or not g[0] <= step < g[0] + n:
+            return None
+        return g[1]
+
+    def lr_at(self, step):
+        """The schedule's LR times the post-growth re-warm (from the growth, and again from the end of its freeze)."""
+        lr = piecewise(self.stage.lr, step)
+        w, g = self.stage.growth_warmup_steps, self.last_growth
+        if w and g is not None:
+            for start in (g[0], g[0] + self.stage.growth_freeze_steps):
+                if start <= step < start + w:
+                    lr *= (step - start + 1) / w
+        return lr
+
+    def prepare(self, step):
+        """Bring the run to the shape the stage table asks for at `step` (module docstring); returns the step's set of
+        active parameter names and the skipped layers."""
+        st, cfg = self.stage, self.cfg
+        blocks = st.blocks_at(step, self.full_blocks)
+        if blocks > self.model.config.num_blocks:
+            self.grow_to(blocks, step)
+        rows, seq_len = self.rows_and_len(step)
+        blocks = self.model.config.num_blocks
+        if self.shape != (blocks, seq_len):
+            _, frac, off = cfg.depth_setting(blocks, seq_len)
+            n_layers = len(self.model.model.layers)
+            ckpt = set_checkpointing(self.model, frac, cfg.compile, cfg.compile_mode)
+            if self.offload is not None:
+                self.offload.remove()
+            offloaded = hooks.offload_layers(n_layers, ckpt, off)
+            self.offload = hooks.install_offload(self.model, offloaded, cfg.activation_offload_module)
+            self.shape, self.first_step_of_shape = (blocks, seq_len), True
+            micro = self.micro_rows(rows, seq_len, blocks)
+            if self.graphs is not None:
+                self.graphs.install(self.model, rows=micro, seq_len=seq_len)
+            self.log(f"step {step}: {blocks} blocks x {seq_len} tokens: {rows} rows per rank in micro-batches of "
+                     f"{micro}, {len(ckpt)} of {n_layers} layers recomputed in backward"
+                     + (f", {len(offloaded)} with activations offloaded to host memory" if offloaded else "")
+                     + (", CUDA graphs" if self.graphs is not None else ""))
+        frozen_from = self.freeze_window(step)
+        if frozen_from != self.frozen_from:
+            rx = re.compile(growth.new_block_regex(self.model.config, frozen_from)) if frozen_from is not None else None
+            for p in self.all_params:
+                p.requires_grad_(rx is None or bool(rx.search(self.names[p])))
+            self.frozen_from = frozen_from
+            self.log(f"step {step}: growth freeze " + (f"ON: only blocks {frozen_from}+ train" if rx else "OFF"))
+        skipped = []
+        if self.drop is not None:
+            p_max = piecewise(st.drop_path, step) if frozen_from is None else 0.0
+            skipped, keep = drop_path.drop_mask(cfg.drop_path_seed, step, len(self.model.model.layers), p_max,
+                                                self.drop.protected)
+            self.drop.set(skipped, keep)
+            if p_max <= 0 and piecewise(st.drop_path, st.steps) <= 0 and step >= max(s for s, _ in st.drop_path):
+                self.drop.remove()                # annealed to 0 for good: the plain layers from here on
+                self.drop = None
+        skip = set(skipped)
+        active = [p for p in self.all_params if p.requires_grad and self.layer_of.get(p, -1) not in skip]
+        return active, skipped
+
+    # ------------------------------------------------------------------ helpers
+    def alpha(self, step):
+        kd = self.stage.kd
+        if not kd.enabled or self.kd_state["stopped"]:
+            return 0.0
+        return distill.alpha_at(kd.alpha_points, step)
+
+    def _barrier(self):
+        if self.rt.distributed:
+            dist.barrier()
+
+    def _on_term(self, signum, frame):
+        """First SIGTERM: checkpoint and stop at the next step boundary. A second one (a rank stuck in a collective
+        never reaches it, e.g. after another rank failed): exit at once."""
+        if self.stop_requested:
+            os._exit(143)
+        self.stop_requested = True
+
+    def _init_dir(self):
+        src = self.stage.init_from
+        if not src:
+            return None
+        if src.startswith("stage:"):
+            other = load_config(src.split(":", 1)[1])
+            path = checkpointing.latest(other.output_dir)
+            if path is None:
+                raise FileNotFoundError(f"init_from {src}: no checkpoint in {other.output_dir}")
+            return path
+        return src
+
+    def _eval_set(self):
+        """(windows [n, L] int64 tensor, source names or None): cfg.eval_set if it exists, else windows drawn once
+        from the held-out tails of the stage's categories and saved as <output_dir>/eval_set.npy (so a resumed or
+        later run evaluates the same windows)."""
+        cfg = self.cfg
+        path = cfg.eval_set
+        if not os.path.exists(path):
+            path = os.path.join(cfg.output_dir, "eval_set.npy")
+            if not os.path.exists(path):
+                if self.rt.rank == 0:
+                    arr, names = data.holdout_windows(cfg.data_dir, self.sampler.names or self.sampler.pool_names,
+                                                      cfg.eval_windows,
+                                                      cfg.eval_seq_len, cfg.holdout_fraction, cfg.data_seed)
+                    np.save(path + ".tmp.npy", arr)
+                    os.replace(path + ".tmp.npy", path)
+                    with open(os.path.splitext(path)[0] + ".sources.json", "w") as f:
+                        json.dump(names, f)
+                    self.log(f"eval: no {cfg.eval_set}; drew {len(arr)} windows of {cfg.eval_seq_len} from the "
+                             f"held-out tails of {names} into {path}")
+                self._barrier()
+        return data.load_eval_windows(path, cfg.eval_windows, cfg.eval_seq_len)
+
+    # ------------------------------------------------------------------ data
+    def _draw(self, step):
+        """Step `step`'s rows (prefetch thread), with the teacher's targets requested when distillation is on."""
+        b = self.sampler.batch(step)
+        b.kd = distill.request(self.kd_client, b.ids) if self.kd_client is not None and self.alpha(step) > 0 else None
+        return b
+
+    def _next_batch(self, step):
+        if self.pending is None or self.pending[0] != step:
+            self.pending = (step, self.pool.submit(self._draw, step))
+        batch = self.pending[1].result()
+        if step + 1 < self.stage.steps:
+            self.pending = (step + 1, self.pool.submit(self._draw, step + 1))
+        else:
+            self.pending = None
+        return batch
+
+    # ------------------------------------------------------------------ one step
+    def train_step(self, step, batch):
+        """Forward + backward of every micro-batch, gradient all-reduce, clip, optimizer step. Returns the step's
+        stats (loss parts averaged over the micro-batches, as floats)."""
+        active, skipped = self.prepare(step)             # first: a growth replaces self.model
+        cfg, rt, model = self.cfg, self.rt, self.model
+        lr = self.lr_at(step)
+        if set_csa_dense(model, step < self.stage.csa_dense_steps):
+            self.log(f"step {step}: CSA " + ("dense (indexer warm-up)" if model.config.csa_dense else "top-k selection"))
+        alpha = self.alpha(step) if batch.kd is not None else 0.0
+        kd = distill.unpack(batch.kd.result()) if alpha > 0 else None
+        rows, seq_len = batch.ids.shape
+        micro = self.micro_rows(rows, seq_len, model.config.num_blocks)
+        n_micro = rows // micro
+        torch._foreach_zero_([p.grad for p in self.all_params])
+        if self.engram is not None:
+            micros = [batch.micro(s, micro, "cpu") for s in range(0, rows, micro)]
+            self.engram.prefetch([m[0] for m in micros], [m[2] for m in micros])
+        sums, t0 = {}, time.time()
+        for start in range(0, rows, micro):
+            ids, labels, starts = batch.micro(start, micro, rt.device)
+            targets = distill.targets_for(kd, slice(start, start + micro), labels, rt.device) if kd is not None else None
+            loss, parts = forward_loss(model, ids, labels, starts, alpha, targets)
+            (loss * (self.scaler.scale / n_micro)).backward()
+            for k, v in parts.items():
+                sums[k] = sums.get(k, 0.0) + v / n_micro
+            del loss
+        sync = torch.cuda.synchronize if rt.device.type == "cuda" else (lambda: None)
+        sync()
+        t1 = time.time()
+        if rt.device.type == "cuda":
+            self.mem_fwd_bwd = torch.cuda.max_memory_allocated()
+        self.reducer.reduce(active)
+        extra = self.engram.grad_norm_sq() if self.engram is not None else None
+        found_inf, gnorm, coef = optim.grad_stats(active, self.scaler.scale, cfg.grad_clip, extra)
+        t2 = time.time()
+        if not found_inf:
+            self.opt.step(lr, coef, {self.names[p] for p in active})
+        if self.engram is not None:
+            self.engram.step(lr, coef, found_inf)
+        self.scaler.update(found_inf)
+        sync()
+        times = {"t_compute": t1 - t0, "t_reduce": t2 - t1, "t_opt": time.time() - t2}
+        stats = {k: float(v) for k, v in sums.items()}
+        stats.update(lr=lr, alpha=alpha, gnorm=gnorm, skipped=found_inf, tokens=rows * seq_len * rt.world,
+                     dropped=len(skipped), blocks=model.config.num_blocks, seq_len=seq_len, **times)
+        return stats
+
+    # ------------------------------------------------------------------ eval
+    @torch.no_grad()
+    def evaluate(self):
+        """Mean next-token NLL over the eval windows (split across ranks, summed in fp64), overall and per source."""
+        rt, model, windows = self.rt, self.model, self.eval_windows
+        n_src = len(self.eval_sources) if self.eval_sources else 1
+        sums = torch.zeros(2, n_src, dtype=torch.float64, device=rt.device)
+        model.eval()
+        index = torch.arange(len(windows))[rt.rank::rt.world]
+        for i in range(0, len(index), self.cfg.eval_batch):
+            idx = index[i:i + self.cfg.eval_batch]
+            ids = windows[idx].to(rt.device)
+            hidden = model.model(input_ids=ids, use_cache=False).last_hidden_state
+            nll, rank = model.head.token_nll(hidden, ids, model.model.embed.adaptive)
+            nll, valid = nll.view(len(idx), -1).double(), (rank >= 0).view(len(idx), -1)
+            src = (idx % n_src).to(rt.device)
+            sums[0].index_add_(0, src, (nll * valid).sum(1))
+            sums[1].index_add_(0, src, valid.sum(1).double())
+        model.train()
+        if rt.distributed:
+            dist.all_reduce(sums)
+        total = float(sums[0].sum() / sums[1].sum().clamp_min(1))
+        per = {name: float(sums[0, j] / sums[1, j].clamp_min(1)) for j, name in enumerate(self.eval_sources or [])}
+        return total, per
+
+    def _kd_stop_rule(self, step, eval_ce):
+        """Distillation ends for good once the student's eval CE has been at or below the teacher's for stop_patience
+        evals in a row (KDConfig). Every rank decides the same: eval_ce is all-reduced, the teacher's CE broadcast."""
+        kd = self.stage.kd
+        if not kd.enabled or self.kd_state["stopped"] or not kd.stop_on_teacher_ce:
+            return
+        if self.kd_state["teacher_ce"] is None:
+            value = torch.tensor([float("nan")], dtype=torch.float64, device=self.rt.device)
+            if self.rt.rank == 0 and hasattr(self.kd_client, "teacher_ce"):
+                value[0] = self.kd_client.teacher_ce(self.eval_windows.numpy())
+            if self.rt.distributed:
+                dist.broadcast(value, src=0)
+            if math.isnan(value.item()):
+                if not getattr(self, "_warned_teacher_ce", False):
+                    self.log("distillation: no teacher CE (set stage.kd.teacher_ce, or a client with teacher_ce()); "
+                             "the stop rule is off, alpha follows its schedule")
+                    self._warned_teacher_ce = True
+                return
+            self.kd_state["teacher_ce"] = value.item()
+            self.log(f"distillation: teacher CE on the eval windows {value.item():.4f}")
+        if eval_ce <= self.kd_state["teacher_ce"]:
+            self.kd_state["streak"] += 1
+        else:
+            self.kd_state["streak"] = 0
+        if self.kd_state["streak"] >= kd.stop_patience:
+            self.kd_state.update(stopped=True, stopped_at=step)
+            self.kd_client = None
+            self.log(f"distillation STOPPED at step {step}: student eval CE {eval_ce:.4f} <= teacher "
+                     f"{self.kd_state['teacher_ce']:.4f} for {self.kd_state['streak']} eval(s); alpha 0 from here on")
+
+    def run_eval(self, done):
+        t0 = time.time()
+        total, per = self.evaluate()
+        self.log(f"eval step {done}: nll {total:.4f}"
+                 + ("".join(f" | {k} {v:.3f}" for k, v in per.items()) if per else "") + f" ({time.time() - t0:.0f} s)")
+        self.log.record(kind="eval", step=done, nll=total, per_source=per)
+        if self.ema is not None and self.cfg.ema_eval and self.ema.updates:
+            t0 = time.time()
+            backup = self.ema.swap_in(self.model)
+            try:
+                ema_total, ema_per = self.evaluate()
+            finally:
+                self.ema.restore(self.model, backup)
+            self.log(f"eval step {done} EMA weights: nll {ema_total:.4f}"
+                     + ("".join(f" | {k} {v:.3f}" for k, v in ema_per.items()) if ema_per else "")
+                     + f" ({time.time() - t0:.0f} s)")
+            self.log.record(kind="eval_ema", step=done, nll=ema_total, per_source=ema_per)
+        self._kd_stop_rule(done, total)
+
+    # ------------------------------------------------------------------ checkpoints
+    def save(self, done):
+        trainer_state = {"step": done, "stage": self.stage.name, "world": self.rt.world,
+                         "scaler": self.scaler.state_dict(), "kd": dict(self.kd_state), "last_growth": self.last_growth,
+                         "owners": self.opt.owner_map(), "config": dataclasses.asdict(self.cfg)}
+        rank_state = {"optimizer": self.opt.state_dict(), "sampler": self.sampler.state_dict(done)}
+        if self.engram is not None:
+            rank_state["engram"] = self.engram.state_dict()
+        if self.ema is not None:
+            rank_state["ema"] = self.ema.state_dict()
+        self.ckpt.save(self.model, done, trainer_state, rank_state, barrier=self._barrier)
+
+    # ------------------------------------------------------------------ the loop
+    def run(self):
+        cfg, rt, st = self.cfg, self.rt, self.stage
+        if cfg.eval_at_start and self.eval_windows is not None:
+            self.run_eval(self.step)
+        window = {"steps": 0, "n": 0, "skipped": 0, "tokens": 0, "dropped": 0, "t": time.time(), "sums": {}, "times": {}}
+        stop = torch.zeros((), dtype=torch.int32, device=rt.device)
+        skips, cuda = 0, rt.device.type == "cuda"
+        for step in range(self.step, st.steps):
+            batch = self._next_batch(step)
+            if cuda:
+                torch.cuda.reset_peak_memory_stats()
+                mem_before = torch.cuda.memory_allocated()
+            stats = self.train_step(step, batch)
+            done = self.step = step + 1
+            if self.ema is not None:
+                self.ema.update(done)
+            window["steps"] += 1
+            window["dropped"] += stats["dropped"]
+            for k in ("t_compute", "t_reduce", "t_opt"):
+                window["times"][k] = window["times"].get(k, 0.0) + stats[k]
+            if stats["skipped"]:
+                window["skipped"] += 1
+                skips += 1
+                if skips >= cfg.max_consecutive_skips:
+                    raise RuntimeError(f"{skips} consecutive overflowing steps at step {done} (loss scale "
+                                       f"{self.scaler.scale:g}): the weights have gone non-finite")
+            else:
+                skips = 0
+                window["n"] += 1
+                for k in ("loss", "ce", "kd", "kd_kl", "indexer"):
+                    if k in stats:
+                        window["sums"][k] = window["sums"].get(k, 0.0) + stats[k]
+            window["tokens"] += stats["tokens"]
+            if cuda and self.first_step_of_shape:
+                self._log_memory(mem_before, stats)
+                self.first_step_of_shape = False
+            if done % cfg.log_interval == 0 or done == st.steps:
+                self._log_window(done, stats, window)
+            if cfg.eval_interval and self.eval_windows is not None and (done % cfg.eval_interval == 0 or done == st.steps):
+                self.run_eval(done)
+            if rt.distributed:
+                stop.fill_(int(self.stop_requested))
+                dist.all_reduce(stop, op=dist.ReduceOp.MAX)
+                self.stop_requested = bool(stop.item())
+            if done % cfg.save_interval == 0 or done == st.steps or self.stop_requested:
+                self.save(done)
+            if self.stop_requested:
+                self.log(f"SIGTERM: stopped after step {done} (checkpoint written)")
+                break
+        self.ckpt.wait()
+        self._barrier()
+
+    def _log_memory(self, before, stats):
+        """The memory of the first step at a new (depth, length) on this GPU (rank 0 logs; the ranks are similar)."""
+        gib = 2.0 ** 30
+        weights = sum(p.numel() * p.element_size() for p in self.model.parameters() if p.device.type == "cuda")
+        grads = sum(p.grad.numel() * p.grad.element_size() for p in self.all_params)
+        msg = (f"memory (GiB) at {stats['blocks']} blocks x {stats['seq_len']}: weights {weights / gib:.2f}, grads "
+               f"{grads / gib:.2f}, optimizer state {self.opt.state_bytes() / gib:.2f} (this rank), allocated before "
+               f"the step {before / gib:.2f}, peak forward+backward {self.mem_fwd_bwd / gib:.2f}, peak step "
+               f"{torch.cuda.max_memory_allocated() / gib:.2f}, reserved {torch.cuda.max_memory_reserved() / gib:.2f}")
+        self.log(msg)
+        self.log.record(kind="memory", blocks=stats["blocks"], seq_len=stats["seq_len"], weights=weights, grads=grads,
+                        optimizer=self.opt.state_bytes(), before=before, peak_fwd_bwd=self.mem_fwd_bwd,
+                        peak_step=torch.cuda.max_memory_allocated(), reserved=torch.cuda.max_memory_reserved())
+
+    def _log_window(self, done, stats, window):
+        rt = self.rt
+        keys = sorted(window["sums"])
+        vec = torch.tensor([window["n"]] + [window["sums"][k] for k in keys], dtype=torch.float64, device=rt.device)
+        if rt.distributed:
+            dist.all_reduce(vec)
+        n = max(vec[0].item(), 1.0)
+        means = {k: vec[1 + i].item() / n for i, k in enumerate(keys)}
+        elapsed, steps = time.time() - window["t"], max(1, window["steps"])
+        peak = torch.cuda.max_memory_allocated() / 2 ** 30 if rt.device.type == "cuda" else 0.0
+        parts = f"loss {means.get('loss', float('nan')):.4f} | ce {means.get('ce', float('nan')):.4f}"
+        if "kd" in means:
+            parts += f" | kd {means['kd']:.4f} (kl {means['kd_kl']:.4f}, alpha {stats['alpha']:.3f})"
+        if "indexer" in means:
+            parts += f" | idx {means['indexer']:.4f}"
+        shape = f"{stats['blocks']}x{stats['seq_len']}" + (f" drop {window['dropped'] / steps:.1f}" if window["dropped"] else "")
+        tm = {k: v / steps for k, v in window["times"].items()}
+        self.log(f"step {done}/{self.stage.steps} | {parts} | lr {stats['lr']:.2e} | gnorm {stats['gnorm']:.3f} | "
+                 f"scale {self.scaler.scale:g} | skipped {window['skipped']} | {shape} | "
+                 f"{window['tokens'] / elapsed / 1e3:.2f}k tok/s | {elapsed / steps:.2f} s/step (fwd+bwd "
+                 f"{tm['t_compute']:.2f}, all-reduce {tm['t_reduce']:.2f}, optimizer {tm['t_opt']:.2f}) | {peak:.1f} GiB peak")
+        self.log.record(kind="train", step=done, **means, lr=stats["lr"], alpha=stats["alpha"], gnorm=stats["gnorm"],
+                        scale=self.scaler.scale, skipped=window["skipped"], blocks=stats["blocks"],
+                        seq_len=stats["seq_len"], dropped=window["dropped"] / steps,
+                        tok_s=window["tokens"] / elapsed, s_step=elapsed / steps, peak_gib=peak, **tm)
+        window.update(steps=0, n=0, skipped=0, tokens=0, dropped=0, t=time.time(), sums={}, times={})
+
+    def close(self):
+        try:
+            self.ckpt.wait()
+        finally:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            if self.engram is not None:
+                self.engram.close()
+            if self.kd_client is not None and hasattr(self.kd_client, "close"):
+                self.kd_client.close()
+            self.log.close()
+
+
+def main(stage=None, overrides=None):
+    """Run one stage (load_config(stage, overrides)) to its end or to SIGTERM; returns the Trainer (closed)."""
+    cfg = load_config(stage, overrides)
+    rt = init_runtime(cfg)
+    trainer = Trainer(cfg, rt)
+    try:
+        trainer.run()
+    finally:
+        trainer.close()
+    return trainer
+
+
+if __name__ == "__main__":
+    main()
+    # Only after a clean end: after an error the other ranks may be inside a collective, and tearing the group down
+    # would wait for them forever; exiting with the error lets torchrun stop them.
+    if dist.is_initialized():
+        dist.destroy_process_group()

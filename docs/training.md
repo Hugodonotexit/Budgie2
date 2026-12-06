@@ -1,0 +1,284 @@
+# Training Budgie 2 (train/)
+
+The trainer runs one stage of the stage table on this machine's three V100s (16 GB, sm70: fp16 only, no bf16).
+
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3
+    torchrun --nproc_per_node=3 train/train.py                                  # stage BUDGIE2_STAGE (default "1")
+    BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["localhost:7341"]}' torchrun ...
+
+It resumes from the newest checkpoint in its output directory (default `/home/hugo/ai/budgie2-stage<name>`) by itself;
+`SIGTERM` (once) checkpoints and stops at the next step boundary. Everything is in `train/`:
+
+| file | what |
+|---|---|
+| `train_config.py` | `TrainConfig` (every knob) and `STAGES`, the stage table; `load_config` applies the env switches |
+| `train.py` | the loop: per-step shape (depth, length, micro-batches, freeze, drop mask), forward/backward, all-reduce, step, eval, logs |
+| `optim.py`, `muon.py` | parameter groups, Muon + AdamW on fp16 weights with stochastic rounding, ZeRO-1, loss scaler, gradient all-reduce |
+| `data.py` | the token-shard sampler (random windows of a mix, or a stage pool read in order), document starts, eval windows |
+| `growth.py` | depth growth: a model of n blocks, stacking new blocks |
+| `drop_path.py` | stochastic depth |
+| `distill.py` | the KD client interface (teacher pool / stub), KD loss, alpha schedule |
+| `ema.py`, `average.py` | weight EMA in host memory; averaged checkpoints |
+| `checkpointing.py` | async checkpoints, keep last N, exact resume |
+| `hooks.py` | switch points: host activation offload, CUDA graphs (kdagpu component) |
+| `gpu_smoke.py`, `synthetic.py` | GPU checks on synthetic shards; the tiny model of the tests |
+
+Environment switches: `BUDGIE2_STAGE`, `BUDGIE2_OUTPUT_DIR`, `BUDGIE2_DATA_DIR`, `BUDGIE2_COMPILE` (1/0),
+`BUDGIE2_TRAIN_OVERRIDES` (JSON object or file of TrainConfig fields; `stage.<field>` and `stage.kd.<field>` keys set
+the stage's). NCCL: P2P over NVLink is on (`NCCL_P2P_DISABLE=0`, `NCCL_PROTO=Simple`, as Budgie 1's final
+run_v100x3.sh); set `nccl_p2p_disable: true` (or `NCCL_P2P_DISABLE=1` in the environment) only as the fallback if the
+NVLink Xid errors come back.
+
+## One step
+
+Every rank draws its rows for the step (seeded by the step number, a step ahead on a thread, together with the
+teacher's targets when distilling), runs them in micro-batches (forward, loss, backward into fp16 gradients that
+persist for the whole run), then the gradients of the step's active parameters are all-reduced (one reusable fp16
+bucket, each rank's share divided by the world size first so the sum cannot overflow), unscaled, clipped (global norm
+1.0) and checked for overflow, and each rank steps the parameters it owns and broadcasts them. There is no DDP wrapper:
+the reduction happens once per step, which also lets a step leave out the layers stochastic depth skipped and the
+blocks a growth freeze holds.
+
+Loss of a micro-batch: `(1 - alpha) * CE + alpha * KD + indexer_loss_weight * CSA indexer KL`. CE is the adaptive
+softmax's (Liger's fused kernel on a GPU), KD the forward cross-entropy to the teacher's top-k + rest distribution
+(the KD component's `head.kd_loss` when present, else distill.py's chunked fallback), alpha 0 when distillation is off.
+
+Logs: `train.log` (`step | loss | ce | kd (kl, alpha) | idx | lr | gnorm | scale | skipped | <blocks>x<len> drop |
+tok/s | s/step (fwd+bwd, all-reduce, optimizer) | peak GiB`), a memory breakdown at the first step of every new
+(depth, length), `metrics.jsonl` (one JSON record per log line / eval / growth / memory line). Eval every
+`eval_interval` steps: the mean NLL over `eval_set.npy` of the data root (or windows drawn once from the held-out tails
+of the shards), at one length (2,048) for the whole curriculum so evals compare, per source, for the weights and again
+for the EMA weights.
+
+## Memory: what fits on a 16 GB V100
+
+2.23 B parameters at 10 blocks. The scheme (measured, see the table below):
+
+* **fp16 weights, no master copy.** Every Parameter is fp16 on the GPU; the optimizer computes each update in fp32
+  and writes it back with **stochastic rounding** seeded by (seed, step, parameter name), so tiny updates land on
+  average (Budgie 1 measured 33-41% of each AdamW step lost to round-to-nearest) and a parameter rounds the same on
+  whichever rank owns it. fp16 weights 4.2 GiB + fp16 gradients 4.2 GiB at 10 blocks.
+* **ZeRO-1.** Each rank keeps the optimizer state of a third of the parameters (greedy balance of the estimated step
+  cost) and steps only those, then broadcasts them. Muon momentum is fp16 with one fp32 scale per tensor (one buffer per
+  matrix), AdamW moments fp32: ~0.8 GiB per rank at 4 blocks, ~1.7 GiB at 10.
+* **Activation checkpointing, per (depth, length)** (`DEPTH_SETTINGS`): every layer's activations are large (measured
+  with tools/profile_layers.py at width 1280: KDA 174 KiB per token, SWA 92, HCA 137-141, CSA 176-286, MQA 88; 1.46-1.57
+  MiB per token per block), so recomputing is cheaper than shrinking the micro-batch: see the table.
+* Engram tables can live in host memory (`engram_offload` in the model config, the engram component's
+  HostEngramStore; the trainer calls prefetch / grad_norm_sq / step around the step and keeps the store's state in the
+  checkpoints).
+* Host activation offload (`"offload"` in a DEPTH_SETTINGS entry: a fraction of the layers not recomputed) and CUDA
+  graphs (`cuda_graphs`) are switch points for the kdagpu component (hooks.py); the offload falls back to torch's
+  save_on_cpu.
+
+### Measured on the three V100s (2026-12-06)
+
+Real model (default `Budgie2Config` cut to n blocks), the trainer's own loop (`train/gpu_smoke.py real`), fp16 weights,
+Muon + AdamW, ZeRO-1 over 3 ranks, Liger loss, 49,152 tokens per step (rows x length x 3 ranks), NVLink P2P, other jobs
+sharing the host's CPUs. "Peak" is torch's peak allocated memory per GPU (a V100 has 15.7 GiB usable); s/step is the
+whole step (forward + backward + all-reduce + optimizer), steady state.
+
+| blocks x length | micro-batch (rows) | recomputed layers | peak GiB | s/step | tokens/s |
+|---|---|---|---|---|---|
+| 4 x 1,024 | 1 | none | 10.8 | 13.1 | 3.7k |
+| 4 x 1,024 | 1, compiled | none | 9.5 | 10.1 | 4.8k |
+| 4 x 1,024 | 2 | none | OOM | | |
+| 4 x 1,024 | 4 | half | OOM | | |
+| 4 x 1,024 | 8 | all | 8.3 | 6.0-6.5 | 7.6-8.2k |
+| **4 x 1,024** | **16** | **all** | **11.8** | **5.9** | **8.4k** |
+| 7 x 2,048 | 2 | all | 10.3 | 13.0 | 3.8k |
+| **7 x 2,048** | **4** | **all** | **12.9** | **10.6** | **4.6k** |
+| 7 x 2,048 | 1 | half | OOM | | |
+| **10 x 4,096** | **1** | **all** | **13.9** (15.1 reserved) | **19.5** | **2.5k** |
+| 10 x 2,048 on 2 GPUs (24,576 tokens) | 1 | all | 12.8 | 15.5 | 1.6k |
+| 10 x 4,096 on 2 GPUs | 1 | all | OOM (static 11.1 + 3.7) | | |
+
+What the table says:
+
+* **Recomputing everything is the fastest setting that fits at every depth.** Without recompute the activations are
+  1.5 MiB per token per block (the 4-block model at 1,024 tokens fits one row only, 10.8 GiB), and a micro-batch of one
+  row leaves the V100 launch-bound: 13.1 s/step against 5.9 s for 16 rows with recompute, even though recompute adds a
+  third to the arithmetic. So `DEPTH_SETTINGS` recompute all layers and take the largest micro-batch that fits
+  (16,384 / 8,192 / 4,096 tokens per GPU). Compiled layers help where nothing is recomputed (-23%) but there is no memory
+  to run like that; with recompute compile is worth 2% (5.12 against 5.20 s forward + backward), and the first step
+  costs 21 s of compilation, so `compile` stays off.
+* **A 10-block model at 4,096 tokens fits 3 GPUs and not 2.** Static memory per GPU is weights 4.16 GiB + gradients 4.16
+  + optimizer state 1.82 on 3 ranks (2.60 on 2: at 4,096 tokens the 2-GPU run runs out of memory at the first backward;
+  at 2,048 it runs at 12.8 GiB and 1.6k tokens/s on 2 GPUs, i.e. 2.4k on 3 by linear scaling, which the 2.5k measured at 4,096
+  on 3 agrees with). The slack at
+  3 ranks is 1.8 GiB of the 15.7, so a second process on the same GPU (a 1 GiB CUDA context is enough) makes it fail:
+  run it alone. `expandable_segments` is on by default for this (`TrainConfig.expandable_segments`).
+* **Per-token cost is in the layers, not the trainer.** tools/profile_layers.py at 4,096 tokens: per block 35 us
+  forward and 53 us backward per token (KDA 2.2 + 5.8, SWA 1.5 + 3.0, HCA 5.9 + 7.0, CSA 13.5 + 8.4, MQA 1.4 + 2.3);
+  with the recompute 123 us per token per block on one GPU = 813 tokens/s per GPU at 10 blocks, which is the 2.5k
+  measured on 3. The all-reduce is 0.1-0.4 s and the optimizer 0.5-0.7 s of every step (Muon's Newton-Schulz on a third
+  of the matrices per rank); neither is where the time goes. Faster layers (the csa / kdagpu components), CUDA graphs
+  and host activation offload (which removes the recompute, -28%) are the levers, through the switch points of hooks.py.
+* The first steps of a fresh run skip a few steps on fp16 overflow while the loss scale falls from 1,024 (real text:
+  one in the first 60; random tokens, whose first-token loss is 20 nats in the adaptive softmax's tail clusters, skip the
+  first 4-5): that is the scaler doing its job, and 20 consecutive skips abort the run.
+* Checkpoint of the 4-block model (real size): save pauses training 1.0 s and finishes writing in 3.3 s, a resume loads in
+  17 s and continues from step 4 (LR as scheduled, loss 11.01 / 10.92 at steps 5 / 6 against 10.98-11.00 / 10.90-10.92 in
+  uninterrupted runs: fp16 summation order differs between runs; bit-exact resume is what the tiny GPU test and the CPU tests check).
+* Real text (Budgie 1's fineweb_edu retokenized with the Budgie 2 tokenizer, 30M tokens), 4 blocks x 1,024, 60 steps with
+  the LR warmed to 4e-4 in 20: CE 10.99 -> 7.43, no divergence, gnorm 36 -> 4-14 (clip 1.0).
+
+
+## Optimizer
+
+Plain **Muon** (Keller Jordan's: Nesterov momentum 0.95, five quintic Newton-Schulz iterations on the Frobenius-
+normalised momentum, decoupled weight decay) for the 2-D hidden matrices; **AdamW** (betas 0.9 / 0.95, eps 1e-8) for
+everything else. Groups by parameter name (`PARAM_RULES`, first match wins):
+
+| group | what | optimizer | weight decay |
+|---|---|---|---|
+| embed | adaptive embedding clusters and projections, head.cluster_vectors (tied softmax) | AdamW | 0.1 |
+| engram_tables | Engram n-gram tables (rows reached sparsely) | AdamW | 0 |
+| indexer | CSA lightning-indexer projections and pool bias (trained by their own KL only) | AdamW | 0 |
+| kda_gates | KDA a/b gate projections, head gate, dt_bias | AdamW | 0 |
+| pool_bias | CSA / HCA pooling biases | AdamW | 0 |
+| muon | every other matrix with both sides >= 32 | Muon | 0.1 |
+| scalars | norms, LayerScale gains, sinks, conv taps, every other 1-D or small parameter | AdamW | 0 |
+
+The Muon update is scaled so its RMS is 0.2 (`muon_scale="rms"`, Moonlight): one LR serves both optimizers.
+Same-shape matrices are orthogonalised together as one batched matmul (up to 2^25 elements per batch).
+
+**Newton-Schulz in fp16** (tools/bench_muon.py, one V100, momentum-like matrices with singular values spread over
+1e-4..1): the fp16 iteration's result differs from the fp32 iteration's by 0.6-0.9% (relative Frobenius), while both
+are 62-65% from the exact polar factor (by design the quintic leaves singular values in ~[0.7, 1.2] and the smallest
+ones short of 1), and fp16 is 4.2-4.6x faster (1.4-2.6 ms vs 6.1-10.5 ms per 1280-3072 matrix, batched by 16). fp16 is
+the default (`muon_ns_dtype`).
+
+ZeRO-1 with Muon: each rank orthogonalises the matrices it owns (whole matrices, so the result equals the unsharded
+step bit for bit; tests/test_train.py checks it over two gloo ranks), then the owners broadcast the new weights.
+
+## The stage table
+
+A stage (`train_config.Stage`) is data: length phases `[(steps, seq_len)]`, `tokens_per_step` and a `batch_ramp`
+`[(step, tokens)]`, a `growth` table `[(step, blocks)]`, `drop_path` points `[(step, p_max)]`, the category `mix`
+(interpolated over the stage) or a `pool_dir`, `lr` points (piecewise linear: warm-up, constant, decay), KD block,
+`csa_dense_steps`, `init_from`, model fields. Everything the trainer does at a step is a function of the step number
+(and the checkpoint it resumed from), so a resumed run takes the uninterrupted run's path exactly; tests/test_train.py
+checks bit-identical weights, EMA and loss scale after resuming across a growth and a length change, with stochastic
+depth and the stub teacher on.
+
+### Depth growth (growth.py)
+
+Stage 1 starts at 4 blocks and appends blocks at the steps of `growth` (every block has the same 10-layer layout).
+A new block copies a trained one ("stacking": the top k blocks, shifted down by one when k is odd so that a K/V owner
+block copies an owner; 4 -> 7 copies blocks 0, 1, 2; 7 -> 10 copies 3, 4, 5). `growth_init="stack_zero"` also zeroes
+the new blocks' output projections (each mixer's o_proj and the FFN's last layer), so the grown model computes exactly
+what the old one did (tested). What depends on depth:
+
+* KV sharing: blocks 2, 4, ... (1-based) read the MQA / CSA K/V of the block before. A model of n blocks keeps the
+  pairs whose reader exists; an odd n ends with an owner nobody reads (valid; tested at 3 blocks).
+* Engram injections sit in front of fixed layers (0 / 20 / 60 by default) and exist once the model reaches them: at 4
+  blocks (40 layers) 0 and 20, from 7 blocks also 60. A new injection starts with its value projection at zero, so it
+  does not change the function either. Positions never move, so growth leaves existing injections alone.
+* KDA half-lives: the half-life grid is laid out for the full model's KDA layers at every depth
+  (`kda_half_life_layers`), so existing layers keep their half-lives when blocks are added.
+* The vocabulary order (`rank_of`), the adaptive embedding and the head are carried over unchanged; old parameters
+  keep their optimizer state and owner rank, new ones start fresh; the EMA starts new parameters at their value.
+
+`growth_freeze_steps` trains only the new blocks for that many steps after a growth (Budgie 1's GROWTH_FREEZE_STEPS);
+`growth_warmup_steps` re-warms the LR linearly from 0 after a growth (and after its freeze). The LR schedule itself
+does not restart: growth continues the stable phase.
+
+**Which growth init?** Measured on the tiny model (CPU, `growth.py` through the real trainer; two seeds; 1 -> 2 -> 3 blocks at
+steps 80 and 160 of 240, LR 3e-3 re-warmed over 10 steps; held-out NLL of the structured synthetic documents of
+synthetic.py at step 240):
+
+| seed | `stack` | `stack_zero` |
+|---|---|---|
+| 1234 | 4.403 | **4.087** |
+| 99 | 4.123 | **4.041** |
+
+`stack_zero` (copies with zeroed output projections, a function-preserving step) learns faster after each growth in both
+seeds, so it is the default of stage 1 (at seed 1234 the plain copy's NLL even rises 20 steps after the first growth, 5.257 ->
+5.268, while the zeroed copy's falls to 5.195). This is a tiny synthetic task: re-measure with the real model at the first growth if the data allows
+(`growth_init` is a stage field, so the change is one override).
+
+
+### Sequence-length curriculum and batch ramp
+
+`phases` sets the row length (stage 1: 1,024 -> 2,048 -> 4,096), `batch_ramp` the tokens per step; the trainer
+checks at start that every (tokens, length) splits into whole rows on the ranks. Micro-batch size and checkpointing
+follow `DEPTH_SETTINGS["<blocks>x<seq_len>"]`. The sampler's rows for a step depend on the step alone (random windows:
+`default_rng([data_seed, stage, rank, step])`; a stage pool: the pool's token stream cut at T(step), see data.py), so a
+length switch mid-run is deterministic and resumes exactly.
+
+### Stochastic depth (drop_path.py)
+
+Layer i of L is skipped with probability `p_max * (i + 1) / L`; `p_max` follows `drop_path` (stage 1: 0.1 -> 0 by
+step 4,000). The mask comes from `(drop_path_seed, step)` alone: every rank skips the same layers, and the trainer
+leaves their parameters out of the all-reduce, the norm and the optimizer step (they keep their weights and moments).
+Never skipped: layers whose K/V a later layer reads, every layer during a growth freeze, and at eval. Surviving layers'
+residual updates are scaled by 1 / (1 - p_i). It is removed once annealed to 0.
+
+### LR: warmup-stable-decay + averaging
+
+`wsd(peak, warmup, steps, decay_fraction, final_ratio)` builds the points. With a weight EMA kept all along (`ema_decay`
+0.999, half-life ~690 steps, updated every 10 steps in host memory, sharded like the optimizer, evaluated at every
+eval) and `train/average.py` (mean of the last n checkpoints, or a checkpoint's EMA as a model), a stage needs only a
+short decay at its end.
+
+### Distillation (distill.py, the KD component's kd/)
+
+`stage.kd`: `enabled`, `alpha_points` (stage 1: 1 -> 0 linearly by step 10,000), `stop_on_teacher_ce` with
+`teacher_ce` (or the client's `teacher_ce(windows)`), `stop_patience`, `client` (default `budgie2.kd.teacher_server`:
+its `TeacherPool(addresses)` splits each request over the teacher servers by speed), `addresses`. The trainer asks a
+step ahead from its prefetch thread with the rows exactly as the student sees them (so it works across growth and
+length changes: the teacher sees token ids only). Once the student's eval CE reaches the teacher's, distillation stops
+for good (alpha 0, the teachers are no longer asked; the decision is saved in checkpoints). `client: "stub"` runs the
+interface without a teacher (tests, dry runs).
+
+## Recommended stage-1 schedule
+
+`STAGES["1"]` in train_config.py, sized from the tokens/s above (all three phases on the three V100s, alone on them):
+
+| phase | steps | blocks (params) | row length | tokens per step | s/step | tokens | wall time |
+|---|---|---|---|---|---|---|---|
+| A | 0 - 1,000 | 4 (0.99B) | 1,024 | 49,152 | 5.9 | 0.05B | 1.6 h |
+| A | 1,000 - 8,000 | 4 | 1,024 | 98,304 | 11.7 | 0.69B | 22.8 h |
+| B | 8,000 - 14,000 | 7 (1.59B) | 2,048 | 147,456 | 32 | 0.88B | 53 h |
+| C | 14,000 - 22,000 | 10 (2.23B) | 4,096 | 147,456 | 59 | 1.18B | 131 h |
+| | 22,000 | | | | | **2.80B** | **~8.7 days** |
+
+(evaluation, checkpoints and the first step of each shape add a few percent). Reasoning:
+
+* **Most steps where steps are cheap.** A token costs 3.4x as much at 10 blocks and 4,096 tokens as at 4 blocks and 1,024
+  (2.5k against 8.4k tokens/s), so the first quarter of the tokens is trained at the cheap shape: 26% of the tokens for 12%
+  of the time. Depth grows at 8,000 and 14,000, when the loss curve of the shallower model has flattened (the model learns
+  syntax and local statistics at 4 blocks; long-range mixers matter from 2,048 tokens up). Growth keeps the stable LR
+  phase: the LR is not restarted, only re-warmed over 200 steps (`growth_warmup_steps`), and the new blocks start as
+  zero-output copies (`stack_zero`), so the grown model starts exactly where the old one stopped.
+* **Length follows depth** (1,024, 2,048, 4,096): the attention-like layers (CSA 13.5 us/token forward at 4,096) cost more
+  per token at longer rows, and the 10-block model's memory leaves room for one 4,096-token row per micro-batch only.
+  The row length changes at the same steps as the depth, so the table has three shapes only (and three entries in
+  `DEPTH_SETTINGS`), each measured. Longer context belongs to later stages (rope extension, long documents), not here.
+* **Batch ramp**: 49k tokens per step for the first 1,000 steps (more updates while the loss falls fastest), 98k until
+  growth, 147k afterwards (12 rows of 4,096 per GPU). Every size splits into whole rows on the 3 ranks (checked at start).
+* **Stochastic depth** 0.1 at the last layer rising linearly with depth (layer i of L dropped with probability
+  0.1 (i + 1) / L, mean 5%), annealed to 0 by step 4,000: it makes the early 4-block steps ~5% cheaper and regularises the
+  small model; it is off for good before the first growth, so grown models never see a mask. KV-owner layers are never
+  dropped, nor any layer during a growth freeze (`growth_freeze_steps` is 0: with function-preserving growth the freeze is
+  not needed; set it to try Budgie 1's trained-new-block-only phase) nor at eval.
+* **LR**: 4e-4 for Muon (RMS-matched, `muon_scale="rms"`: the same LR serves AdamW), warm-up 1,000 steps, constant, linear
+  decay to 4e-5 over the last 15% (3,300 steps). The weight EMA (half-life ~690 steps) is evaluated next to the weights
+  at every eval, so if a later stage follows, it starts from the EMA (`train/average.py export_ema`) and the decay can be
+  cut shorter.
+* **Distillation**: alpha 1 -> 0 linearly by step 10,000 (the middle of phase B), or earlier through the stop rule (student
+  held-out CE <= the teacher's). The teacher must produce 8.4k tokens/s during phase A (the student's rate), 4.6k in B; it
+  is asked a step ahead from the prefetch thread, the student's per-step time is the budget. Alpha is 0 for the whole of
+  phase C, where the tokens are most expensive for the student and the teacher's signal is the least needed.
+* **CSA dense** for the first 1,000 steps: the indexer trains before it selects (indexer warm-up).
+* **Mix**: stage 1 reads the data component's read-once block pool (`pool_dir`, data/stages.py: its mix and order; the
+  trainer takes the first 683k of its blocks, a prefix is mix-representative); `_S1_MIX` is used only without a pool
+  (`stage.pool_dir` null: random windows of the manifest's categories, whose names must match).
+
+To start: `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3`, then `torchrun --nproc_per_node=3 train/train.py`
+with the data root at `BUDGIE2_DATA_DIR` (default /home/hugo/dolma_data/budgie2/budgie_mix; stage 1 reads the pool in /home/hugo/dolma_data/budgie2/stages/1) and, for distillation,
+`BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["host:port", ...]}'`. A shorter or longer run
+scales the table: change `_S1_STEPS`, the `Phase` lengths and the growth steps together (every shape keeps the measured
+`DEPTH_SETTINGS`).
+
