@@ -11,7 +11,7 @@
 - `train/run_stage.sh` (launcher: GPU locks, restart after a crash, SIGTERM-safe stop) restarted the trainer when SIGTERM
   arrived during the restart pause; tested with a fake torchrun. The process group's timeout is 40 minutes
   (`nccl_timeout_minutes`: rank 0's first teacher-CE measurement keeps the other ranks in a broadcast for minutes).
-- Documented stage-1 numbers: 0.97 / 1.59 / 2.21 B parameters at 4 / 7 / 10 blocks (2.23 B was the old cutoffs), ~7.5 days.
+- Documented stage-1 numbers: 0.97 / 1.59 / 2.21 B parameters at 4 / 7 / 10 blocks (2.23 B was the old cutoffs), ~7.4 days.
 
 ### Added
 
