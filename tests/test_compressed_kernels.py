@@ -117,7 +117,7 @@ def test_selection_equals_reference_including_ties(T, m, top_k, budget, ties, dt
 
 # ---------------------------------------------------------------------------------------------------- layers
 @pytest.mark.parametrize("kind", ["CSA", "HCA"])
-@pytest.mark.parametrize("T", [24, 63, 200, 517])
+@pytest.mark.parametrize("T", [1, 3, 5, 24, 63, 200, 517])      # 1..7: fewer tokens than one block, so no entry at all
 def test_layer_matches_reference_fp32(kind, T):
     mod, rot = layer(kind)
     x = torch.randn(2, T, 96, device=DEV, generator=torch.Generator(DEV).manual_seed(T))
@@ -127,9 +127,12 @@ def test_layer_matches_reference_fp32(kind, T):
     assert gp0.keys() == gp1.keys()
     for n in gp0:
         assert rel(gp1[n], gp0[n]) < 5e-4, (n, rel(gp1[n], gp0[n]))
-    if kind == "CSA":
+    if kind == "CSA" and T < 4:                            # no entry yet: no indexer loss on either path
+        assert kl0 is None and kl1 is None
+    elif kind == "CSA":
         assert kl0 is not None and abs(float(kl1 - kl0)) < 1e-4 * max(1.0, abs(float(kl0)))
-        assert any(n.startswith("idx_") and gp1[n].abs().sum() > 0 for n in gp1)
+        if T >= 24:                                        # one entry: the KL of a single slot is 0, no gradient
+            assert any(n.startswith("idx_") and gp1[n].abs().sum() > 0 for n in gp1)
     else:
         assert kl0 is None and kl1 is None
 
@@ -160,6 +163,28 @@ def test_fp16_layer_close_to_reference():
         assert rel(gp1[n], gp0[n]) < 8e-2, (n, rel(gp1[n], gp0[n]))
 
 
+@pytest.mark.parametrize("kind", ["CSA", "HCA"])
+def test_autocast_mixed_dtypes_run_and_match_fp16(kind):
+    """fp32 weights under fp16 autocast hand the kernels an fp32 query next to fp16 entries (a norm weight in fp32 times
+    an fp16 activation): the wrapper must unify them (a Triton dot of fp32 x fp16 does not compile)."""
+    mod, rot = layer(kind)
+    x = torch.randn(2, 300, 96, device=DEV)
+    rope = {mod.rope_key: rot(torch.arange(300, device=DEV)[None].expand(2, -1))}
+    res = []
+    for kernel in (False, True):
+        ck.ENABLED = kernel
+        mod.zero_grad(set_to_none=True)
+        mod.aux = None
+        xx = x.clone().requires_grad_()
+        with torch.autocast("cuda", dtype=torch.float16):
+            y = mod(xx, rope, None, None, None, None, 0)[0]
+            loss = y.float().sum() + (mod.aux[0] / mod.aux[1] if mod.aux is not None else 0)
+        loss.backward()
+        res.append((y.detach(), xx.grad, mod.q_proj.weight.grad.clone()))
+    ck.ENABLED = True
+    assert rel(res[1][0], res[0][0]) < 2e-2 and rel(res[1][1], res[0][1]) < 5e-2 and rel(res[1][2], res[0][2]) < 8e-2
+
+
 def test_dense_switch_and_few_entries_match_reference():
     """csa_dense, and a sequence with at most top_k entries, take the no-selection kernel path (the visible prefix)."""
     mod, rot = layer("CSA")
@@ -172,7 +197,7 @@ def test_dense_switch_and_few_entries_match_reference():
 
 
 # ---------------------------------------------------------------------------------------------------- whole model
-@pytest.mark.parametrize("T,doc_at", [(45, ()), (64, (23, 41))])
+@pytest.mark.parametrize("T,doc_at", [(45, ()), (64, (23, 41)), (64, (1, 3, 30, 31))])   # last: documents of 1-3 tokens
 def test_model_loss_and_gradients_match_reference(T, doc_at):
     """The tiny model (CSA top 3 + a CSA reader layer + HCA), loss and every gradient, with and without packed documents."""
     ids = tokens(2, T, seed=4).to(DEV)

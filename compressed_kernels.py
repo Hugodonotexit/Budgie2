@@ -588,18 +588,34 @@ def _self_test(device):
     torch.cuda.synchronize(device)
 
 
+def _common(*tensors):
+    """The tensors in one dtype: the half precision (fp16 / bf16) among them if any, else fp32."""
+    dtypes = {t.dtype for t in tensors}
+    if len(dtypes) == 1:
+        return tensors
+    half = next((d for d in dtypes if d != torch.float32), torch.float32)
+    return tuple(t.to(half) for t in tensors)
+
+
 def attend(q, iq, iw, E, IK, tok, sinks, m, window, scale, top_k, dense, index_scale, want_aux):
     """compressed._attend for a whole sequence from position 0, through the kernels. q [B, T, H, D] rotated; iq, iw,
     IK the indexer's (None for HCA); E [B, T // m, D], tok [B, T, D] rotated. Returns (out [B, T, H, D], KL sum or
     None, queries counted)."""
     N = E.shape[1]
     indexed = iq is not None
+    out_dtype = q.dtype
+    # Under autocast the pieces can arrive in different dtypes (fp32 query from an fp32 norm weight, fp16 entries): the
+    # kernels need one dtype per dot product, so everything goes to the half precision present (the reference promotes
+    # to fp32 instead, so the results differ at fp16 rounding only).
+    q, E, tok = _common(q, E, tok)
+    if indexed:
+        iq, iw, IK = _common(iq, iw, IK)
     idx = None
     if indexed and not dense and N > top_k:
         idx = select(iq.detach(), iw.detach(), IK.detach(), m, top_k, index_scale)
     want_mass = want_aux and indexed and N > 0
     out, mass = SparseAttention.apply(q, E, tok, sinks, idx, m, window, scale, want_mass)
     if not want_mass:
-        return out, None, 0
+        return out.to(out_dtype), None, 0
     kl, n = indexer_kl(iq, iw, IK, idx, mass, m, index_scale)
-    return out, kl, n
+    return out.to(out_dtype), kl, n

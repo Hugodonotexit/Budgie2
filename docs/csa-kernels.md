@@ -72,6 +72,7 @@ a 16 GB card while 256k+ in training needs those elementwise parts fused or the 
 
 `tests/test_compressed_kernels.py` (GPU, skipped on CPU): selection equal to the reference including tie-heavy integer
 inputs, fp32 and fp16, several chunkings; layer output, input gradient, every parameter gradient and the indexer loss at
-T = 24, 63, 200, 517 (not multiples of the block size; fp32, agreement ~1e-6); fp16 layer; the `csa_dense` and
-few-entries paths; the tiny whole model with and without packed documents; cached decoding unchanged; fallback with a
+T = 1, 3, 5, 24, 63, 200, 517 (mostly not multiples of the block size, T < 4 with no entry at all; fp32, agreement ~1e-6); fp16 layer;
+fp32 weights under fp16 autocast (mixed-dtype inputs, which `attend` unifies to the half precision present); the `csa_dense` and
+few-entries paths; the tiny whole model with and without packed documents (including documents of 1-3 tokens); cached decoding unchanged; fallback with a
 warning when the kernels fail; 32k-token (and with `BUDGIE2_CSA_LONG_TESTS=1` 128k) smoke tests with a memory bound.
