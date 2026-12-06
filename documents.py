@@ -9,7 +9,7 @@ were alone in the row:
                      runs the layer's ordinary attention as one batch (per_document);
     causal convs     a conv tap that would reach back past the document's first token reads zero;
     n-gram input     the n-grams of a document's first tokens see the pad id as history;
-    retention        the branch's state starts from zero at every document start, as it does at <bos>;
+    retention        the branch's state starts from zero at every document start, as it does at the document-start token;
     RoPE             positions count from 0 at every document start.
 
 So the output for a document equals what the model gives for that document alone (up to float rounding). Rows without a start after position 0 are not touched, and a call whose

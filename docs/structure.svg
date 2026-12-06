@@ -5,7 +5,7 @@
 <text x="24" y="60" font-size="14" font-weight="normal" text-anchor="start" fill="#475569">every layer: x += mixer(norm(x)), then x += ffn(norm(x))</text>
 <rect x="24" y="82" width="832" height="52" rx="7" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
 <text x="440.0" y="103.4" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">Adaptive embedding</text>
-<text x="440.0" y="122.4" font-size="14" font-weight="normal" text-anchor="middle" fill="#0f172a">42,000 tokens by frequency rank, clusters 1280 / 640 / 320 / 160 wide</text>
+<text x="440.0" y="122.4" font-size="14" font-weight="normal" text-anchor="middle" fill="#0f172a">140,375 tokens by frequency rank, clusters 1280 / 640 / 320 / 160 wide</text>
 <line x1="284.0" y1="134" x2="284.0" y2="160" stroke="#475569" stroke-width="1.8" marker-end="url(#a)"/>
 <rect x="24" y="160" width="520" height="356" rx="7" fill="#ffffff" stroke="#334155" stroke-width="2"/>
 <text x="38" y="186" font-size="15" font-weight="bold" text-anchor="start" fill="#0f172a">Block 1  (owns the shared K/V)</text>
@@ -76,7 +76,7 @@
 <text x="842" y="1069" font-size="13.5" font-weight="normal" text-anchor="end" fill="#475569">cache: a fixed-size state</text>
 <text x="38" y="1094" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">24 heads x 128:  S &lt;- Diag(e^-lam) S + beta k (v - k^T S)^T,  o = q^T S</text>
 <text x="38" y="1115" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">decay per token, head and key channel; half-lives 16 to 1M tokens across all KDA heads</text>
-<text x="38" y="1136" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">no positions; the state restarts at &lt;bos&gt;; cached as float16</text>
+<text x="38" y="1136" font-size="14" font-weight="normal" text-anchor="start" fill="#0f172a">no positions; the state restarts at each &lt;|endoftext|&gt;; cached as float16</text>
 <rect x="38.0" y="1151" width="11.1" height="18" rx="2" fill="#16a34a" fill-opacity="0.12"/>
 <rect x="50.6" y="1151" width="11.1" height="18" rx="2" fill="#16a34a" fill-opacity="0.12"/>
 <rect x="63.1" y="1151" width="11.1" height="18" rx="2" fill="#16a34a" fill-opacity="0.12"/>

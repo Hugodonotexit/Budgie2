@@ -247,7 +247,7 @@ for kind in dict.fromkeys(PATTERN):
         lo, hi = cfg["kda_half_life_range"]
         card(kind, [f"{cfg['kda_heads']} heads x {cfg['kda_head_dim']}:  S <- Diag(e^-lam) S + beta k (v - k^T S)^T,  o = q^T S",
                     f"decay per token, head and key channel; half-lives {k(int(lo))} to {k(int(hi))} tokens across all KDA heads",
-                    f"no positions; the state restarts at <bos>; cached as {cfg['kda_state_dtype']}"],
+                    f"no positions; the state restarts at each <|endoftext|>; cached as {cfg['kda_state_dtype']}"],
              lambda b: ("state", max(0.12, 0.96 ** b)), note="every earlier token, fading, held in one state per head")
     elif s["mixer"] == "attention":
         win, dil = s["window"], s["dilation"]

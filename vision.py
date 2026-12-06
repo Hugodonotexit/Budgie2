@@ -36,7 +36,7 @@ attention on xformers: every window (or image) laid end to end with no padding, 
 
 The pixel shuffle then concatenates each 2 x 2 square of neighbouring patch outputs into one vector, and the
 projector LayerNorm -> Linear -> GELU -> Linear maps those to hidden_size. Budgie2Model puts the result in place of the
-<|image|> placeholders, in order.
+<|image_pad|> placeholders, in order.
 """
 
 import functools

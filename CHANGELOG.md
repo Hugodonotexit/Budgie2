@@ -4,11 +4,20 @@
 
 ### Added
 
+- `tools/build_tokenizer.py`, `vocab_map.py`: Qwen3.5's tokenizer trimmed to English + byte level, and the id maps for
+  distilling a Qwen3.5 teacher (dropped tokens' probability goes to the first token of Budgie's spelling of them;
+  exact renormalized mapping, dense or top-k). `tools/vocab_order.py`: frequency order from a sample of Budgie 1's
+  corpus. `tests/test_tokenizer.py`.
 - `kda_decode.py`: one decoding step of KDA as a single Triton kernel (state read and written once, fp32 in registers,
   fp16 + scale or fp32 storage); tested through Triton's CPU interpreter.
 
 ### Changed
 
+- **Tokenizer: Qwen3.5's byte-level BPE trimmed to English** (140,375 tokens; was Budgie 1's 42,000-token BPE).
+  `<|endoftext|>` is the document start (bos = eos; documents are `<|endoftext|> text`, no end token), `<|pad|>` pads,
+  the chat template is Qwen3.5's with `<|endoftext|>` first (Qwen's XML tool calls and its `enable_thinking` switch),
+  images are `<|vision_start|>` rows of `<|image_pad|>` + `<|image_row|>` `<|vision_end|>`. Adaptive cutoffs
+  20,480 / 49,152 / 98,304 (93.9% of tokens in the first cluster); 2.23 B parameters (embedding + head 36 M -> 69 M).
 - Context 512k instead of 1M (`max_position_embeddings` 524,288, tokenizer `model_max_length` too); the MQA window is
   131,072 at dilation 4 (reach 512k), was 262,144 (reach 1M). YaRN x8 now means 64k -> 512k. Cache per token is
   unchanged (1,780 B); one 512k-token sequence needs 0.97 GiB.

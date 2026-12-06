@@ -46,7 +46,8 @@ def restore_flags():
 def make_model(dtype=torch.float16, seed=0, **kw):
     cfg = dict(vocab_size=6000, hidden_size=256, num_attention_heads=4, mixer_types=TYPES, num_blocks=1,
                intermediate_size=(512, 512, 512), adaptive_cutoffs=(256, 1024), kda_heads=2, kda_head_dim=128,
-               engram_buckets=4096, engram_heads=4, engram_dim=16, engram_layers=(0, 5), max_position_embeddings=1024)
+               engram_buckets=4096, engram_heads=4, engram_dim=16, engram_layers=(0, 5), max_position_embeddings=1024,
+               pad_token_id=0, bos_token_id=1, eos_token_id=2)
     cfg.update(kw)
     torch.manual_seed(seed)
     m = Budgie2ForCausalLM(Budgie2Config(**cfg))

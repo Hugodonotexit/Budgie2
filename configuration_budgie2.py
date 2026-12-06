@@ -53,6 +53,13 @@ NGRAM_HASH_BASES = (1000003, 1000033, 1000037, 1000039, 1000081, 1000099, 100011
 DEFAULT_SPARSE_GLOBAL = {"every": 2, "compress": 64, "select": 16, "group": 16, "local": 128}
 KDA_STATE_DTYPES = ("float32", "float16")
 
+# The tokenizer (tools/build_tokenizer.py: Qwen3.5's, trimmed to English + byte level): 140,333 Qwen tokens, Qwen's 26
+# added tokens, 16 Budgie-only ones. <|endoftext|> starts every document (bos = eos: the next document's start ends
+# the one before, as in Qwen's pretraining data; KDA's state resets there); <|pad|> pads and is Engram's "no history".
+VOCAB_SIZE = 140375
+DOC_START_ID = 140333                          # <|endoftext|>
+PAD_ID = 140359                                # <|pad|>
+
 # Image input (vision.py), off unless `vision_config` is set: Budgie's own vision transformer (`tower`, trained from
 # scratch with the language model; Budgie layers: RMSNorm, QK-norm, the deep FFN, plus 2-D rotary positions so any
 # resolution and aspect ratio works; windowed attention in most layers, compressed + selected global attention in every
@@ -61,8 +68,8 @@ KDA_STATE_DTYPES = ("float32", "float16")
 # Qwen3-VL / Qwen3.5. The processor resizes each image, keeping its aspect ratio, to between `min_image_tokens` and
 # `max_image_tokens` tokens (a 1920 x 1080 screenshot fits at full resolution, 60 x 34 = 2040, and a 3840 x 2160
 # one too, 120 x 68 = 8160). The ids are the
-# tokenizer's <|image|> / <|image_start|> / <|image_end|> / <|image_row|> (were <reserved_15..18>, which no training
-# shard contains); <|image_row|> ends every row of image tokens, so the model sees the grid's width.
+# tokenizer's <|image_pad|> / <|vision_start|> / <|vision_end|> (Qwen3.5's) and <|image_row|> (Budgie's own);
+# <|image_row|> ends every row of image tokens, so the model sees the grid's width.
 DEFAULT_VISION_CONFIG = {
     "tower": {"hidden_size": 768, "num_hidden_layers": 12, "num_attention_heads": 8, "head_dim": 128,
               "intermediate_size": [1024, 1024, 1024], "patch_size": 16, "num_channels": 3, "rope_theta": 10000.0,
@@ -81,10 +88,10 @@ DEFAULT_VISION_CONFIG = {
     "pixel_shuffle": 2,
     "min_image_tokens": 64,
     "max_image_tokens": 8192,                  # was 4,096 until 2026-11-13 (VISION_8192_PLAN.md)
-    "image_token_id": 18,
-    "image_start_id": 19,
-    "image_end_id": 20,
-    "image_row_id": 21,
+    "image_token_id": 140345,                  # <|image_pad|>
+    "image_start_id": 140342,                  # <|vision_start|>
+    "image_end_id": 140343,                    # <|vision_end|>
+    "image_row_id": 140360,                    # <|image_row|>
 }
 IMAGE_ID_KEYS = ("image_token_id", "image_start_id", "image_end_id", "image_row_id")
 VISION_KEYS = tuple(DEFAULT_VISION_CONFIG)
@@ -231,7 +238,7 @@ class Budgie2Config(PretrainedConfig):
 
     def __init__(
         self,
-        vocab_size=42000,
+        vocab_size=VOCAB_SIZE,
         hidden_size=1280,
         block_pattern=DEFAULT_PATTERN,
         num_blocks=10,
@@ -259,7 +266,7 @@ class Budgie2Config(PretrainedConfig):
         engram_buckets=491520,
         engram_dim=64,
         engram_layers=(0, 20, 60),
-        adaptive_cutoffs=(16384, 32768, 40000),
+        adaptive_cutoffs=(20480, 49152, 98304),
         adaptive_div=2,
         logit_softcap=50.0,
         rms_norm_eps=1e-5,
@@ -270,9 +277,9 @@ class Budgie2Config(PretrainedConfig):
         initializer_range=0.025,
         fp32_residual=True,
         use_cache=True,
-        pad_token_id=0,
-        bos_token_id=1,
-        eos_token_id=2,
+        pad_token_id=PAD_ID,
+        bos_token_id=DOC_START_ID,
+        eos_token_id=DOC_START_ID,
         tie_word_embeddings=True,
         **kwargs,
     ):

@@ -5,7 +5,7 @@ attention chosen for a small decoding cache at long context: sliding-window atte
 sparse** and **heavily compressed** attention, and a multi-query layer that reaches the whole 512k context. It keeps Budgie 1's depthwise causal
 convolutions, deep FFN, QK-norm, attention sinks, fp32 residual stream and adaptive softmax, and replaces Budgie 1's
 input n-grams with an **Engram**-style gated n-gram memory read at three depths. This repository holds the model code,
-tokenizer and chat template in Hugging Face format: no weights, training code or data.
+tokenizer (Qwen3.5's, trimmed to English) and chat template in Hugging Face format: no weights, training code or data.
 
 > Status (2026-12-05): new repository, forked from Budgie 1 (`hsa-transformers/budgie` at `ea574c7`). The model code
 > and CPU tests work; nothing has been trained, and the trainer is not wired to it yet. The compressed layers run a
@@ -15,7 +15,7 @@ tokenizer and chat template in Hugging Face format: no weights, training code or
 
 ## The model
 
-`Budgie2Config()`: **2.20 B parameters**, hidden size 1280, 10 blocks of 10 layers, vocabulary 42,000, context 512k
+`Budgie2Config()`: **2.23 B parameters**, hidden size 1280, 10 blocks of 10 layers, vocabulary 140,375 (Qwen3.5's tokenizer trimmed to English), context 512k
 (trained shorter and stretched to 512k with YaRN x8, from 64k).
 
 | Kind | Layers | What it is | Heads | Cache per sequence |
@@ -37,7 +37,7 @@ dims), and those are the dims `rope_extension` (YaRN) stretches; SWA's full RoPE
 
 | | |
 |---|---|
-| parameters | FFN 922 M, KDA 806 M, SWA 118 M, CSA 90 M, HCA 82 M, MQA 40 M, Engram 106 M, embedding + head 36 M: **2.20 B** |
+| parameters | FFN 922 M, KDA 806 M, SWA 118 M, CSA 90 M, HCA 82 M, MQA 40 M, Engram 106 M, embedding + head 69 M: **2.23 B** |
 | decoding cache | **1,780 B per token** past the SWA windows (MQA 1,280, CSA 480, HCA 20) + ~42 MiB fixed: 0.15 GiB at 32k, 0.32 GiB at 128k, **0.97 GiB at 512k** (Budgie 1: 1.37 and 2.94 GiB at 32k and 128k) |
 | forward FLOPs / token | ~4.7 G at 4k, 5.6 G at 32k, 8.8 G at 128k, 13.5 G at 512k |
 
@@ -114,8 +114,9 @@ A checkpoint written by `save_pretrained` carries a copy of the code files and l
   be rolled back), so assisted decoding is not supported.
 * **Padded batches** (`attention_mask` with zeros) are refused by the compressed layers; generate one sequence at a
   time or with equal lengths.
-* **`tok(text)` gives `<bos> text`** with no trailing `<eos>`; a training document is `<bos> text <eos>`. KDA's state
-  restarts at every `<bos>`.
+* **`tok(text)` gives `<|endoftext|> text`** and nothing after. `<|endoftext|>` is the document-start token
+  (`bos_token_id` = `eos_token_id`): a training document is `<|endoftext|> text`, and the next document's
+  `<|endoftext|>` ends it, as in Qwen's pretraining data. KDA's state restarts at every `<|endoftext|>`.
 * **Packed documents can be kept apart**: `document_starts` (`[B, T]` bool) computes every packed sample exactly as if
   it were alone (attention, compressed entries, convs, Engram history, KDA state, RoPE). Forwards without a cache or
   padding only; see `documents.py`.
@@ -126,15 +127,16 @@ A checkpoint written by `save_pretrained` carries a copy of the code files and l
 msgs = [{"role": "user", "content": "What is 17 * 23?"}]
 
 tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
-# <bos><|user|>\nWhat is 17 * 23?<|end|>\n<|assistant|>\n<think>\n
+# <|endoftext|><|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, enable_thinking=True)
+# <|endoftext|><|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n<think>\n
 ```
 
-**Thinking is always on; there is no toggle.** The generation prompt opens a `<think>` block, the model writes its
-reasoning, closes it with `</think>` and answers. When nothing needs working out it closes the block straight away
-(`<think>\n\n</think>\n\n`), which is also how answers without reasoning are written in the training data. An
-`enable_thinking` argument is ignored. The template also handles `reasoning_content`, `tools=[...]` and
-`tool_calls`; see [docs/tokenizer.md](docs/tokenizer.md) for the exact format. Note that no checkpoint has been
-trained on the thinking and tool tokens yet.
+The chat template is **Qwen3.5's own**, with `<|endoftext|>` (document start) written first, so SFT text is exactly
+what a Qwen3.5 teacher saw. As in Qwen3.5, the generation prompt closes an empty `<think>` block unless
+`enable_thinking=True`, which leaves it open for the model's reasoning; the model ends its turn with `<|im_end|>`.
+The template also handles `reasoning_content`, `tools=[...]` (Qwen3.5's XML tool calls, `<tool_call><function=...>`)
+and `tool` messages; see [docs/tokenizer.md](docs/tokenizer.md). No checkpoint has been trained on it yet.
 
 ### Images
 
@@ -149,8 +151,8 @@ model's convs, made 2-D), which helps a tower trained from scratch learn localit
 8,192 since 2026-11-13, 4,096 before; per call with `proc(..., max_image_tokens=...)`). A 1920 × 1080 screenshot stays
 at full resolution (34 rows × 60 = 2,040 tokens), and so does a 3840 × 2160 one (68 × 120 = 8,160). For images larger
 than the tower was trained on, the tower's `rope_extension` (YaRN or linear, as the text model's) stretches the 2-D
-rotary positions of its global layers. In the text an image is `<|image_start|>`, then each row of `<|image|>` tokens followed
-by `<|image_row|>`, then `<|image_end|>`; the row tokens tell the model the grid's width. The `<|image|>` embeddings
+rotary positions of its global layers. In the text an image is `<|vision_start|>`, then each row of `<|image_pad|>` tokens
+followed by `<|image_row|>`, then `<|vision_end|>`; the row tokens tell the model the grid's width. The `<|image_pad|>` embeddings
 are replaced with the projected image features, and nothing in the span is ever predicted.
 
 ```python
@@ -159,7 +161,7 @@ from budgie2 import Budgie2Processor
 model.add_vision()                                   # once, on a text model; saved with the checkpoint after that
 proc = Budgie2Processor(tok, model.config)
 msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Where is the Save button?"}]}]
-text = proc.apply_chat_template(msgs, add_generation_prompt=True)          # one <|image|> per image
+text = proc.apply_chat_template(msgs, add_generation_prompt=True)          # <|vision_start|><|image_pad|><|vision_end|> per image
 inputs = proc(text, images=[PIL.Image.open("screen.png")], add_special_tokens=False)
 model.generate(**inputs, max_new_tokens=200)         # pixel_values, pixel_attention_mask, spatial_shapes
 ```
@@ -195,7 +197,7 @@ trained with images.
   `sum_h w_h relu(q_h . k)`; ties go to the more recent entry.
 * **Engram** (`engram.py`): orders 2-4, 8 hash heads, tables of 491,520 x 64 per order (94 M); per token the 24 rows
   are one 1,536-dim memory vector, read before layers 0, 20 and 60 as `h += sigmoid(norm(h) . norm(W_k m) / sqrt(d)) W_v m`.
-* **Input / output**: frequency-sorted adaptive embedding (clusters at 16k / 32k / 40k, each half as wide), tied
+* **Input / output**: frequency-sorted adaptive embedding (clusters at 20k / 48k / 96k, each half as wide), tied
   adaptive softmax with soft-capped logits.
 * **Positions**: RoPE theta 500,000, angles in fp64; `rope_extension` (YaRN or linear) on the long-range kinds only.
 
@@ -215,7 +217,8 @@ fp64 reference, the layer against a reference built from its projections, the ha
 state (round trip; 7.5e-4 relative RMS output error after 64k decoded tokens), the GPU path's 16-bit precision by
 emulation, and the Triton decode kernel through Triton's CPU interpreter. `tests/test_documents.py`: packed
 documents give the outputs and gradients of each document alone. Also the vision tests, `tests/test_branch_manual.py`
-(KDA's hand-written backward), `tests/test_repo.py` (config.json, tokenizer, chat template, the size report), and
+(KDA's hand-written backward), `tests/test_repo.py` (config.json, tokenizer, chat template against Qwen3.5's, the size
+report), `tests/test_tokenizer.py` (the trimmed tokenizer against Qwen's, round trips, the distillation maps), and
 GPU-only tests (`test_kernels.py`, `test_state_scan.py`) that are skipped without a GPU.
 
 ## Repository layout
@@ -233,8 +236,10 @@ GPU-only tests (`test_kernels.py`, `test_state_scan.py`) that are skipped withou
 | `cache.py`, `documents.py` | `Budgie2Cache`; document masking |
 | `vision.py`, `sparse.py`, `processing_budgie2.py` | image input (the tower's sparse attention lives in `sparse.py`); `Budgie2Processor` |
 | `kernels.py` | optional fused kernels and their self-checks |
+| `vocab_map.py` | id maps between this tokenizer and Qwen3.5's, mapping a Qwen teacher's distribution onto Budgie's vocabulary (distillation) |
 | `tools/count_params.py` | parameter, cache and FLOP report |
-| `tokenizer/`, `config.json`, `generation_config.json` | tokenizer and chat template, default architecture, generation settings |
+| `tools/build_tokenizer.py`, `tools/vocab_order.py` | build `tokenizer/` from Qwen3.5's tokenizer; rank the vocabulary by frequency on a sample of Budgie 1's corpus |
+| `tokenizer/`, `config.json`, `generation_config.json` | tokenizer, chat template, distillation maps and frequency order; default architecture; generation settings |
 | `docs/` | [architecture](docs/architecture.md), [design notes and open work](docs/design.md), [tokenizer](docs/tokenizer.md); `structure.svg` (drawn from `config.json` by `make_structure_diagram.py`) and `vision.svg` (by `make_vision_diagram.py`) |
 | `CHANGELOG.md` | what changed from Budgie 1 |
 

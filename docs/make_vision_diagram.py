@@ -120,8 +120,8 @@ box(LX, y, LW, 44, ["Projector", f"LayerNorm → Linear {s * s * d} → {lm} →
 arrow(CX, y + 44, CX, y + 66)
 y += 66
 box(LX, y, LW, 74, ["In the text model's sequence",
-                    "<|image_start|>  ( cols × <|image|>  <|image_row|> ) × rows  <|image_end|>",
-                    "the <|image|> embeddings are replaced by the projected vectors,",
+                    "<|vision_start|> (cols × <|image_pad|> <|image_row|>) × rows <|vision_end|>",
+                    "the <|image_pad|> embeddings are replaced by the projected vectors,",
                     "row-major; nothing in the span is ever predicted"], SEQ, 11.5)
 left_bottom = y + 74
 

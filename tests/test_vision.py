@@ -13,13 +13,16 @@ from transformers import AutoTokenizer
 from budgie2 import DEFAULT_VISION_CONFIG, Budgie2Config, Budgie2ForCausalLM, Budgie2Processor
 from budgie2 import vision
 from budgie2.vision import DepthwiseConv2d, Layout, depthwise_conv2d, patches_to_image, apply_rotary, global_attention, rotary_angles, sparse_attention_2d, window_attention
-from budgie2.processing_budgie2 import (IMAGE, IMAGE_END, IMAGE_ROW, IMAGE_START, collapse_images, expand_images, fit_image,
-                                      image_patches, image_span)
+from budgie2.processing_budgie2 import (IMAGE, IMAGE_END, IMAGE_PLACEHOLDER, IMAGE_ROW, IMAGE_START, collapse_images,
+                                      expand_images, fit_image, image_patches, image_span)
 
 from test_model import VOCAB, tiny_config, tiny_model
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+# The tiny model's image ids (its vocabulary has 300 tokens); the real tokenizer's are DEFAULT_VISION_CONFIG's.
 IMG, START, END, ROW = 18, 19, 20, 21
+ID_KEYS = ("image_token_id", "image_start_id", "image_end_id", "image_row_id")
+REAL_IDS = [DEFAULT_VISION_CONFIG[k] for k in ID_KEYS]
 # 8 px patches x 2 x 2 shuffle = 16 px per token. Layer 0 windowed (4 x 4 patches), layer 1 global and always
 # compressed + selected (2 x 2 blocks, top 2), so the model tests run both kinds of attention; 3 x 3 convs and a
 # 3-stage conv stem.
@@ -28,7 +31,8 @@ TINY_VISION = {**DEFAULT_VISION_CONFIG,
                          "num_hidden_layers": 2, "num_attention_heads": 2, "head_dim": 8, "patch_size": 8,
                          "window": 4, "global_every": 2, "compress": 2, "select": 2, "dense_max_patches": 0,
                          "conv": 3, "stem": [4, 8]},
-               "min_image_tokens": 4, "max_image_tokens": 48}
+               "min_image_tokens": 4, "max_image_tokens": 48,
+               **dict(zip(ID_KEYS, (IMG, START, END, ROW)))}
 PATCH_DIM = 8 * 8 * 3
 
 
@@ -293,7 +297,7 @@ def test_global_layers_are_dense_up_to_dense_max_patches():
 
 def test_default_tower_has_four_global_layers_and_pool_scores_start_at_zero():
     model = tiny_model()
-    model.add_vision(DEFAULT_VISION_CONFIG)
+    model.add_vision({**DEFAULT_VISION_CONFIG, **dict(zip(ID_KEYS, (IMG, START, END, ROW)))})   # the tiny vocabulary's ids
     layers = model.model.vision.tower.layers
     assert [i for i, l in enumerate(layers) if l.attn.is_global] == [3, 7, 11, 15][:len([l for l in layers if l.attn.is_global])]
     assert sum(l.attn.is_global for l in layers) == len(layers) // DEFAULT_VISION_CONFIG["tower"]["global_every"]
@@ -480,35 +484,50 @@ def tok():
 
 
 def test_image_tokens_are_single_ids(tok):
-    assert tok.convert_tokens_to_ids([IMAGE, IMAGE_START, IMAGE_END, IMAGE_ROW]) == [IMG, START, END, ROW]
-    assert tok.encode(image_span(2, 3), add_special_tokens=False) == span_ids(2, 3)
-    assert IMG not in tok.encode("<image> an <img> tag", add_special_tokens=False)    # plain text never makes one
+    img, start, end, row = REAL_IDS
+    assert tok.convert_tokens_to_ids([IMAGE, IMAGE_START, IMAGE_END, IMAGE_ROW]) == [img, start, end, row]
+    assert tok.encode(image_span(2, 3), add_special_tokens=False) == [start, *([img] * 3 + [row]) * 2, end]
+    assert img not in tok.encode("<image> an <img> tag", add_special_tokens=False)    # plain text never makes one
 
 
 def test_chat_template_writes_one_placeholder_per_image(tok):
     msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "and"}, {"type": "image"}]}]
     text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-    assert text == "<bos><|user|>\n<|image|>and<|image|><|end|>\n<|assistant|>\n<think>\n"
+    assert text == (f"<|endoftext|><|im_start|>user\n{IMAGE_PLACEHOLDER}and{IMAGE_PLACEHOLDER}<|im_end|>\n"
+                    "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+def test_expand_and_collapse_wrap_each_image_once():
+    text = f"a {IMAGE_PLACEHOLDER} b {IMAGE_PLACEHOLDER}"
+    out = expand_images(text, [(2, 3), (1, 1)])
+    assert out == f"a {image_span(2, 3)} b {image_span(1, 1)}" and out.count(IMAGE_START) == out.count(IMAGE_END) == 2
+    assert collapse_images(out) == text
+    for bad in (f"a {IMAGE}", f"{IMAGE_START}{IMAGE}{IMAGE}{IMAGE_END}", image_span(1, 1)):   # bare, doubled, already expanded
+        with pytest.raises(ValueError):
+            expand_images(bad, [(1, 1)])
 
 
 def test_processor_sizes_expands_and_feeds_the_model(tok):
-    proc = Budgie2Processor(tok, tiny_config(vision_config=TINY_VISION))
+    cfg = tiny_config(vocab_size=len(tok), vision_config={**TINY_VISION, **dict(zip(ID_KEYS, REAL_IDS))})
+    img, start, end, row = REAL_IDS
+    proc = Budgie2Processor(tok, cfg)
     rng = np.random.default_rng(0)
     wide = Image.fromarray(rng.integers(0, 255, (50, 110, 3), dtype=np.uint8))       # 16 px tokens: 3 x 7
     tall = Image.fromarray(rng.integers(0, 255, (64, 30, 3), dtype=np.uint8)).convert("L")
-    out = proc(f"a {IMAGE} b {IMAGE}", images=[wide, tall])
+    out = proc(f"a {IMAGE_PLACEHOLDER} b {IMAGE_PLACEHOLDER}", images=[wide, tall])
     grids = [proc.grid(wide), proc.grid(tall)]
     assert grids == [(3, 7), (4, 2)]
     ids = out["input_ids"][0].tolist()
-    assert ids.count(IMG) == 3 * 7 + 4 * 2 and ids.count(ROW) == 3 + 4 and ids.count(START) == ids.count(END) == 2 and ids[0] == 1
+    assert ids.count(img) == 3 * 7 + 4 * 2 and ids.count(row) == 3 + 4 and ids.count(start) == ids.count(end) == 2
+    assert ids[0] == tok.bos_token_id
     assert out["spatial_shapes"].tolist() == [[6, 14], [8, 4]] and out["pixel_attention_mask"].sum(1).tolist() == [84, 32]
     assert out["pixel_values"].shape == (2, 84, PATCH_DIM) and -1 <= out["pixel_values"].min() and out["pixel_values"].max() <= 1
     assert proc.grid(wide, max_tokens=8) == (1, 4)                # a per-call budget
-    assert collapse_images(proc.tokenizer.decode(ids)) == f"<bos>a {IMAGE} b {IMAGE}"
+    assert collapse_images(proc.tokenizer.decode(ids)) == f"<|endoftext|>a {IMAGE_PLACEHOLDER} b {IMAGE_PLACEHOLDER}"
     with pytest.raises(ValueError):
-        proc(f"a {IMAGE}", images=[])
-    with pytest.raises(ValueError):
-        expand_images(f"{IMAGE_START}", [])
+        proc(f"a {IMAGE_PLACEHOLDER}", images=[])
     model = vision_model()
-    with torch.no_grad():                                         # straight into the model (tiny vocab; image ids kept)
-        model(out["input_ids"].clamp(max=VOCAB - 1), **{k: out[k] for k in ("pixel_values", "pixel_attention_mask", "spatial_shapes")})
+    remap = {img: IMG, start: START, end: END, row: ROW}            # into the tiny model's vocabulary
+    small = torch.tensor([[remap.get(i, i % VOCAB) for i in ids]])
+    with torch.no_grad():
+        model(small, **{k: out[k] for k in ("pixel_values", "pixel_attention_mask", "spatial_shapes")})

@@ -32,7 +32,7 @@ def tiny_config(**kw):
                 num_blocks=2, intermediate_size=(40, 40, 40), adaptive_cutoffs=(20, 80), kda_heads=2, kda_head_dim=8,
                 kda_chunk=8, kda_gate_rank=4, kda_half_life_range=(2, 256), engram_orders=(2, 3, 4), engram_heads=2,
                 engram_buckets=64, engram_dim=4, engram_layers=(0, 6, 13), max_position_embeddings=4096,
-                kda_state_dtype="float32")
+                kda_state_dtype="float32", pad_token_id=0, bos_token_id=BOS, eos_token_id=2)   # the tiny vocabulary's ids
     base.update(kw)
     return Budgie2Config(**base)
 

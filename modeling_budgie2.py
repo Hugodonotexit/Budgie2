@@ -125,14 +125,14 @@ class Budgie2Model(Budgie2PreTrainedModel):
         self.post_init()
 
     def put_images(self, x, input_ids, pixel_values, pixel_attention_mask, spatial_shapes):
-        """x with the <|image|> positions of input_ids replaced, in order (batch row by row, each image row-major), by
+        """x with the <|image_pad|> positions of input_ids replaced, in order (batch row by row, each image row-major), by
         the projected features of the images (Budgie2Processor's pixel_values / pixel_attention_mask / spatial_shapes).
-        Ids with no <|image|> in them (a decode step after the prompt) leave x as it is, so generate() may pass the
+        Ids with no <|image_pad|> in them (a decode step after the prompt) leave x as it is, so generate() may pass the
         images on every step."""
         if self.vision is None:
             raise ValueError("pixel_values given, but this model has no vision_config (see Budgie2ForCausalLM.add_vision)")
         if input_ids is None or pixel_attention_mask is None or spatial_shapes is None:
-            raise ValueError("pixel_values needs input_ids (to find the <|image|> positions), pixel_attention_mask and spatial_shapes")
+            raise ValueError("pixel_values needs input_ids (to find the <|image_pad|> positions), pixel_attention_mask and spatial_shapes")
         is_image = input_ids == self.config.vision_config["image_token_id"]
         n_slots = int(is_image.sum())
         if n_slots == 0:
@@ -140,7 +140,7 @@ class Budgie2Model(Budgie2PreTrainedModel):
         s = self.config.vision_config["pixel_shuffle"]
         need = int((spatial_shapes[:, 0] // s * (spatial_shapes[:, 1] // s)).sum())
         if n_slots != need:
-            raise ValueError(f"input_ids have {n_slots} <|image|> tokens, but the {len(spatial_shapes)} images need {need} "
+            raise ValueError(f"input_ids have {n_slots} <|image_pad|> tokens, but the {len(spatial_shapes)} images need {need} "
                              f"(processing_budgie2.expand_images writes them)")
         feats = self.vision(pixel_values, pixel_attention_mask, spatial_shapes).to(x.dtype)
         return x.masked_scatter(is_image[..., None], feats)

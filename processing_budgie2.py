@@ -1,11 +1,12 @@
 """Budgie2Processor: text + images -> input_ids, attention_mask, pixel_values, pixel_attention_mask, spatial_shapes.
 
-Text marks each image with one <|image|> (the chat template writes one per {"type": "image"} part). Each image is
-resized, keeping its aspect ratio, to whole 32 x 32 px tokens (patch 16 x pixel_shuffle 2) with between
-min_image_tokens and max_image_tokens in all (64..8192 by default; Qwen3-VL's smart_resize rule), so a 1920 x 1080
-screenshot stays at full resolution (60 x 34 tokens). Its <|image|> becomes
+Text marks each image as Qwen3.5 does, <|vision_start|><|image_pad|><|vision_end|> (IMAGE_PLACEHOLDER; the chat
+template writes one per {"type": "image"} part). Each image is resized, keeping its aspect ratio, to whole 32 x 32 px
+tokens (patch 16 x pixel_shuffle 2) with between min_image_tokens and max_image_tokens in all (64..8192 by default;
+Qwen3-VL's smart_resize rule), so a 1920 x 1080 screenshot stays at full resolution (60 x 34 tokens). Its placeholder
+becomes
 
-    <|image_start|> (cols x <|image|> <|image_row|>) x rows <|image_end|>
+    <|vision_start|> (cols x <|image_pad|> <|image_row|>) x rows <|vision_end|>
 
 and its pixels become rows*2 x cols*2 patches of 16 x 16 x 3 in [-1, 1], padded to the
 batch's largest image.
@@ -13,7 +14,7 @@ batch's largest image.
     proc = Budgie2Processor.from_pretrained("path/to/checkpoint")
     text = proc.apply_chat_template([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Click Save."}]}],
                                     add_generation_prompt=True)
-    inputs = proc(text, images=[screenshot], add_special_tokens=False)   # the template already starts with <bos>
+    inputs = proc(text, images=[screenshot], add_special_tokens=False)   # the template already starts with <|endoftext|>
     model.generate(**inputs, max_new_tokens=200)
 """
 
@@ -27,7 +28,8 @@ from transformers import AutoTokenizer
 
 from .configuration_budgie2 import Budgie2Config
 
-IMAGE, IMAGE_START, IMAGE_END, IMAGE_ROW = "<|image|>", "<|image_start|>", "<|image_end|>", "<|image_row|>"
+IMAGE, IMAGE_START, IMAGE_END, IMAGE_ROW = "<|image_pad|>", "<|vision_start|>", "<|vision_end|>", "<|image_row|>"
+IMAGE_PLACEHOLDER = IMAGE_START + IMAGE + IMAGE_END      # one image in a prompt, as Qwen3.5's chat template writes it
 MAX_ASPECT = 200
 
 
@@ -52,19 +54,19 @@ def image_span(rows, cols):
 
 
 def expand_images(text, grids):
-    """Each <|image|> of text -> image_span of the next (rows, cols) of grids, in order."""
-    if IMAGE_START in text:
-        raise ValueError(f"text already has {IMAGE_START}: give each image as a single {IMAGE}")
-    parts = text.split(IMAGE)
+    """Each IMAGE_PLACEHOLDER of text -> image_span of the next (rows, cols) of grids, in order."""
+    parts = text.split(IMAGE_PLACEHOLDER)
+    if text.count(IMAGE) != len(parts) - 1:
+        raise ValueError(f"every {IMAGE} must be a single one inside {IMAGE_START} ... {IMAGE_END}, as in {IMAGE_PLACEHOLDER}")
     if len(parts) - 1 != len(grids):
-        raise ValueError(f"the text has {len(parts) - 1} {IMAGE} but {len(grids)} images were given")
+        raise ValueError(f"the text has {len(parts) - 1} {IMAGE_PLACEHOLDER} but {len(grids)} images were given")
     return parts[0] + "".join(image_span(*g) + p for g, p in zip(grids, parts[1:]))
 
 
 def collapse_images(text):
-    """Text with every image span collapsed back to one <|image|> (for printing a prompt)."""
+    """Text with every image span collapsed back to one IMAGE_PLACEHOLDER (for printing a prompt)."""
     body = f"(?:{re.escape(IMAGE)}|{re.escape(IMAGE_ROW)})*"
-    return re.sub(re.escape(IMAGE_START) + body + re.escape(IMAGE_END), IMAGE, text)
+    return re.sub(re.escape(IMAGE_START) + body + re.escape(IMAGE_END), IMAGE_PLACEHOLDER, text)
 
 
 def image_patches(image, rows, cols, patch=16, shuffle=2):
@@ -123,17 +125,18 @@ class Budgie2Processor:
 
     def __call__(self, text, images=None, max_image_tokens=None, min_image_tokens=None, return_tensors="pt", **kwargs):
         """text: a string or a list of strings (a batch; pass padding=True for unequal lengths). images: every image
-        of the batch in order of appearance (rows in order), one per <|image|>. max_image_tokens / min_image_tokens
-        override the config's budget for this call (e.g. a smaller budget for photos, a larger one for documents)."""
+        of the batch in order of appearance (rows in order), one per IMAGE_PLACEHOLDER. max_image_tokens /
+        min_image_tokens override the config's budget for this call (e.g. a smaller budget for photos, a larger one
+        for documents)."""
         texts = [text] if isinstance(text, str) else list(text)
         images = [] if images is None else (list(images) if isinstance(images, (list, tuple)) else [images])
-        n = sum(t.count(IMAGE) for t in texts)
+        n = sum(t.count(IMAGE_PLACEHOLDER) for t in texts)
         if n != len(images):
-            raise ValueError(f"the text has {n} {IMAGE} but {len(images)} images were given")
+            raise ValueError(f"the text has {n} {IMAGE_PLACEHOLDER} but {len(images)} images were given")
         grids, pixels = self.images(images, max_image_tokens, min_image_tokens) if images else ([], {})
         expanded, k = [], 0
         for t in texts:
-            m = t.count(IMAGE)
+            m = t.count(IMAGE_PLACEHOLDER)
             expanded.append(expand_images(t, grids[k:k + m]))
             k += m
         out = self.tokenizer(expanded[0] if isinstance(text, str) else expanded, return_tensors=return_tensors, **kwargs)

@@ -2,3 +2,6 @@ Budgie 2
 Copyright 2026 Hugodonotexit
 
 This product includes software developed by Hugodonotexit (https://github.com/Hugodonotexit/Budgie2).
+
+The tokenizer in tokenizer/ is derived from the tokenizer of Qwen3.5 (Qwen team, Alibaba Cloud), trimmed by
+tools/build_tokenizer.py; its chat template is Qwen3.5's with one line added.

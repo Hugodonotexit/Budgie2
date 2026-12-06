@@ -143,8 +143,12 @@ same 1.25x per hidden layer as Budgie 1 (~2.8x a plain two-matrix FFN in paramet
 ## Embeddings and output
 
 **Adaptive input** (`embeddings.py`): token ids map to frequency ranks (`rank_of`, set with `set_vocab_order`),
-clusters at ranks 16,384 / 32,768 / 40,000 with widths 1280 / 640 / 320 / 160, each narrower cluster projected up.
-**Head** (`head.py`): an adaptive softmax tied to those tables (35.5M together), logits soft-capped at 50, returning
+clusters at ranks 20,480 / 49,152 / 98,304 with widths 1280 / 640 / 320 / 160, each narrower cluster projected up.
+On a 200M-token sample of Budgie 1's corpus the clusters hold 93.9% / 4.8% / 1.2% / 0.02% of tokens
+(`tokenizer/vocab_counts.json`). The order is `tokenizer/vocab_order.npy`, loaded by the trainer into a new model with
+`model.model.embed.set_vocab_order(...)` and saved in every checkpoint's `rank_of` buffer (the model never reads the
+file itself, so a checkpoint does not depend on it).
+**Head** (`head.py`): an adaptive softmax tied to those tables (68.5M together), logits soft-capped at 50, returning
 log-probabilities.
 
 **Engram** (`engram.py`): for each order n in (2, 3, 4) the n-gram ending at each token is hashed by 8 hash functions
@@ -202,9 +206,9 @@ and ~42 MiB of fixed state.
 | `engram_orders`, `engram_heads` | (2, 3, 4), 8 | `()` turns Engram off |
 | `engram_buckets`, `engram_dim` | 491520, 64 | rows per order's table, row width |
 | `engram_layers` | (0, 20, 60) | injection points |
-| `adaptive_cutoffs`, `adaptive_div`, `logit_softcap` | (16384, 32768, 40000), 2, 50 | |
+| `adaptive_cutoffs`, `adaptive_div`, `logit_softcap` | (20480, 49152, 98304), 2, 50 | |
 | `max_position_embeddings` | 524288 | the context (512k) |
 | `rope_theta`, `rope_extension` | 500000, None | YaRN x8 from 65,536 is the plan for reaching 512k |
 | `vision_config` | None | image input, see the README |
 | `fp32_residual`, `initializer_range`, `rms_norm_eps` | True, 0.025, 1e-5 | |
-| `vocab_size`, `pad/bos/eos_token_id` | 42000, 0 / 1 / 2 | |
+| `vocab_size`, `pad/bos/eos_token_id` | 140375, 140359 / 140333 / 140333 | `<\|pad\|>`, `<\|endoftext\|>` (document start, also eos); see [tokenizer.md](tokenizer.md) |
