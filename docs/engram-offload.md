@@ -114,4 +114,31 @@ that (295k x 64 x 2 bytes = 38 MB fp16 H2D, 75 MB fp32 gradient D2H).
 
 ## Measurements
 
-See the end of this file (`tools/bench_engram_offload.py`).
+`tools/bench_engram_offload.py` on the V100 at nvidia-smi index 3, batch 3 x 4,096 real text (Budgie 1 documents
+retokenized with the Budgie 2 tokenizer, document starts), default 94.4M-parameter tables, 8 CPU threads for the store,
+rows sent as fp16. The rest of the model is stood in for by GPU matmul work (400 ms forward + backward, 100 ms dense
+optimizer, scaled by the card's clocks), so step times show only what the offload adds. The host was heavily loaded
+by other jobs (load average 100+ on 88 cores, other tests, a trainer on the same GPU's lock), so CPU times are upper
+bounds.
+
+| per step (mean of 20) | Engram on GPU, fused AdamW | offload, staleness 1 | offload, staleness 0 |
+|---|---|---|---|
+| step time | 451.7 ms | 436.8 ms | 555.8 ms |
+| no-Engram baseline | 431.4 ms | | |
+| Engram cost over baseline | +20.3 ms | +5.4 ms | +124 ms |
+| peak GPU memory (Engram part, whole run) | 1,652 MiB | 487 MiB | 430 MiB |
+
+* Distinct rows per step: 232,256 of 1,474,560 (15.8%) from 294,912 lookups. Offloaded GPU memory is the rows
+  (fp16 30 MiB) plus their fp32 gradient (57 MiB) plus the [3, 4096, 1536] memory vectors that exist in the plain path
+  too; the saving is about 1.2 GiB at the default size (table 360 MiB + two moments 720 MiB + gradient 360 MiB, less the
+  touched-row buffers), and grows linearly with the table.
+* Plan (`bucket_ids_for` + `torch.unique`): 50-77 ms, gather into pinned memory: 16-19 ms, H2D 32 MB: 5.0 ms,
+  backward D2H 61 MB: 8.8 ms, CPU sparse Adam update of 232k rows: 160-182 ms. All on the background thread.
+* staleness 1 hides all of it (the forward waited 0.01-1 ms for its rows): the cost over the no-Engram baseline,
+  +5 ms, is lower than that of the GPU-resident tables' own optimizer (+20 ms). The CPU update (about 0.17 s) must
+  finish within a step; real steps are many seconds, so there is a large margin.
+* staleness 0 pays what remains of plan + update + gather after the dense optimizer step: here +124 ms because the
+  stand-in optimizer is only 100 ms. In a real step the dense optimizer takes longer (and the update starts as soon as
+  the gradient is copied), so expect the wait to shrink toward zero; measure it in the real trainer (`stats["wait_s"]`).
+* 8 threads are enough: 44 threads was slower (1,089 ms vs 508 ms stale, in the first run, under load) since three
+  ranks share one host and OpenMP oversubscribes.
