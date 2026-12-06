@@ -43,17 +43,19 @@ dense = [p for p in model.parameters() if p.requires_grad]      # the optimizer 
 store.prefetch(ids_of_step_0, starts_of_step_0)       # CPU tensors, one per micro-batch (list) or a single [B, T]
 
 for k in range(steps):
-    if store.staleness:                                # staleness 1: BEFORE this step's forward
-        store.prefetch(ids_of_step_k1, starts_of_step_k1)
+    store.prefetch(ids_of_step_k1, starts_of_step_k1)  # before this step's forward, for either staleness
     for micro in micro_batches:                        # forwards run in the prefetched order
         loss = model(ids, labels=..., document_starts=...).loss * loss_scale
         loss.backward()
     norm_sq = dense_norm_sq + store.grad_norm_sq()     # optional; DDP: a collective, same point on every rank
     dense_optimizer.step()                             # the dense step
     store.step(lr=lr_k, grad_scale=inv_scale * clip)   # float or 0-dim device tensor; skip=True drops a bad step
-    if not store.staleness:                            # staleness 0: after step(), so the gather sees the update
-        store.prefetch(ids_of_step_k1, starts_of_step_k1)
 ```
+
+With staleness 0 the plan (about 0.1 s of hashing and `torch.unique`) is found at `prefetch` time but the gather is
+held back until `step()` has queued the update, so the rows always carry the previous update; calling `prefetch`
+before the forward therefore hides the plan behind the GPU compute. Calling it after `step()` also works, but then the
+plan queues behind the update on the background thread and lands on the critical path.
 
 `prefetch` takes the micro-batches' ids exactly as the model will receive them (and `document_starts`, which fix the
 Engram history at document boundaries). `memory()` checks the shapes (and, with `BUDGIE2_ENGRAM_CHECK=1`, the ids)

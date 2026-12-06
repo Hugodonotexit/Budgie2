@@ -390,7 +390,7 @@ class HostEngramStore:
             getattr(self, key).copy_(state[key])
 
     def close(self):
-        """Finish the background jobs and detach from the model (its offloaded forwards then gather without gradients)."""
+        """Finish the background jobs and detach from the model (its evaluation forwards still gather the rows they need; a training forward needs a new store)."""
         self.synchronize()
         self._pool.shutdown()
         if self.engram._store is not None and self.engram._store() is self:

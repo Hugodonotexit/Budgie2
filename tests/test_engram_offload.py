@@ -184,6 +184,25 @@ def test_staleness(staleness):
             store.prefetch(*b1)
 
 
+def test_synchronous_prefetch_before_the_forward_still_sees_the_update():
+    """The documented order (prefetch step k + 1 before step k's forward) holds the gather back until step() has queued
+    step k's update, so with staleness 0 step k + 1 reads the updated rows."""
+    torch.manual_seed(0)
+    off = EngramMemory(memory_config(engram_offload=True))
+    store = HostEngramStore(off, "cpu", lr=LR, staleness=0)
+    b0, b1 = batch(0), batch(1)
+    store.prefetch(*b0)
+    store.prefetch(*b1)                                        # queued behind step 0, before its forward
+    memory_loss(off, *b0, 0).backward()
+    store.step()
+    out = off(b1[0], sample_pos=positions(b1[1]))              # step 1's training forward
+    store.synchronize()
+    off.eval()
+    with torch.no_grad():
+        expect = off(b1[0], sample_pos=positions(b1[1]))       # the updated tables
+    assert torch.equal(out.detach(), expect)
+
+
 def test_misuse_is_caught():
     torch.manual_seed(0)
     off = EngramMemory(memory_config(engram_offload=True))
@@ -199,6 +218,24 @@ def test_misuse_is_caught():
     store.prefetch(ids)                                       # no document_starts prefetched, but given to forward
     with pytest.raises(ValueError, match="document_starts"):
         off(ids, sample_pos=positions(starts))
+
+
+def test_training_forward_without_a_store_is_refused():
+    """Tables on the host and ids elsewhere, no store: a training forward would gather gradient-free and silently leave
+    the tables untrained, so it raises; evaluation does not."""
+    off = EngramMemory(memory_config(engram_offload=True)).train()
+    ids, starts = batch(0)
+    meta_ids = ids.to("meta")                              # any device other than the tables' (no GPU needed)
+    with pytest.raises(RuntimeError, match="HostEngramStore"):
+        off(meta_ids)
+    store = HostEngramStore(off, "cpu")
+    store.close()
+    with pytest.raises(RuntimeError, match="HostEngramStore"):
+        off(meta_ids)
+    with torch.no_grad():
+        off(ids)                                            # same device: the plain path (and the eval path below)
+    off.eval()
+    assert off(ids).shape[:2] == ids.shape
 
 
 def test_training_forward_without_prefetch_gathers_synchronously():

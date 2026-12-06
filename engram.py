@@ -128,6 +128,11 @@ class EngramMemory(nn.Module):
             if store is not None and cache is None and self.training and torch.is_grad_enabled():
                 out = store.memory(ids, sample_pos)                 # prefetched rows, gradients to the store
             else:
+                if store is None and cache is None and self.training and torch.is_grad_enabled():
+                    # Gathering without gradients here would leave the tables silently untrained (and make DDP wait
+                    # for gradients that never come).
+                    raise RuntimeError("a training forward of a model with engram_offload needs a HostEngramStore "
+                                       "(created and not closed): it trains the host tables")
                 if store is not None:
                     store.synchronize()                             # no update half-written into the tables
                 out = self._gather_now(self.row_ids(ctx, keep, T, sample_pos)).reshape(B, T, -1)
