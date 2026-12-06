@@ -17,7 +17,7 @@ tokenizer (Qwen3.5's, trimmed to English) and chat template in Hugging Face form
 
 ## The model
 
-`Budgie2Config()`: **2.23 B parameters**, hidden size 1280, 10 blocks of 10 layers, vocabulary 140,375 (Qwen3.5's tokenizer trimmed to English), context 512k
+`Budgie2Config()`: **2.21 B parameters**, hidden size 1280, 10 blocks of 10 layers, vocabulary 140,375 (Qwen3.5's tokenizer trimmed to English), context 512k
 (trained shorter and stretched to 512k with YaRN x8, from 64k).
 
 | Kind | Layers | What it is | Heads | Cache per sequence |
@@ -40,7 +40,7 @@ dims), and those are the dims `rope_extension` (YaRN) stretches; SWA's and SWD's
 
 | | |
 |---|---|
-| parameters | FFN 922 M, KDA 806 M, CSA 90 M, HCA 82 M, SWA 59 M, SWD 49 M, MQA 43 M, Engram 106 M, embedding + head 69 M: **2.23 B** |
+| parameters | FFN 922 M, KDA 806 M, CSA 90 M, HCA 82 M, SWA 59 M, SWD 49 M, MQA 43 M, Engram 106 M, embedding + head 48 M: **2.21 B** |
 | decoding cache | **5,620 B per token** past the SWA windows (MQA 5,120, CSA 480, HCA 20) + ~42 MiB fixed: 0.26 GiB at 32k, 0.77 GiB at 128k, **2.83 GiB at 512k** (Budgie 1: 1.37 and 2.94 GiB at 32k and 128k) |
 | forward FLOPs / token | ~4.6 G at 4k, 5.6 G at 32k, 8.8 G at 128k, 13.5 G at 512k |
 

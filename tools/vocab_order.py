@@ -43,7 +43,7 @@ SPECIALS = {"<bos>": "", "<eos>": "", "<pad>": "", "<|system|>": "<|im_start|>sy
             "<repo_name>": "<|repo_name|>", "<|image|>": "<|image_pad|>", "<|image_start|>": "<|vision_start|>",
             "<|image_end|>": "<|vision_end|>"}
 # Cutoff sets whose coverage is printed next to Budgie2Config's (4 clusters, each half as wide as the one before).
-CANDIDATES = [(8192, 32768, 65536), (16384, 32768, 65536), (16384, 49152, 98304), (24576, 65536, 106496), (32768, 65536, 98304)]
+CANDIDATES = [(20480, 49152, 98304), (8192, 32768, 65536), (16384, 32768, 65536), (16384, 49152, 98304), (24576, 65536, 106496), (32768, 65536, 98304)]
 
 _old = _new = None
 

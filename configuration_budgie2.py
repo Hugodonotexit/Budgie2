@@ -271,7 +271,7 @@ class Budgie2Config(PretrainedConfig):
         engram_buckets=491520,
         engram_dim=64,
         engram_layers=(0, 20, 60),
-        adaptive_cutoffs=(20480, 49152, 98304),
+        adaptive_cutoffs=(12288, 24576, 53248),
         adaptive_div=2,
         logit_softcap=50.0,
         rms_norm_eps=1e-5,

@@ -1,8 +1,8 @@
 {
   "adaptive_cutoffs": [
-    20480,
-    49152,
-    98304
+    12288,
+    24576,
+    53248
   ],
   "adaptive_div": 2,
   "attention_sinks": true,

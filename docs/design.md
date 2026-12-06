@@ -54,7 +54,7 @@ Computed by `tools/count_params.py` (not measured on a GPU):
 
 | | Budgie 1 (stage 4 layout) | Budgie 2 |
 |---|---|---|
-| parameters | 0.97 B | 2.23 B (2.226 B; 2.20 B with Budgie 1's 42k vocabulary) |
+| parameters | 0.97 B | 2.21 B (2.206 B) |
 | cache per token at long range | 8 KiB | 5.49 KiB (5,620 B; 1,780 B with a 1-KV-head MQA) |
 | cache, one sequence, 32k / 128k / 512k | 1.37 / 2.94 / ~6 GiB (interpolated) | 0.26 / 0.77 / 2.83 GiB |
 | training FLOPs per token vs Budgie 1, 4k / 32k / 128k | 1 | ~2.6x / ~1.8x / ~1.2x (2.58x / 1.78x / 1.17x before SWA went undilated, which added ~2%) |

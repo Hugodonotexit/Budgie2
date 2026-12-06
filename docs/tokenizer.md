@@ -149,7 +149,8 @@ first) and `vocab_counts.json` (the counts summary). A new model gets the order 
 scratch; it is then saved in every checkpoint's `rank_of` buffer.
 
 On the sample (203.96M Budgie 1 tokens, all 65 categories, seed 0) the default clusters (`adaptive_cutoffs`
-20,480 / 49,152 / 98,304) hold **93.93% / 4.84% / 1.21% / 0.02%** of tokens; the top 16k ranks hold 92.3%, the top
+12,288 / 24,576 / 53,248, chosen for a 90 : 5 : 4 : 1 split) hold **90.01% / 5.15% / 3.87% / 0.96%** of tokens (the first
+default, 20,480 / 49,152 / 98,304, held 93.93% / 4.84% / 1.21% / 0.02%); the top 16k ranks hold 92.3%, the top
 24k 95.2%, the top 64k 99.6%. 22,917 tokens never appeared (they sort last, by id).
 
 Compression against Budgie 1's 42k tokenizer, stored tokens per document (Budgie 1: `<bos> text <eos>`; Budgie 2:

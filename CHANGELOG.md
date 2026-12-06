@@ -16,7 +16,9 @@
 - **MQA: 4 KV heads of 64** instead of 1 (6 query heads per KV head): cache per token 1,780 -> 5,620 B, one 512k-token
   sequence 0.97 -> 2.83 GiB; attention FLOPs unchanged. **New kind SWD** (window 256 at dilation 4, 6 KV heads) as
   each block's first local layer, SWA (1,024 undilated, 12 KV heads) stays the second: block
-  `KDA, SWD, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA`. 2.226 B parameters, ~4.6 GFLOP / token at 4k.
+  `KDA, SWD, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA`. ~4.6 GFLOP / token at 4k.
+- **Adaptive cutoffs 12,288 / 24,576 / 53,248** (was 20,480 / 49,152 / 98,304): the clusters hold 90.0 / 5.2 / 3.9 /
+  0.96% of tokens (was 93.9 / 4.8 / 1.2 / 0.02%); embedding + head 68.5 M -> 48.1 M, 2.206 B parameters.
 - **Tokenizer: Qwen3.5's byte-level BPE trimmed to English** (140,375 tokens; was Budgie 1's 42,000-token BPE).
   `<|endoftext|>` is the document start (bos = eos; documents are `<|endoftext|> text`, no end token), `<|pad|>` pads,
   the chat template is Qwen3.5's with `<|endoftext|>` first (Qwen's XML tool calls and its `enable_thinking` switch),
