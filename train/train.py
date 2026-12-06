@@ -719,7 +719,9 @@ class Trainer:
         if set_csa_dense(model, step < self.stage.csa_dense_steps):
             self.log(f"step {step}: CSA " + ("dense (indexer warm-up)" if model.config.csa_dense else "top-k selection"))
         alpha = self.alpha(step) if batch.kd is not None else 0.0
-        kd = distill.unpack(batch.kd.result()) if alpha > 0 else None
+        t_kd = time.time()
+        kd = distill.unpack(batch.kd.result()) if alpha > 0 else None     # blocks while the teachers are behind
+        t_kd = time.time() - t_kd
         rows, seq_len = batch.ids.shape
         micro = self.micro_rows(rows, seq_len, model.config.num_blocks)
         n_micro = rows // micro
@@ -755,7 +757,7 @@ class Trainer:
             self.engram.step(lr, coef, found_inf)
         self.scaler.update(found_inf)
         sync()
-        times = {"t_compute": t1 - t0, "t_reduce": t2 - t1, "t_opt": time.time() - t2}
+        times = {"t_compute": t1 - t0, "t_reduce": t2 - t1, "t_opt": time.time() - t2, "t_kd": t_kd}
         stats = {k: float(v) for k, v in sums.items()}
         stats.update(lr=lr, alpha=alpha, gnorm=gnorm, skipped=found_inf, tokens=rows * seq_len * rt.world,
                      dropped=len(skipped), blocks=model.config.num_blocks, seq_len=seq_len, **times)
@@ -868,7 +870,7 @@ class Trainer:
                 self.ema.update(done)
             window["steps"] += 1
             window["dropped"] += stats["dropped"]
-            for k in ("t_compute", "t_reduce", "t_opt"):
+            for k in ("t_compute", "t_reduce", "t_opt", "t_kd"):
                 window["times"][k] = window["times"].get(k, 0.0) + stats[k]
             if stats["skipped"]:
                 window["skipped"] += 1
@@ -945,16 +947,29 @@ class Trainer:
         if "kd" in means:
             parts += (f" | kd {means['kd']:.4f} (kl {means['kd_kl']:.4f}, alpha {stats['alpha']:.3f}, "
                       f"scored {means['kd_cover']:.2f})")
-        if "indexer" in means:
-            parts += f" | idx {means['indexer']:.4f}"
         elif self.kd_client is not None and stats["alpha"] > 0:
             parts += f" | kd NONE SCORED (alpha {stats['alpha']:.3f}: every row trains on the next-token loss alone, teachers down?)"
+        if "indexer" in means:
+            parts += f" | idx {means['indexer']:.4f}"
         shape = f"{stats['blocks']}x{stats['seq_len']}" + (f" drop {window['dropped'] / steps:.1f}" if window["dropped"] else "")
         tm = {k: v / steps for k, v in window["times"].items()}
         self.log(f"step {done}/{self.stage.steps} | {parts} | lr {stats['lr']:.2e} | gnorm {stats['gnorm']:.3f} | "
                  f"scale {self.scaler.scale:g} | skipped {window['skipped']} | {shape} | "
                  f"{window['tokens'] / elapsed / 1e3:.2f}k tok/s | {elapsed / steps:.2f} s/step (fwd+bwd "
-                 f"{tm['t_compute']:.2f}, all-reduce {tm['t_reduce']:.2f}, optimizer {tm['t_opt']:.2f}) | {peak:.1f} GiB peak")
+                 f"{tm['t_compute']:.2f}, all-reduce {tm['t_reduce']:.2f}, optimizer {tm['t_opt']:.2f}"
+                 + (f", waiting for the teachers {tm['t_kd']:.2f}" if self.kd_client is not None else "") + f") | {peak:.1f} GiB peak")
+        pool = self.kd_client.stats() if self.kd_client is not None and hasattr(self.kd_client, "stats") else None
+        cached = pool.get("rows") if pool is not None and "members" not in pool else None       # a CachedTeacher's own counts
+        if pool is not None and "members" not in pool:
+            pool = pool.get("live")                                  # ... and its live fallback's (None without one)
+        if cached is not None and rt.rank == 0:
+            self.log(f"offline cache (rank 0, rows so far): {cached}")
+        if pool is not None and rt.rank == 0:
+            self.log("teachers (rank 0, rows scored so far): " + ", ".join(
+                f"{m['address'][0]}:{m['address'][1]} {'up' if m['connected'] else 'DOWN'} {m['tokens_per_s'] or 0:.0f} tok/s "
+                f"{m['rows']} rows" for m in pool["members"]) + f"; rows without a teacher {pool['rows_dropped']}"
+                + (f"; last error {pool['last_error']}" if pool["last_error"] else ""))
+            self.log.record(kind="teachers", step=done, **pool)
         self.log.record(kind="train", step=done, **means, lr=stats["lr"], alpha=stats["alpha"], gnorm=stats["gnorm"],
                         scale=self.scaler.scale, skipped=window["skipped"], blocks=stats["blocks"],
                         seq_len=stats["seq_len"], dropped=window["dropped"] / steps,

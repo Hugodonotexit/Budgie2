@@ -556,6 +556,22 @@ def test_a_skipped_step_still_logs_its_loss(shards, tmp_path):
     assert first["skipped"] == 1 and first["loss"] == first["loss"] and first["loss"] > 0      # not nan
 
 
+@pytest.mark.parametrize("stats", ["pool", "cached", "cached_without_fallback"])
+def test_the_window_log_handles_every_kd_client_stats_shape(shards, tmp_path, monkeypatch, stats):
+    """The trainer logs the teachers' state every log window from client.stats(): a TeacherPool's ({members, rows_dropped,
+    last_error}) and a CachedTeacher's ({rows, cache, live: the fallback's stats or absent}) must both work."""
+    member = {"address": ("host", 7341), "name": "t", "connected": True, "tokens_per_s": 1234.0, "rows": 5}
+    pool = {"members": [member], "rows_dropped": 0, "last_error": None}
+    shape = {"pool": pool, "cached": {"rows": {"cache": 3, "live": 1, "none": 0}, "cache": {}, "live": pool},
+             "cached_without_fallback": {"rows": {"cache": 3, "live": 0, "none": 4}, "cache": {}}}[stats]
+    monkeypatch.setattr(distill.StubClient, "stats", lambda self: shape, raising=False)
+    _run(shards, str(tmp_path / "o"), steps=2, **{"stage.kd.enabled": True, "stage.kd.client": "stub",
+                                                     "stage.kd.alpha_points": [[0, 1.0], [2, 0.0]]})
+    log = open(tmp_path / "o" / "train.log").read()
+    assert ("teachers (rank 0" in log) == (stats != "cached_without_fallback")
+    assert ("offline cache (rank 0" in log) == (stats != "pool")
+
+
 def test_embedding_init_only_on_a_fresh_model(monkeypatch, tmp_path):
     """build_model starts the adaptive tables from Qwen (embed_init) after the vocabulary order is set, and only for a
     fresh model: a resumed or init_from model brings its own tables."""
