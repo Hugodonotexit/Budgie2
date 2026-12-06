@@ -19,6 +19,7 @@
 # stage table, so pass {"stage.kd.enabled": true, "stage.kd.addresses": [...]} and export BUDGIE2_KD_AUTHKEY), plus
 #   BUDGIE2_GPUS (default "1,2,3": nvidia-smi indices in PCI order; the RTX 3060 at index 0 holds the 4B teacher: never use it),
 #   BUDGIE2_PYTHON_BIN (default /home/hugo/aienv/bin), BUDGIE2_LOCK_DIR (default /tmp/claude-1000),
+#   BUDGIE2_LOCK_WAIT (1: wait for a GPU lock held by another job instead of exiting with status 3),
 #   BUDGIE2_MAX_CRASHES (default 3), BUDGIE2_RESTART_DELAY (seconds between a crash and the restart, default 60), BUDGIE2_TORCHRUN (default $BUDGIE2_PYTHON_BIN/torchrun; tests put a fake here).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,7 +39,9 @@ log() { echo "$(date '+%F %T') run_stage: $*" | tee -a "$OUT/console.log"; }
 IFS=',' read -ra CARDS <<< "$GPUS"
 for g in $(printf '%s\n' "${CARDS[@]}" | sort -n); do          # ascending order, as every GPU job here
     exec {fd}>"$LOCKS/budgie2-gpu${g}.lock"
-    if ! flock -n "$fd"; then log "GPU $g is locked by another job (flock $LOCKS/budgie2-gpu${g}.lock): not starting"; exit 3; fi
+    if [ "${BUDGIE2_LOCK_WAIT:-0}" = 1 ]; then
+        log "waiting for GPU $g (flock $LOCKS/budgie2-gpu${g}.lock)"; flock "$fd"
+    elif ! flock -n "$fd"; then log "GPU $g is locked by another job (flock $LOCKS/budgie2-gpu${g}.lock): not starting"; exit 3; fi
 done
 
 newest() { ls -d "$OUT"/checkpoint-[0-9]* 2>/dev/null | grep -v '\.partial$' | sort | tail -1; }
