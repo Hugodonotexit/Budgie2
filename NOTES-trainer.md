@@ -82,3 +82,27 @@ root as the package `budgie2`, so no PYTHONPATH trick was needed).
 * Data format is read as described in docs/training.md (manifest, uint32 .bin, .docs.npy, .mask, stage pools); only
   checked against synthetic shards and Budgie 1 fineweb_edu shards retokenized by a throw-away script.
 * Without the engram / kdagpu speedups the phase C rate is 2.5k tokens/s (131 h for 1.18B tokens); the layers are the cost.
+
+## Review (2026-12-06, independent reviewer)
+
+Re-ran on the V100s (3 ranks): 4 x 1,024 / 16 rows: 11.8 GiB, 5.9 s/step (8.3k tok/s); 10 x 4,096 / 12 rows: 13.9 GiB, ~65 s per
+147k-token step (2.27k tok/s, a loaded host); growth 4 -> 7 blocks on the real model with stack_zero, drop path and EMA: 32 s,
+12.6 GiB at 7 x 2,048, a checkpoint written and resumed at 7 blocks; real-size eval + EMA eval + KD stub: fine. Full CPU suite: all pass.
+
+Fixed:
+* `Trainer._eval_set` race: ranks decided from the file's existence whether to wait at a barrier; a rank arriving after rank 0
+  had written the file skipped it and rank 0's barrier paired with its next all-reduce (first step never finished on the V100s
+  whenever the data root had no eval_set.npy). Rank 0 now draws, every rank passes the same barrier. Test added.
+* Stage pools: the data component's StagePool reads `block`-token blocks with `read(first, n, seq_len, rank, world)`; data.py
+  (and the test stand-in) now use that interface. Defaults follow the data component's layout: data_dir =
+  `.../budgie2/budgie_mix` (manifest.json, eval_set.npy), stage 1 `pool_dir` = `.../budgie2/stages/1`.
+
+For the integrator:
+* `compressed.py`: this branch and wt/csa both edit the end of `CompressedAttention._attend_*` (the `self.aux` accumulation);
+  resolve in favour of the csa branch's chunked checkpointed indexer KL if it already removes the 2 GiB graph, else keep the
+  `_current_graph_task_id() == -1` guard (indexer gradients with and without checkpointing were checked equal).
+* Real KD: `kd.teacher_server.make_client` returns a `TeacherPool` (submit/result, dict with ids/logp/logp_rest/valid): the
+  trainer's `distill.request/unpack` accept it as is; `head.kd_loss` (kd branch) is used when present.
+* Random-token synthetic data (gpu_smoke real) overflows fp16 gradients at the 1,024-scale loss scale for 10 blocks (tail
+  embeddings); real text does not (max |g| ~7-70 at scale 1). Not a trainer bug; expect a few skipped steps at the start.
+* Stage 1's mix now comes from the pool (data/stages.py: 10B tokens, trainer reads the first ~2.8B); `_S1_MIX` only without a pool.
