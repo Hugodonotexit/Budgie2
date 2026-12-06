@@ -185,8 +185,9 @@ runs), and the trainer then distills every row at no teacher cost.
 
 **What is stored.** Per position: the top-32 student ids (24-bit), their fp16 log-probabilities, the fp16 log of the
 rest's mass (NaN marks a position that is not valid) and the fp16 log-probability of the actual next token:
-**164 bytes per token** (5k + 4 at k = 32), so 16.4 GB per 100M tokens and 1.64 TB per 10B (main's /home has 3.5 TB
-free on 2026-12-06). A live teacher's top-64 is cut to 32 by moving the other 32 entries' mass into the rest bucket
+**164 bytes per token** (5k + 4 at k = 32), so 16.4 GB per 100M tokens and 1.64 TB per 10B (main's /home has 2.7 TB
+free on 2026-12-07, after the 540 GB Budgie 2 corpus). Stage 1 distils only to step 10,000 (alpha 0 after): 252,000 blocks, 1.03B
+tokens, 169 GB. A live teacher's top-64 is cut to 32 by moving the other 32 entries' mass into the rest bucket
 (`cut_k`); CachedTeacher cuts live results the same way, so a row's loss does not depend on where its targets came
 from.
 

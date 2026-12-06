@@ -81,10 +81,11 @@ Engram tables in host RAM; stage 1 grows 4 -> 7 -> 10 blocks (`stack_zero`) whil
 
 In rough order of need:
 
-1. **Retokenize the corpus.** `./run_retokenize.sh` (2.5-4 h, ~0.55 TB) has not been run; the stage-1 pool needs its first tier
-   (30-40 min). The stage-1 pool is 10 B tokens while the trainer's stage 1 reads 2.8 B (22,000 steps): reconcile
-   `data/stages.py` with `train/train_config.py` (the pool is read in order, so the first 28% is a valid, evenly mixed
-   prefix, but the demand it reserves from the sources is 3.6x too big).
+1. **Retokenize the corpus.** Done 2026-12-07 (7,773 files, 540 GB, verified: 0 problems; `./run_retokenize.sh`), the stage-1 pool is
+   built. The pool is 10 B tokens while the trainer's stage 1 reads 2.8 B (22,000 steps = blocks 0-684,000 of its 2,441,406):
+   reconciled by `Stage.pool_phases` (the pool's window schedule is derived from the trainer's step tables, not pool.json's
+   proposal) and `data.check_pool` (startup: the stage may not run past the pool, whole blocks, the prefix is mix-representative
+   within 5%; measured 0.00%). The demand the pool reserves from the sources is still 3.6x what stage 1 reads.
 2. **Speed.** Merged and measured ([gpu-validation.md](gpu-validation.md)): the fused KDA kernels (fused gate used by
    every KDA layer), CUDA-graph capture of the layer stack (`cuda_graphs`, off by default: 1.8x for a one-row micro-batch
    but no recompute, so below the planned step), and selective recompute with the micro-batch planned per shape

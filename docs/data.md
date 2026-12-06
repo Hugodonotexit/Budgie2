@@ -169,6 +169,9 @@ Budgie 1's `s2b_*` categories (files of the same sources that no Budgie 1 stage 
 sources. Left out: Budgie 1's easy-text curriculum (tinystories, simplestories, babylm: a model distilled from a teacher
 does not need it), the bulk and lower-value web (megawika, cp_books, pes2o, arxiv: kept for longer windows), long
 documents (`*_long`, `*_1m`, code_repos), the `fresh_*` reserve, post-training data (`sft*`, `synth*`) and images.
+The trainer's stage 1 reads only the first 684,000 blocks (2.80B tokens, 28%) of this 10B pool, and takes its window lengths from its
+own step tables (`Stage.pool_phases`: 1,024 to block 180,000, 2,048 to 396,000, 4,096 to 684,000), not from this schedule;
+`data.check_pool` checks that at startup (`kd/cache.py fill --stage 1` cuts windows the same way).
 Assumptions to retune: the 10B length (the KD phase ends when student CE reaches the teacher's, which may be earlier or
 later), the ~2:1 web:rest balance, and the window schedule. Every category reads at most ~0.6 of its sources, and the
 smallest sources (finemath_hq, simplewiki: 0.58; fineweb_edu_hq: 0.43) run out first, so the same mix can be stretched only to
