@@ -22,7 +22,7 @@ everything and micro-batch 4 recomputing KDA / SWA / SWD / MQA both ran at 8.5k 
 KDA 4.3-5.8k; micro-batch 1 recomputing nothing 4.3k (graphed: 7.7k): the micro-batch size matters far more than the
 recompute set, because a step is launch-bound below ~4 rows of 1,024 tokens. The model:
 peak = static + tokens x (layers x residual + saved by the layers not recomputed + the largest single recomputed layer's
-saved bytes as the working set) + head / loss transient.
+saved bytes as the working set + TOKEN_KIB) + head / loss transient.
 """
 
 import dataclasses
@@ -35,6 +35,10 @@ SAVED_KIB = {"KDA": 170.0, "SWA": 57.0, "SWD": 52.0, "MQA": 54.0, "CSA": 172.0, 
 FORWARD_US = {"KDA": 1.0, "SWA": 0.6, "SWD": 0.6, "MQA": 0.7, "CSA": 4.2, "HCA": 2.4}
 RESIDUAL_KIB = 5.5               # the fp32 residual of one layer kept by a checkpointed layer (1280 x 4 B = 5.0, fitted 5.5)
 TRANSIENT_GIB = 0.8              # the head / loss and allocator slack on top of the model
+TOKEN_KIB = 80.0                 # per token of the micro-batch on top of the layers: embedding, head / KD loss chunks, the
+                                 # targets (stage-1 run on the 3 V100s, 2026-12-07, KD on: 4 blocks x 1,024 at 16 rows peaked at
+                                 # 12.6-12.7 GiB against the 11.4 estimated without this term, and 7 blocks x 2,048 at 6 rows,
+                                 # which the estimate put at 14.5 of the 14.7 budget, ran out of memory in its first forward)
 # Cost model for the time per token: a layer's forward + backward costs BASE_US per token (4 blocks x 1,024 tokens, 16
 # rows, recompute all: 5.1 s per 16,384 tokens), each recomputed layer adds its FORWARD_US, and every micro-batch pays
 # LAUNCH_MS per layer in launches (one row without recompute: 0.7 s per micro-step against 1.4 s for four rows: ~0.47 s
@@ -66,6 +70,7 @@ def estimate_peak(layer_kinds, kinds, tokens, static_bytes):
     per += sum(SAVED_KIB[k] for k in kept)
     per += len(re) * RESIDUAL_KIB
     per += max((SAVED_KIB[k] for k in re), default=0.0)         # one recomputed layer's activations at a time
+    per += TOKEN_KIB
     return static_bytes + tokens * per * KIB + TRANSIENT_GIB * GIB
 
 
