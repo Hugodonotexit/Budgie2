@@ -1,5 +1,5 @@
-"""Image input: Budgie's own vision transformer (trained from scratch with the language model), a pixel shuffle and
-an MLP projector into the residual stream.
+"""Image input: Budgie's own vision transformer (pretrained by Budgie 1 as a masked autoencoder, see the end of this
+docstring), a pixel shuffle and an MLP projector into the residual stream.
 
 Images keep their own aspect ratio and (within a token budget) their own resolution, as in Qwen3-VL / Qwen3.5: the
 processor resizes each to a multiple of 32 px a side (patch 16 x pixel_shuffle 2), so one LM token covers 32 x 32 px.
@@ -37,9 +37,14 @@ attention on xformers: every window (or image) laid end to end with no padding, 
 The pixel shuffle then concatenates each 2 x 2 square of neighbouring patch outputs into one vector, and the
 projector LayerNorm -> Linear -> GELU -> Linear maps those to hidden_size. Budgie2Model puts the result in place of the
 <|image_pad|> placeholders, in order.
+
+The default tower is the same network as Budgie 1's, so Budgie 1's masked-autoencoder-trained tower is reused as is:
+tools/convert_mae_tower.py writes it as a tower weights file, and load_tower_weights (or
+Budgie2ForCausalLM.add_vision(tower_weights=...)) loads it; the projector stays fresh (docs/vision.md).
 """
 
 import functools
+import json
 
 import torch
 from torch import nn
@@ -779,6 +784,45 @@ class Budgie2ViT(nn.Module):
             else:
                 x = layer(x, c, s, layout, windowed)
         return self.norm(x)
+
+
+# A tower weights file (tools/convert_mae_tower.py): Budgie2ViT's state dict in safetensors, with metadata "format" =
+# TOWER_FILE_FORMAT, "tower" = the JSON tower config the weights were trained with, and where they came from.
+TOWER_FILE_FORMAT = "budgie2-vision-tower"
+
+
+def tower_shape_config(t):
+    """The fields of a tower config that the weights depend on: all but rope_extension (positions for images bigger
+    than trained, set at inference without changing a weight), normalised through JSON (tuples -> lists)."""
+    return json.loads(json.dumps({k: v for k, v in t.items() if k != "rope_extension"}))
+
+
+def save_tower_weights(state_dict, path, tower_config, **metadata):
+    """Write a tower weights file: state_dict (Budgie2ViT's, tensors in the dtype to store) plus the metadata
+    load_tower_weights checks; extra metadata (str values: source, step, ...) is kept for provenance."""
+    from safetensors.torch import save_file
+    meta = {"format": TOWER_FILE_FORMAT, "tower": json.dumps(tower_shape_config(tower_config), sort_keys=True),
+            **{k: str(v) for k, v in metadata.items()}}
+    save_file({k: v.detach().contiguous() for k, v in state_dict.items()}, str(path), metadata=meta)
+
+
+def load_tower_weights(tower, path):
+    """Load a tower weights file into `tower` (a Budgie2ViT) in place, cast to its dtype and device. Refused unless
+    the file is one (its format tag), was trained with the same tower config (rope_extension aside) and holds exactly
+    the tower's tensors with their shapes. Returns the file's metadata (source checkpoint, step, ...)."""
+    from safetensors import safe_open
+    with safe_open(str(path), "pt") as f:
+        meta = f.metadata() or {}
+        if meta.get("format") != TOWER_FILE_FORMAT:
+            raise ValueError(f"{path} is not a Budgie 2 vision tower file (metadata format {meta.get('format')!r}, "
+                             f"expected {TOWER_FILE_FORMAT!r}; tools/convert_mae_tower.py writes one)")
+        trained, ours = json.loads(meta["tower"]), tower_shape_config(tower.t)
+        if trained != ours:
+            diff = {k: (trained.get(k), ours.get(k)) for k in sorted(set(trained) | set(ours)) if trained.get(k) != ours.get(k)}
+            raise ValueError(f"{path}: the tower was trained with a different config, (file, model) = {diff}")
+        state = {k: f.get_tensor(k) for k in f.keys()}
+    tower.load_state_dict(state, strict=True)           # copies into the existing parameters: their dtype and device
+    return meta
 
 
 def shuffle_index(shapes, s, device):

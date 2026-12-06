@@ -71,9 +71,10 @@ def collapse_images(text):
 
 def image_patches(image, rows, cols, patch=16, shuffle=2):
     """A PIL image -> [rows*shuffle * cols*shuffle, patch*patch*3] float patches in [-1, 1], row-major, each patch
-    (y, x, channel) flattened."""
+    (y, x, channel) flattened. Resized with PIL's bicubic filter, as Budgie 1's MAE run resized every image the tower
+    was pretrained on (docs/vision.md)."""
     h, w = rows * shuffle * patch, cols * shuffle * patch
-    img = image.convert("RGB").resize((w, h), Image.Resampling.BILINEAR)
+    img = image.convert("RGB").resize((w, h), Image.Resampling.BICUBIC)
     x = torch.from_numpy(np.asarray(img, dtype=np.float32)).permute(2, 0, 1) / 127.5 - 1.0   # (x / 255 - 0.5) / 0.5
     gh, gw = h // patch, w // patch
     return x.reshape(3, gh, patch, gw, patch).permute(1, 3, 2, 4, 0).reshape(gh * gw, patch * patch * 3)

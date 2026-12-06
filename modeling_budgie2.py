@@ -48,7 +48,7 @@ from .kda import KDAMixer
 from .norms import QKNorm, RMSNorm
 from .retention import document_positions
 from .rotary import RotaryEmbedding
-from .vision import Budgie2Vision, DepthwiseConv2d, VisionAttention
+from .vision import Budgie2Vision, DepthwiseConv2d, VisionAttention, load_tower_weights
 
 
 def _fresh(t):
@@ -267,11 +267,12 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
     def get_output_embeddings(self):
         return None  # the head reuses the input tables
 
-    def add_vision(self, vision_config=None):
+    def add_vision(self, vision_config=None, tower_weights=None):
         """Give a text model image input: set config.vision_config (default DEFAULT_VISION_CONFIG) and build the vision
         tower and projector on the model's device and dtype, initialised as the rest of Budgie is (Linear weights
-        N(0, initializer_range), zero biases, unit norms). The tower is trained from scratch. Every text weight is
-        left as it is. Returns the new Budgie2Vision."""
+        N(0, initializer_range), zero biases, unit norms). tower_weights (a tower weights file, e.g. Budgie 1's MAE
+        tower from tools/convert_mae_tower.py; vision.load_tower_weights) replaces the tower's initialisation; the
+        projector is always new. Every text weight is left as it is. Returns the new Budgie2Vision."""
         cfg = self.config
         if self.model.vision is not None:
             raise ValueError("this model already has a vision tower")
@@ -280,6 +281,8 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
         ref = next(self.parameters())
         vision = Budgie2Vision(cfg)
         vision.apply(self._init_weights)
+        if tower_weights is not None:
+            load_tower_weights(vision.tower, tower_weights)
         self.model.vision = vision.to(ref.device, ref.dtype)
         return self.model.vision
 
