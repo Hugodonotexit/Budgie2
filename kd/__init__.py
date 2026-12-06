@@ -7,6 +7,8 @@
     teacher_server.py   one server process per teacher, and the TeacherPool each training rank uses (TCP,
                         multiprocessing.connection): rows split by measured speed, prefetch, reconnect, KD on a
                         fraction of the rows; `bench`, `ce` and `ppl` commands
+    cache.py            the offline teacher cache: a stage's windows scored ahead of training into resumable shards
+                        (top-32, 164 bytes per token), read back by content (CachedTeacher, with live fallback)
     schedule.py         KDSchedule: alpha ramped 1 -> 0, and the stop rule (student held-out CE reaches the teacher's)
     serve_teacher.sh    the pool's server presets (second, main's 3060, third)
     make_bundle.sh      the files a teacher machine needs, without the rest of the repository
