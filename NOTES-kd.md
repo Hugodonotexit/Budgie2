@@ -96,8 +96,8 @@ KL 1.1e-5 nats mean; tiny student KD-only 30 steps: KD CE 9.60 -> 6.17, NLL 10.2
 
 Student KD loss cost (3060, fp16, 8,192 positions, width 1280, k 64): 849 ms fwd+bwd vs NLL 864 ms.
 
-Tests: CPU suite in this worktree: see the commit message / final report (`tests/conftest.py` loads the package
-from the worktree root, so no PYTHONPATH trick was needed). GPU: tests/test_kd_gpu.py 5 passed (incl. the cache test); opt-in
+Tests: CPU suite in this worktree (final run, loaded machine): 205 passed, 37 skipped in 143 s (`tests/conftest.py` loads
+the package from the worktree root, so no PYTHONPATH trick was needed). GPU: tests/test_kd_gpu.py 5 passed (incl. the cache test); opt-in
 tests/test_kd_llamacpp.py 2 passed.
 
 ## Fixed in this run (from the previous partial work)
@@ -106,6 +106,8 @@ tests/test_kd_llamacpp.py 2 passed.
   interpreter exit aborted the process ("terminate called without an active exception", exit 134) after the GPU
   pool test under pytest.
 * fp16-vs-fp32 GPU test measured a "KL" on the top-64 only (it came out negative); it is now the full-vocabulary KL.
+* `TeacherServer.close()` woke its accept loop with a handshaking `Client`, which hung forever when the loop had
+  already left (seen as an intermittent test hang under load); it now uses a bare socket connection.
 * Added target_logp (teacher CE for the stop rule and logging), `teacher_ce` / `ce` command, `KDSchedule`,
   `TeacherPool.retire`, serve/bundle scripts, the opt-in Qwen4 GPU test, docs.
 
