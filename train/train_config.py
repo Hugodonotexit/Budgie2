@@ -201,10 +201,10 @@ _S1_MIX = {"finephrase": 0.30, "fineweb_edu": 0.25, "web_hq": 0.10, "books": 0.0
            "cc_math": 0.03, "code_l2": 0.04, "code_l3": 0.05, "pes2o": 0.03, "arxiv": 0.02, "textbooks": 0.02}
 
 # Stage 1, the recommended schedule (docs/training.md has the reasoning and the measurements it is sized from):
-#   steps       0 -  8,000   4 blocks (0.99B), 1,024 tokens per row, batch 49k -> 98k tokens, drop path 0.1 -> 0 by 4,000
+#   steps       0 -  8,000   4 blocks (0.97B), 1,024 tokens per row, batch 49k -> 98k tokens, drop path 0.1 -> 0 by 4,000
 #   steps   8,000 - 14,000   7 blocks (1.59B), 2,048 tokens per row, 147k tokens per step
-#   steps  14,000 - 22,000  10 blocks (2.23B), 4,096 tokens per row, 147k tokens per step
-# 2.8B tokens in all, about 9 days at the measured 8.4k / 4.6k / 2.5k tokens/s of the three phases. New blocks start as
+#   steps  14,000 - 22,000  10 blocks (2.21B), 4,096 tokens per row, 147k tokens per step
+# 2.8B tokens in all, about 7.5 days at the measured 8.5-8.7k / 4.6-4.9k / 3.0-3.15k tokens/s of the three phases. New blocks start as
 # function-preserving copies (stack_zero, measured better than plain stacking), the LR is re-warmed over 200 steps
 # after each growth. Distillation (alpha 1 -> 0 by step 10,000, or earlier by the stop rule) from the start; CSA dense
 # for the first 1,000 steps (the indexer warm-up); LR 4e-4 (Budgie 1's RMS-matched Muon LR), constant, decayed to 10%
@@ -302,6 +302,9 @@ class TrainConfig:
     nccl_p2p_disable: bool = False       # NVLink P2P on (fixed since Budgie 1's crashes; host-routed sync was 9.3 vs
                                          # 8.5 s/step there); True = NCCL_P2P_DISABLE=1, the documented fallback
     nccl_proto: str = "Simple"           # NCCL_PROTO (Budgie 1's final run_v100x3.sh); "" = NCCL's choice
+    nccl_timeout_minutes: float = 40.0   # process-group timeout (torch's default is 10): rank 0 alone measures the teachers' CE at
+                                         # the first eval (1M tokens through the pool, ~4 min at 5k tokens/s, 40 min with the
+                                         # 35B teacher alone) while the other ranks wait in a broadcast
     allreduce_bucket_elements: int = 25_000_000
     expandable_segments: bool = True     # PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (unless set): 10 blocks x 4096
                                          # fits in 15.7 GiB with it and runs out of memory from fragmentation without

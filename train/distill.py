@@ -168,6 +168,8 @@ def teacher_ce(client, windows, batch=4):
         if not isinstance(out, dict) or "target_logp" not in out:
             return float("nan")
         t = np.asarray(out["target_logp"])[np.asarray(out["valid"], bool)].astype(np.float64)
+        if not t.size and not count:          # the first request scored nothing: no teacher is up, do not ask 100 more times
+            return float("nan")               # (the other ranks wait in a collective meanwhile: the NCCL timeout)
         total, count = total - float(t.sum()), count + t.size
     return total / count if count else float("nan")
 

@@ -44,6 +44,7 @@ if __name__ == "__main__" and not __package__:
     sys.exit(0)
 
 import dataclasses
+import datetime
 import json
 import math
 import os
@@ -97,10 +98,11 @@ def init_runtime(cfg):
     else:
         device = torch.device("cpu")
     if world > 1 and not dist.is_initialized():
+        timeout = datetime.timedelta(minutes=cfg.nccl_timeout_minutes)
         if device.type == "cuda":
-            dist.init_process_group("nccl", device_id=device)
+            dist.init_process_group("nccl", device_id=device, timeout=timeout)
         else:
-            dist.init_process_group("gloo")
+            dist.init_process_group("gloo", timeout=timeout)
     return Runtime(rank, world, local_rank, device)
 
 
@@ -945,6 +947,8 @@ class Trainer:
                       f"scored {means['kd_cover']:.2f})")
         if "indexer" in means:
             parts += f" | idx {means['indexer']:.4f}"
+        elif self.kd_client is not None and stats["alpha"] > 0:
+            parts += f" | kd NONE SCORED (alpha {stats['alpha']:.3f}: every row trains on the next-token loss alone, teachers down?)"
         shape = f"{stats['blocks']}x{stats['seq_len']}" + (f" drop {window['dropped'] / steps:.1f}" if window["dropped"] else "")
         tm = {k: v / steps for k, v in window["times"].items()}
         self.log(f"step {done}/{self.stage.steps} | {parts} | lr {stats['lr']:.2e} | gnorm {stats['gnorm']:.3f} | "

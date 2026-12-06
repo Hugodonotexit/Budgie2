@@ -55,7 +55,7 @@ for the EMA weights.
 
 ## Memory: what fits on a 16 GB V100
 
-2.23 B parameters at 10 blocks. The scheme (measured, see the table below):
+2.21 B parameters at 10 blocks (2.206 B; 0.971 B at 4 blocks, 1.591 B at 7: `tools/count_params.py`, `growth.model_kwargs`). The scheme (measured, see the table below):
 
 * **fp16 weights, no master copy.** Every Parameter is fp16 on the GPU; the optimizer computes each update in fp32
   and writes it back with **stochastic rounding** seeded by (seed, step, parameter name), so tiny updates land on
@@ -283,10 +283,10 @@ interface without a teacher (tests, dry runs).
 
 | phase | steps | blocks (params) | row length | tokens per step | s/step | tokens | wall time |
 |---|---|---|---|---|---|---|---|
-| A | 0 - 1,000 | 4 (0.99B) | 1,024 | 49,152 | 5.75 | 0.05B | 1.6 h |
+| A | 0 - 1,000 | 4 (0.97B) | 1,024 | 49,152 | 5.75 | 0.05B | 1.6 h |
 | A | 1,000 - 8,000 | 4 | 1,024 | 98,304 | 11.5 | 0.69B | 22.4 h |
 | B | 8,000 - 14,000 | 7 (1.59B) | 2,048 | 147,456 | 29.8 | 0.88B | 50 h |
-| C | 14,000 - 22,000 | 10 (2.23B) | 4,096 | 147,456 | 46.6 | 1.18B | 104 h |
+| C | 14,000 - 22,000 | 10 (2.21B) | 4,096 | 147,456 | 46.6 | 1.18B | 104 h |
 | | 22,000 | | | | | **2.80B** | **~7.4 days** |
 
 (evaluation, checkpoints and the first step of each shape add a few percent). Reasoning:
@@ -318,8 +318,16 @@ interface without a teacher (tests, dry runs).
   phase C, where the tokens are most expensive for the student and the teacher's signal is the least needed.
 * **CSA dense** for the first 1,000 steps: the indexer trains before it selects (indexer warm-up).
 * **Mix**: stage 1 reads the data component's read-once block pool (`pool_dir`, data/stages.py: its mix and order; the
-  trainer takes the first 683k of its blocks, a prefix is mix-representative); `_S1_MIX` is used only without a pool
+  trainer takes the first 684,000 of its blocks, a prefix is mix-representative); `_S1_MIX` is used only without a pool
   (`stage.pool_dir` null: random windows of the manifest's categories, whose names must match).
+
+A multi-day run is started with `nohup train/run_stage.sh > /dev/null 2>&1 &` (stage `BUDGIE2_STAGE`, default 1; it
+holds the three GPU locks, restarts the trainer after a crash from the newest checkpoint, gives up after
+`BUDGIE2_MAX_CRASHES` crashes in a row without a new checkpoint, logs to `<output dir>/console.log`, and `kill -TERM` of the
+script checkpoints at the next step boundary and stops: torchrun is given a 30-minute shutdown timeout, since a 10 x 4,096
+step takes 46 s plus the checkpoint write and torchrun's default is 30 s before it SIGKILLs the workers). The process group's
+timeout is `nccl_timeout_minutes` (40; torch's 10 is shorter than rank 0's first teacher-CE measurement, which the other ranks
+wait for in a broadcast). By hand:
 
 To start: `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3`, then `torchrun --nproc_per_node=3 train/train.py`
 with the data root at `BUDGIE2_DATA_DIR` (default /home/hugo/dolma_data/budgie2/budgie_mix; stage 1 reads the pool in /home/hugo/dolma_data/budgie2/stages/1) and, for distillation,
