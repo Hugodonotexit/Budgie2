@@ -40,6 +40,7 @@ import os
 import warnings
 
 import torch
+import torch.utils.checkpoint
 
 try:
     import triton
@@ -146,7 +147,7 @@ if TRITON_ERROR is None:
             tl.store(MASS + (b * T + t) * K + s, tl.sum(p, 0), mask=ok)
 
     @triton.jit
-    def _attn_bwd(Q, E, TOK, IDX, DO, LSE, DELTA, DQ, DE, DTOK, T, K, N, scale2, scale,
+    def _attn_bwd(Q, E, TOK, IDX, O, DO, LSE, DELTA, DQ, DE, DTOK, T, K, N, scale2, scale,
                   sq_b, sq_t, sq_h, se_b, se_n, sk_b, sk_t, si_b, si_t,
                   H: tl.constexpr, BH: tl.constexpr, D: tl.constexpr, BD: tl.constexpr, M: tl.constexpr,
                   W: tl.constexpr, BN: tl.constexpr, BW: tl.constexpr, GATHER: tl.constexpr):
@@ -160,7 +161,9 @@ if TRITON_ERROR is None:
         row = (b * T + t) * H + h
         do = tl.load(DO + row[:, None] * D + d[None, :], mask=hd, other=0.0)
         lse2 = tl.load(LSE + row, mask=hok, other=float("inf"))          # padded heads: p = 0
-        delta = tl.load(DELTA + row, mask=hok, other=0.0)
+        o = tl.load(O + row[:, None] * D + d[None, :], mask=hd, other=0.0)
+        delta = tl.sum(do.to(tl.float32) * o.to(tl.float32), 1)          # sum_d dO * O, per head
+        tl.store(DELTA + row, delta, mask=hok)                           # (the sink's gradient needs it too)
         dq = tl.zeros([BH, BD], tl.float32)
         n = tl.minimum((t + 1) // M, K)
         for s0 in range(0, n, BN):
@@ -226,6 +229,26 @@ if TRITON_ERROR is None:
             tl.store(out, tl.where(vis, acc, float("-inf")), mask=iok[:, None] & jok[None, :])
 
     @triton.jit
+    def _reduce_heads(X, IW, S, t0, Tc, Nc, scale, sw_b, sw_t,
+                      HI: tl.constexpr, M: tl.constexpr, BQ: tl.constexpr, BN: tl.constexpr):
+        """S[b, i, j] = scale * sum_h w[t, h] relu(X[b, i * HI + h, j]) for t = t0 + i, -inf for j >= (t + 1) // M: the
+        second half of the indexer on tensor cores, X being the heads' dot products (a cuBLAS matmul, fp16)."""
+        pq, pn = tl.program_id(0), tl.program_id(1)
+        b = tl.program_id(2).to(tl.int64)
+        i = pq * BQ + tl.arange(0, BQ)
+        j = pn * BN + tl.arange(0, BN)
+        t = t0 + i
+        iok, jok = i < Tc, j < Nc
+        ok = iok[:, None] & jok[None, :]
+        acc = tl.zeros([BQ, BN], tl.float32)
+        for hh in tl.static_range(HI):
+            x = tl.load(X + (b * Tc * HI + i[:, None].to(tl.int64) * HI + hh) * Nc + j[None, :], mask=ok, other=0.0).to(tl.float32)
+            w = tl.load(IW + b * sw_b + t.to(tl.int64) * sw_t + hh, mask=iok, other=0.0).to(tl.float32)
+            acc += tl.maximum(x, 0.0) * w[:, None]
+        vis = j[None, :] < ((t + 1) // M)[:, None]
+        tl.store(S + (b * Tc + i[:, None].to(tl.int64)) * Nc + j[None, :], tl.where(vis, acc * scale, float("-inf")), mask=ok)
+
+    @triton.jit
     def _select_kernel(S, VK, IDX, t0, Tc, Nc, K, si_b, si_t,
                        M: tl.constexpr, BN: tl.constexpr):
         """One query (row r = b * Tc + i of S [B * Tc, Nc]): its selected entries, ascending, into IDX[b, t0 + i]."""
@@ -259,11 +282,11 @@ if TRITON_ERROR is None:
             taken += tl.sum(sel.to(tl.int32), 0)
 
     @triton.jit
-    def _sel_fwd(IQ, IW, IK, IDX, OUT, T, K, scale,
+    def _sel_fwd(IQ, IW, IK, IDX, OUT, T, K, t0, scale,
                  sq_b, sq_t, sq_h, sw_b, sw_t, sk_b, sk_n, si_b, si_t,
                  HI: tl.constexpr, BHI: tl.constexpr, DI: tl.constexpr, BDI: tl.constexpr, M: tl.constexpr,
                  BN: tl.constexpr, GATHER: tl.constexpr):
-        """OUT[b, t, s] = the indexer score of query t for its slot s (0 for unused slots)."""
+        """OUT[b, t, s] = the indexer score of query t0 + t (row t of IQ) for its slot s (0 for unused slots)."""
         t = tl.program_id(0)
         b = tl.program_id(1).to(tl.int64)
         h = tl.arange(0, BHI)
@@ -271,7 +294,7 @@ if TRITON_ERROR is None:
         hok, cok = h < HI, c < DI
         a = tl.load(IQ + b * sq_b + t * sq_t + h[:, None] * sq_h + c[None, :], mask=hok[:, None] & cok[None, :], other=0.0)
         w = tl.load(IW + b * sw_b + t * sw_t + h, mask=hok, other=0.0).to(tl.float32)
-        n = tl.minimum((t + 1) // M, K)
+        n = tl.minimum((t0 + t + 1) // M, K)
         for s0 in range(0, K, BN):
             s = s0 + tl.arange(0, BN)
             ok = s < n
@@ -285,7 +308,7 @@ if TRITON_ERROR is None:
             tl.store(OUT + (b * T + t) * K + s, tl.where(ok, v, 0.0), mask=s < K)
 
     @triton.jit
-    def _sel_bwd(IQ, IW, IK, IDX, G, DIQ, DIW, DIK, T, K, N, scale,
+    def _sel_bwd(IQ, IW, IK, IDX, G, DIQ, DIW, DIK, T, K, N, t0, scale,
                  sq_b, sq_t, sq_h, sw_b, sw_t, sk_b, sk_n, si_b, si_t,
                  HI: tl.constexpr, BHI: tl.constexpr, DI: tl.constexpr, BDI: tl.constexpr, M: tl.constexpr,
                  BN: tl.constexpr, GATHER: tl.constexpr):
@@ -296,7 +319,7 @@ if TRITON_ERROR is None:
         hok, cok = h < HI, c < DI
         a = tl.load(IQ + b * sq_b + t * sq_t + h[:, None] * sq_h + c[None, :], mask=hok[:, None] & cok[None, :], other=0.0)
         w = tl.load(IW + b * sw_b + t * sw_t + h, mask=hok, other=0.0).to(tl.float32)
-        n = tl.minimum((t + 1) // M, K)
+        n = tl.minimum((t0 + t + 1) // M, K)
         da = tl.zeros([BHI, BDI], tl.float32)
         dw = tl.zeros([BHI], tl.float32)
         for s0 in range(0, n, BN):
@@ -380,13 +403,13 @@ class SparseAttention(torch.autograd.Function):
         N = E.shape[1]
         K = idx.shape[-1] if idx is not None else N
         dout = dout.contiguous()
-        delta = (dout.float() * out.float()).sum(-1)                                   # [B, T, H]
+        delta = torch.empty(B, T, H, device=q.device, dtype=torch.float32)             # written by _attn_bwd
         dq = torch.empty(B, T, H, D, device=q.device, dtype=q.dtype)
         dE = torch.zeros(B, N, D, device=q.device, dtype=torch.float32)
         dtok = torch.zeros(B, T, D, device=q.device, dtype=torch.float32)
         ii = idx if idx is not None else lse
         si = (idx.stride(0), idx.stride(1)) if idx is not None else (0, 0)
-        _attn_bwd[(T, B)](q, E, tok, ii, dout, lse, delta, dq, dE, dtok, T, K, N, ctx.scale * LOG2E, ctx.scale,
+        _attn_bwd[(T, B)](q, E, tok, ii, out, dout, lse, delta, dq, dE, dtok, T, K, N, ctx.scale * LOG2E, ctx.scale,
                           q.stride(0), q.stride(1), q.stride(2), E.stride(0), E.stride(1), tok.stride(0), tok.stride(1), *si,
                           GATHER=idx is not None, **_consts(H, D, ctx.m, ctx.window, _tiles(q.device, "bwd")))
         dsink = None
@@ -403,10 +426,11 @@ def _consts(H, D, m, window, tiles):
 
 class SelectedScores(torch.autograd.Function):
     """The indexer scores of each query's slots, [B, T, K] fp32 (0 at unused slots), differentiable in iq [B, T, Hi,
-    Di], iw [B, T, Hi] and IK [B, N, Di]; idx as for SparseAttention (None: the visible prefix, K = N)."""
+    Di], iw [B, T, Hi] and IK [B, N, Di]; idx as for SparseAttention (None: the visible prefix, K = N). Row t is the
+    query at position t0 + t (the pieces of indexer_kl start at t0 > 0)."""
 
     @staticmethod
-    def forward(ctx, iq, iw, IK, idx, m, scale):
+    def forward(ctx, iq, iw, IK, idx, t0, m, scale):
         B, T, Hi, Di = iq.shape
         N = IK.shape[1]
         K = idx.shape[-1] if idx is not None else N
@@ -414,10 +438,10 @@ class SelectedScores(torch.autograd.Function):
         out = torch.empty(B, T, K, device=iq.device, dtype=torch.float32)
         ii = idx if idx is not None else out
         si = (idx.stride(0), idx.stride(1)) if idx is not None else (0, 0)
-        _sel_fwd[(T, B)](iq, iw, IK, ii, out, T, K, scale, iq.stride(0), iq.stride(1), iq.stride(2), iw.stride(0),
+        _sel_fwd[(T, B)](iq, iw, IK, ii, out, T, K, t0, scale, iq.stride(0), iq.stride(1), iq.stride(2), iw.stride(0),
                          iw.stride(1), IK.stride(0), IK.stride(1), *si, GATHER=idx is not None, **_sel_consts(Hi, Di, m, _tiles(iq.device, "sel")))
         ctx.save_for_backward(iq, iw, IK, idx)
-        ctx.m, ctx.scale = m, scale
+        ctx.m, ctx.scale, ctx.t0 = m, scale, t0
         return out
 
     @staticmethod
@@ -432,14 +456,22 @@ class SelectedScores(torch.autograd.Function):
         dik = torch.zeros(B, N, Di, device=iq.device, dtype=torch.float32)
         ii = idx if idx is not None else g
         si = (idx.stride(0), idx.stride(1)) if idx is not None else (0, 0)
-        _sel_bwd[(T, B)](iq, iw, IK, ii, g, diq, diw, dik, T, K, N, ctx.scale, iq.stride(0), iq.stride(1), iq.stride(2),
+        _sel_bwd[(T, B)](iq, iw, IK, ii, g, diq, diw, dik, T, K, N, ctx.t0, ctx.scale, iq.stride(0), iq.stride(1), iq.stride(2),
                          iw.stride(0), iw.stride(1), IK.stride(0), IK.stride(1), *si, GATHER=idx is not None,
                          **_sel_consts(Hi, Di, ctx.m, _tiles(iq.device, "sel")))
-        return diq.to(iq.dtype), diw.to(iw.dtype), dik.to(IK.dtype), None, None, None
+        return diq.to(iq.dtype), diw.to(iw.dtype), dik.to(IK.dtype), None, None, None, None
 
 
 def _sel_consts(Hi, Di, m, tiles):
     return dict(HI=Hi, BHI=_pow2(Hi), DI=Di, BDI=_pow2(Di), M=m, BN=tiles[0], num_warps=tiles[2], num_stages=1)
+
+
+def _tensor_core_index(iq):
+    """Whether the indexer scores go through cuBLAS (tensor cores) + _reduce_heads: Triton's tl.dot on Volta (sm_70)
+    is plain FMA code, 3-4x slower than cuBLAS's fp16 tensor-core matmul for the indexer's [T * heads, dim] x
+    [dim, entries] product, even counting the extra pass over the per-head dots. The fp16 per-head dots carry fp16
+    rounding (~5e-4 relative), which can only change which of nearly tied entries is chosen."""
+    return iq.dtype == torch.float16 and torch.cuda.get_device_capability(iq.device)[0] < 8
 
 
 @torch.no_grad()
@@ -453,10 +485,14 @@ def select(iq, iw, IK, m, top_k, scale, budget=None):
     idx = torch.full((B, T, top_k), -1, device=iq.device, dtype=torch.int32)
     budget = budget or INDEX_BUDGET
     bq, bn, warps = _tiles(iq.device, "index")
+    tc = _tensor_core_index(iq)
+    if tc:
+        iq = iq.contiguous()
+    pair_bytes = 8 + (2 * Hi if tc else 0)            # per (query, entry): fp32 scores, topk's copy, the heads' dots
     t0 = 0
     while t0 < T:
         Tc = bq                                        # the most queries whose scores fit the budget, from t0
-        while Tc < T - t0 and B * 2 * Tc * max(1, min(N, (t0 + 2 * Tc) // m)) * 4 <= budget:
+        while Tc < T - t0 and B * 2 * Tc * max(1, min(N, (t0 + 2 * Tc) // m)) * pair_bytes <= budget:
             Tc *= 2
         Tc = min(Tc, T - t0)
         Nc = min(N, (t0 + Tc) // m)                    # entries the chunk's last query sees
@@ -464,10 +500,16 @@ def select(iq, iw, IK, m, top_k, scale, budget=None):
             t0 += Tc
             continue
         S = torch.empty(B, Tc, Nc, device=iq.device, dtype=torch.float32)
-        grid = (triton.cdiv(Tc, bq), triton.cdiv(Nc, bn), B)
-        _index_scores[grid](iq, iw, IK, S, t0, Tc, Nc, scale, iq.stride(0), iq.stride(1), iq.stride(2), iw.stride(0),
-                            iw.stride(1), IK.stride(0), IK.stride(1), HI=Hi, DI=Di, BDI=_pow2(Di), M=m, BQ=bq,
-                            BN=bn, num_warps=warps, num_stages=1)
+        if tc:
+            X = torch.matmul(iq[:, t0:t0 + Tc].reshape(B, Tc * Hi, Di), IK[:, :Nc].transpose(1, 2))   # [B, Tc * Hi, Nc]
+            _reduce_heads[(triton.cdiv(Tc, 16), triton.cdiv(Nc, 128), B)](
+                X, iw, S, t0, Tc, Nc, scale, iw.stride(0), iw.stride(1), HI=Hi, M=m, BQ=16, BN=128, num_warps=4)
+            del X
+        else:
+            grid = (triton.cdiv(Tc, bq), triton.cdiv(Nc, bn), B)
+            _index_scores[grid](iq, iw, IK, S, t0, Tc, Nc, scale, iq.stride(0), iq.stride(1), iq.stride(2), iw.stride(0),
+                                iw.stride(1), IK.stride(0), IK.stride(1), HI=Hi, DI=Di, BDI=_pow2(Di), M=m, BQ=bq,
+                                BN=bn, num_warps=warps, num_stages=1)
         S2 = S.view(B * Tc, Nc)
         if Nc > top_k:
             vk = torch.topk(S2, top_k, dim=-1, sorted=False).values.amin(-1).contiguous()   # k-th largest (-inf: fewer visible)
@@ -479,14 +521,15 @@ def select(iq, iw, IK, m, top_k, scale, budget=None):
     return idx
 
 
-def indexer_kl(iq, iw, IK, idx, mass, m, scale):
-    """The indexer loss of one layer, (sum of KL over queries, queries counted), as compressed._attend computes it:
-    target = the slots' attention mass (summed over heads) renormalized, KL(target || softmax(indexer scores over the
-    same slots)). Differentiable in iq, iw, IK only."""
-    B, T, K = mass.shape
-    scores = SelectedScores.apply(iq, iw, IK, idx, m, scale)
-    t = torch.arange(T, device=mass.device)
-    used = torch.arange(K, device=mass.device)[None, :] < torch.clamp((t + 1) // m, max=K)[:, None]   # [T, K]
+KL_CHUNK = 8192                                # queries per piece of the indexer loss (its [rows, top_k] temporaries)
+
+
+def _kl_piece(iq, iw, IK, idx, mass, t0, m, scale):
+    """(sum of KL, queries counted) of the queries t0 .. t0 + rows of the slices iq, iw, idx, mass."""
+    K = mass.shape[-1]
+    scores = SelectedScores.apply(iq, iw, IK, idx, t0, m, scale)
+    t = t0 + torch.arange(mass.shape[1], device=mass.device)
+    used = torch.arange(K, device=mass.device)[None, :] < torch.clamp((t + 1) // m, max=K)[:, None]   # [rows, K]
     total = mass.sum(-1, keepdim=True)
     has = total[..., 0] > 0
     target = mass / total.clamp_min(1e-30)
@@ -494,7 +537,22 @@ def indexer_kl(iq, iw, IK, idx, mass, m, scale):
     logits = torch.where(has[..., None], logits, torch.zeros_like(logits))  # a query with no slot: no NaN in backward
     logp = torch.log_softmax(logits, -1)
     kl = torch.where(used & has[..., None], target * (torch.log(target.clamp_min(1e-30)) - logp), torch.zeros_like(target))
-    return kl.sum(), int(has.sum())
+    return kl.sum(), has.sum()
+
+
+def indexer_kl(iq, iw, IK, idx, mass, m, scale):
+    """The indexer loss of one layer, (sum of KL over queries, queries counted), as compressed._attend computes it:
+    target = the slots' attention mass (summed over heads) renormalized, KL(target || softmax(indexer scores over the
+    same slots)). Differentiable in iq, iw, IK only. Computed KL_CHUNK queries at a time, each piece recomputed in
+    the backward (checkpoint), so only a few [KL_CHUNK, top_k] temporaries exist, not [T, top_k] ones."""
+    T = mass.shape[1]
+    kl, n = 0.0, 0
+    for t0 in range(0, T, KL_CHUNK):
+        sl = slice(t0, min(t0 + KL_CHUNK, T))
+        args = (iq[:, sl], iw[:, sl], IK, None if idx is None else idx[:, sl], mass[:, sl], t0, m, scale)
+        piece, has = torch.utils.checkpoint.checkpoint(_kl_piece, *args, use_reentrant=False)
+        kl, n = kl + piece, n + has
+    return kl, int(n)
 
 
 def available(device):

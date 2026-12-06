@@ -93,8 +93,8 @@ def reference_select(iq, iw, IK, m, top_k, scale):
 
 
 @pytest.mark.parametrize("T,m,top_k,budget", [(300, 4, 16, None), (257, 4, 16, 1 << 14), (512, 2, 40, None), (96, 4, 100, None)])
-@pytest.mark.parametrize("ties", ["random", "integer"])
-def test_selection_equals_reference_including_ties(T, m, top_k, budget, ties):
+@pytest.mark.parametrize("ties,dtype", [("random", torch.float32), ("integer", torch.float32), ("integer", torch.float16)])
+def test_selection_equals_reference_including_ties(T, m, top_k, budget, ties, dtype):
     """`integer`: small integer inputs make the scores exact, with many exact ties among the relu zeros and equal
     positive scores; the kernel's choice must be the reference's (ties to the more recent entry), whatever the chunking."""
     B, Hi, Di, N = 2, 3, 8, T // m
@@ -106,7 +106,9 @@ def test_selection_equals_reference_including_ties(T, m, top_k, budget, ties):
     iq, iw, IK = r(B, T, Hi, Di), r(B, T, Hi), r(B, N, Di)
     if ties == "integer":
         iw = iw.abs()
-    got = ck.select(iq, iw, IK, m, top_k, 0.25, budget=budget)
+    # fp16 inputs: on a V100 the scores come from a cuBLAS fp16 matmul (compressed_kernels._tensor_core_index); integers
+    # keep every dot product exact there, so the choice still has to be the reference's
+    got = ck.select(iq.to(dtype), iw.to(dtype), IK.to(dtype), m, top_k, 0.25, budget=budget)
     assert torch.equal(got, reference_select(iq, iw, IK, m, top_k, 0.25))
     if ties == "integer":                                  # the case is a tie-heavy one: most queries have a tie at the cut
         I = (torch.einsum("bthd,bnd->bthn", iq, IK).relu() * iw[..., None]).sum(2)
