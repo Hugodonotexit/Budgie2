@@ -13,7 +13,9 @@ for one 1M-token sequence. Budgie 2 aims for
 * **long-context training cost that grows slowly with length**: most layers are linear-time (KDA) or windowed;
 * **more capacity**: ~2.2 B parameters, mostly in the FFNs and KDA layers.
 
-Budgie 1 keeps training in its own repository; nothing here touches it.
+Budgie 1 was discontinued on 2026-12-06 (stopped at stage 4, step 27,779) so that Budgie 2 gets the GPUs; its
+repository stays as it was. Its filtered, deduplicated corpus is reused by retokenizing it (Budgie 1's tokenizer is
+lossless).
 
 ## Decisions
 
@@ -68,14 +70,18 @@ In rough order of need:
 
 1. **Trainer integration.** hsa-transformers' `train.py` imports Budgie 1; Budgie 2 needs its own data / optimizer
    wiring (parameter groups for the new names: KDA gates, pool biases, indexer, Engram tables).
-2. **A GPU path for CSA / HCA.** The PyTorch reference scores every entry and masks, O(T^2 / m) per layer; long-context
+2. **Data.** Budgie 1's corpus retokenized with the new tokenizer (ids become uint32), and stage pools rebuilt over it.
+3. **Distillation.** Soft-label KD (forward KL, T = 1) from a pool of Qwen teachers early in stage 1, alpha ramping
+   1 -> 0, stopping when the student's held-out CE reaches the teacher's: teacher servers, client, and the top-k + rest
+   loss through the adaptive softmax.
+4. **A GPU path for CSA / HCA.** The PyTorch reference scores every entry and masks, O(T^2 / m) per layer; long-context
    training needs a gathered top-k attention (or FlexAttention with a selection block mask) and a fused lightning
    indexer.
-3. **GPU validation.** The fast KDA path is on by default but has only been checked by CPU emulation: run
+5. **GPU validation.** The fast KDA path is on by default but has only been checked by CPU emulation: run
    `fused/kda/test_fused.py`, `tests/test_kernels.py`, `tests/test_state_scan.py` and the decode kernel on a GPU at
    Budgie 2's shapes (24 heads), then memory and speed of a real step, once a card is free.
-4. **Indexer warm-up schedule.** `csa_dense=True` exists; when to switch it off is a training decision.
-5. **Decoding speed.** The KDA state update is one fused Triton kernel (`kda_decode.py`, untimed); the rest is eager,
+6. **Indexer warm-up schedule.** `csa_dense=True` exists; when to switch it off is a training decision.
+7. **Decoding speed.** The KDA state update is one fused Triton kernel (`kda_decode.py`, untimed); the rest is eager,
    and Budgie 1's CUDA-graph decoder would need porting to the new cache.
-6. **Padded batches** in CSA / HCA (block alignment per row), long-sequence training mode (activation offload, chunked
+8. **Padded batches** in CSA / HCA (block alignment per row), long-sequence training mode (activation offload, chunked
    layers), the vision tower's integration with the new trunk.

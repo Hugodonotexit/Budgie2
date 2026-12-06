@@ -7,11 +7,13 @@ convolutions, deep FFN, QK-norm, attention sinks, fp32 residual stream and adapt
 input n-grams with an **Engram**-style gated n-gram memory read at three depths. This repository holds the model code,
 tokenizer (Qwen3.5's, trimmed to English) and chat template in Hugging Face format: no weights, training code or data.
 
-> Status (2026-12-05): new repository, forked from Budgie 1 (`hsa-transformers/budgie` at `ea574c7`). The model code
-> and CPU tests work; nothing has been trained, and the trainer is not wired to it yet. The compressed layers run a
+> Status (2026-12-06): new repository, forked from Budgie 1 (`hsa-transformers/budgie` at `ea574c7`). The model code
+> and CPU tests work, and the tokenizer is final: Qwen3.5's, trimmed to English, so a Qwen3.5 teacher can be distilled
+> into Budgie 2 with soft labels ([docs/tokenizer.md](docs/tokenizer.md)). Nothing has been trained yet; the trainer,
+> the retokenized data and the distillation pipeline are being built. The compressed layers run a
 > plain PyTorch reference implementation (no fused GPU kernel), and decoding is eager apart from a fused KDA state
 > update (Budgie 1's CUDA-graph decoder is not ported). The GPU paths (fp16 KDA kernels, the decode kernel) are on by
-> default but not yet run on a GPU with Budgie 2's shapes. Budgie 1 is unaffected and keeps training from its own repository.
+> default but not yet run on a GPU with Budgie 2's shapes. Budgie 1 is discontinued (2026-12-06); Budgie 2 takes over its hardware.
 
 ## The model
 
