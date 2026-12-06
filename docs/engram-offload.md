@@ -58,8 +58,9 @@ before the forward therefore hides the plan behind the GPU compute. Calling it a
 plan queues behind the update on the background thread and lands on the critical path.
 
 `prefetch` takes the micro-batches' ids exactly as the model will receive them (and `document_starts`, which fix the
-Engram history at document boundaries). `memory()` checks the shapes (and, with `BUDGIE2_ENGRAM_CHECK=1`, the ids)
-against the prefetched step and raises on a mismatch. A training forward with nothing prefetched falls back to a
+Engram history at document boundaries). `memory()` checks the shapes, and that `document_starts` were given to the forward exactly when they were prefetched
+(starts that mark no document after position 0 count as none, as in the model), and with `BUDGIE2_ENGRAM_CHECK=1`
+also the ids and the starts, against the prefetched step; it raises on a mismatch. A training forward with nothing prefetched falls back to a
 synchronous gather. Evaluation, `generate` and any forward under `no_grad` or in `eval()` gather the needed rows on
 demand (`EngramMemory._gather_now`, fp32, no gradient), after `store.synchronize()`; the cache/decode path is unchanged.
 Before saving the model or reading the tables call `store.synchronize()`; the Adam state is `store.state_dict()` /
@@ -112,7 +113,7 @@ that (295k x 64 x 2 bytes = 38 MB fp16 H2D, 75 MB fp32 gradient D2H).
 
 ## Environment switches
 
-`BUDGIE2_ENGRAM_CHECK=1` verifies at every forward that the ids equal the prefetched ones.
+`BUDGIE2_ENGRAM_CHECK=1` verifies at every forward that the ids and document starts equal the prefetched ones.
 
 ## Measurements
 

@@ -51,7 +51,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from .documents import positions as document_positions
+from .documents import has_boundaries, positions as document_positions
 from .engram import EngramMemory
 
 
@@ -78,6 +78,7 @@ class _Step:
 
     def __init__(self, shapes, ids, has_docs):
         self.shapes, self.ids, self.has_docs = shapes, ids, has_docs   # ids: CPU, kept only for BUDGIE2_ENGRAM_CHECK
+        self.sample_pos = None                 # likewise (BUDGIE2_ENGRAM_CHECK)
         self.planned = self.gathered = None    # futures of the background jobs
         self.rows = self.inverse = None        # sorted distinct global row ids [U]; per micro-batch [B, T, K] into rows
         self.dev_rows = self.dev_inverse = self.dev_row_ids = self.ready = None
@@ -147,13 +148,15 @@ class HostEngramStore:
         if torch.is_tensor(ids):
             ids, document_starts = [ids], [document_starts]
         document_starts = list(document_starts) if document_starts is not None else [None] * len(ids)
-        sample_pos = [None if d is None else document_positions(d.cpu()) for d in document_starts]
+        # As the model does: starts with no document after position 0 are no document masking (same rows, no argument).
+        sample_pos = [document_positions(d.cpu()) if has_boundaries(d) else None for d in document_starts]
         self._enqueue([i.cpu() for i in ids], sample_pos)
 
     def _enqueue(self, ids, sample_pos):
         if self.staleness and (self._current is not None) + len(self._queue) > 1:
             raise RuntimeError("staleness=1 allows one step prefetched ahead of the step training, not more")
         step = _Step([tuple(i.shape) for i in ids], ids if self.check_ids else None, [s is not None for s in sample_pos])
+        step.sample_pos = sample_pos if self.check_ids else None
         step.planned = self._pool.submit(self._plan, step, ids, sample_pos)
         # Synchronous: gather only once every earlier step's update is queued before it (else in step()).
         if self.staleness or (self._current is None and not self._queue):
@@ -218,8 +221,14 @@ class HostEngramStore:
             raise ValueError(f"micro-batch {i}: ids {tuple(ids.shape)}, prefetched {step.shapes[i]}")
         if sample_pos is not None and not step.has_docs[i]:
             raise ValueError(f"micro-batch {i} has document_starts, but none were prefetched with it")
+        if sample_pos is None and step.has_docs[i]:
+            # The prefetched rows hide each document's history from the next one's first tokens; a forward without
+            # document_starts would read other rows and the tables would be trained on the wrong ones.
+            raise ValueError(f"micro-batch {i} was prefetched with document_starts, but the forward has none")
         if step.ids is not None and not torch.equal(ids.cpu(), step.ids[i]):
             raise ValueError(f"micro-batch {i}: ids differ from the prefetched ones (BUDGIE2_ENGRAM_CHECK)")
+        if step.sample_pos is not None and sample_pos is not None and not torch.equal(sample_pos.cpu(), step.sample_pos[i]):
+            raise ValueError(f"micro-batch {i}: document_starts differ from the prefetched ones (BUDGIE2_ENGRAM_CHECK)")
         step.consumed += 1
         return _RowGather.apply(step.dev_rows, step.dev_inverse[i], step.grad).reshape(*ids.shape, -1)
 

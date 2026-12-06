@@ -220,6 +220,70 @@ def test_misuse_is_caught():
         off(ids, sample_pos=positions(starts))
 
 
+def test_document_starts_must_agree_between_prefetch_and_forward(monkeypatch):
+    """Rows depend on the document starts. A forward without them after a prefetch with them would read other rows
+    (refused); starts that mark no document after position 0 are no masking at all, for the model and the store alike."""
+    torch.manual_seed(0)
+    plain = EngramMemory(memory_config())
+    torch.manual_seed(0)
+    off = EngramMemory(memory_config(engram_offload=True))
+    store = HostEngramStore(off, "cpu")
+    ids, starts = batch(0)
+    store.prefetch(ids, starts)
+    with pytest.raises(ValueError, match="has none"):
+        off(ids)
+    store.close()
+
+    store = HostEngramStore(off, "cpu")
+    first_only = torch.zeros_like(starts)
+    first_only[:, 0] = True
+    store.prefetch(ids, first_only)                           # the model drops these (has_boundaries): sample_pos None
+    assert torch.equal(off(ids), plain(ids))
+    store.step(skip=True)
+
+    monkeypatch.setenv("BUDGIE2_ENGRAM_CHECK", "1")
+    store = HostEngramStore(off, "cpu")
+    other = starts.clone()
+    other[1, 3] = True
+    store.prefetch(ids, other)
+    with pytest.raises(ValueError, match="document_starts differ"):
+        off(ids, sample_pos=positions(starts))
+    store.close()
+
+
+def test_store_state_resumes_training_exactly():
+    """Tables plus store.state_dict() saved after two steps and loaded into a fresh model and store: the third step
+    equals the uninterrupted run's."""
+    def build():
+        torch.manual_seed(0)
+        mem = EngramMemory(memory_config(engram_offload=True))
+        return mem, HostEngramStore(mem, "cpu", lr=LR, betas=BETAS, eps=EPS, weight_decay=WD)
+
+    def train(mem, store, k):
+        ids, starts = batch(k)
+        store.prefetch(ids, starts)
+        memory_loss(mem, ids, starts, k).backward()
+        store.step()
+
+    mem, store = build()
+    for k in range(2):
+        train(mem, store, k)
+    state = store.state_dict()                               # waits for the background update: the tables are final
+    saved = {"tables": [t.weight.detach().clone() for t in mem.tables], "store": {k: v.clone() for k, v in state.items()}}
+    train(mem, store, 2)
+    store.synchronize()
+
+    mem2, store2 = build()
+    for t, w in zip(mem2.tables, saved["tables"]):
+        t.weight.data.copy_(w)
+    store2.load_state_dict(saved["store"])
+    train(mem2, store2, 2)
+    store2.synchronize()
+    for a, b in zip(mem.tables, mem2.tables):
+        assert torch.equal(a.weight, b.weight)
+    assert torch.equal(store.steps, store2.steps) and torch.equal(store.exp_avg_sq, store2.exp_avg_sq)
+
+
 def test_training_forward_without_a_store_is_refused():
     """Tables on the host and ids elsewhere, no store: a training forward would gather gradient-free and silently leave
     the tables untrained, so it raises; evaluation does not."""
