@@ -56,8 +56,9 @@ Not supported by the kernels (reference path): padding masks (not supported by t
 No-grad forward, CSA / HCA: 256k tokens 4.3 s / 1.6 s (9.4 / 7.5 GiB); 512k runs out of memory in one layer on 16 GB.
 RTX 3060: kernels compile and agree with the reference; CSA 32k fwd+bwd 342 ms (reference OOM at fwd+bwd), HCA 32k 191 ms (844 ms).
 
-CSA time at 128k is dominated by the indexer's quadratic part (about 0.2 s of the 0.7 s forward after the tensor-core
-change; it grows as T^2 / m: ~3 s per layer forward at 512k). Attention is linear in T (`top_k + window` keys per query).
+At 128k the CSA forward splits into the indexer's `select` 0.27 s (0.57 s before the tensor-core matmul), attention 0.34 s
+and the attention-mass pass 0.19 s; the backward kernel takes 0.64 s. The indexer is the only part quadratic in T (as
+T^2 / m: about 4.3 s per layer forward at 512k, extrapolated); attention is linear (`top_k + window` keys per query).
 
 ## Memory
 
