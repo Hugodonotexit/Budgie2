@@ -161,6 +161,15 @@ def _sharded_worker(rank, world, port, out):
 def test_sharded_step_equals_unsharded(tmp_path):
     """ZeRO-1 over 2 gloo ranks: each rank steps its own parameters and broadcasts them; the weights equal those of
     one process stepping everything, bit for bit (the stochastic rounding is seeded per parameter, not per rank)."""
+    if torch.cuda.is_initialized():
+        # fork()ing after CUDA was initialised in this process (an earlier GPU test of the same session) aborts the
+        # children: run the test again in a fresh interpreter that cannot see a GPU (the ranks are gloo / CPU anyway).
+        import subprocess, sys
+        r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                            f"{__file__}::test_sharded_step_equals_unsharded"],
+                           env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        return
     out = str(tmp_path / "r.pt")
     # fork: the children inherit the `budgie2` package that conftest.py loaded (spawn would have to import it anew)
     mp.start_processes(_sharded_worker, args=(2, 29000 + os.getpid() % 1000, out), nprocs=2, start_method="fork")
@@ -393,6 +402,48 @@ def test_teacher_ce_from_a_pool_result():
             return ticket
     assert distill.teacher_ce(Pool(), np.zeros((6, 8), np.int64), batch=4) == pytest.approx(2.0)
     assert distill.teacher_ce(distill.StubClient(), np.zeros((2, 8), np.int64)) == pytest.approx(-np.log(0.7))
+
+
+def test_recompute_plan_fits_and_prefers_cheap_kinds():
+    """train/recompute.plan: the estimated peak of the chosen (micro-batch, kinds) fits the budget; a roomy budget
+    recomputes nothing at the largest micro-batch, a tight one recomputes KDA first (the most memory per microsecond of
+    recompute) and only then the dearer kinds; impossible budgets raise."""
+    from budgie2.train import recompute as rc
+    G = 2.0 ** 30
+    pattern = ["KDA", "SWD", "KDA", "HCA", "KDA", "SWA", "KDA", "CSA", "KDA", "MQA"]
+    layers = pattern * 4
+    roomy = rc.plan(layers, 8, 1024, 2 * G, 200 * G)
+    assert roomy.kinds == () and roomy.micro_rows == 8
+    for budget in (9, 12, 14.6):
+        p = rc.plan(layers, 16, 1024, 3.9 * G, budget * G)
+        assert p.peak_gib <= budget and 16 % p.micro_rows == 0
+        assert p.kinds == tuple(rc.ORDER[:len(p.kinds)])             # always a prefix of the cheapest-first order
+        assert rc.estimate_peak(layers, p.kinds, p.micro_rows * 1024, 3.9 * G) / G == pytest.approx(p.peak_gib)
+    tight = rc.plan(layers, 4, 4096, 9.8 * G, 14.0 * G)
+    assert tight.kinds[:1] == ("KDA",) and tight.micro_rows >= 1
+    assert rc.plan(layers, 12, 4096, 9.8 * G, 14.0 * G, forced=("KDA", "CSA", "HCA", "MQA", "SWA", "SWD")).kinds[:2] == ("KDA", "CSA")
+    with pytest.raises(MemoryError):
+        rc.plan(layers, 4, 4096, 14 * G, 14.5 * G)
+    # more memory never costs time
+    times = [rc.plan(layers * 2, 12, 2048, 6 * G, b * G).us_per_token for b in (10, 12, 14.6, 40)]
+    assert times == sorted(times, reverse=True)
+
+
+def test_checkpointing_by_layer_kind():
+    model, _ = tiny()
+    on = train.set_checkpointing(model, kinds=("KDA",))
+    pattern = model.config.block_pattern
+    assert on == [i for i in range(len(model.model.layers)) if pattern[i % len(pattern)] == "KDA"]
+    assert all(layer.gradient_checkpointing == (i in on) for i, layer in enumerate(model.model.layers))
+    assert train.set_checkpointing(model, kinds=()) == [] and train.set_checkpointing(model, 1.0) == list(range(len(model.model.layers)))
+
+
+def test_a_skipped_step_still_logs_its_loss(shards, tmp_path):
+    """An fp16 gradient overflow skips the update but not the forward: the log shows the real loss, not nan."""
+    tr = _run(shards, str(tmp_path / "o"), steps=2, scaler_init=2.0 ** 126, scaler_max=2.0 ** 126)
+    rows = [json.loads(x) for x in open(tmp_path / "o" / "metrics.jsonl")]
+    first = [r for r in rows if r.get("kind") == "train"][0]
+    assert first["skipped"] == 1 and first["loss"] == first["loss"] and first["loss"] > 0      # not nan
 
 
 def test_embedding_init_only_on_a_fresh_model(monkeypatch, tmp_path):

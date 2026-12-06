@@ -98,6 +98,7 @@ def real(args):
           "stage.pool_dir": None,
           "stage.growth": [[0, args.blocks]], "stage.drop_path": [[0, args.drop]] if args.drop else [],
           "stage.csa_dense_steps": args.dense_steps, "eval_interval": 0, "save_interval": 10 ** 9, "log_interval": 1,
+          "recompute": "manual",
           "depth_settings": {f"{args.blocks}x{args.seq}": {"micro_tokens": args.micro * args.seq, "checkpoint": args.ckpt,
                                                             "offload": args.offload}}}
     ov.update(json.loads(args.overrides))

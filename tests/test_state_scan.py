@@ -61,3 +61,21 @@ def test_manual_gated_delta_with_the_triton_scan(monkeypatch):
         outs.append([o.detach(), S.detach()] + [x.grad for x in xs])
     for a, b in zip(*outs):
         assert ((a - b).abs().max() / b.abs().max()).item() < 1e-4
+
+
+def test_supports_and_a_small_shape_does_not_turn_the_scan_off():
+    """A state the kernel cannot take (under 16 x 16, odd) uses the PyTorch scan for that call and leaves
+    gated_delta_manual.SCAN_TRITON on (a probe with a tiny model used to disable it for every later real-shape call)."""
+    from budgie2 import gated_delta_manual as G, state_scan
+    assert state_scan.supports(16, 16) and state_scan.supports(128, 64)
+    assert not state_scan.supports(8, 16) and not state_scan.supports(16, 12) and not state_scan.supports(24, 32)
+    saved = G.SCAN_TRITON
+    G.SCAN_TRITON = True
+    try:
+        M = torch.randn(1, 3, 2, 8, 8, device="cuda") * 0.1
+        N = torch.randn(1, 3, 2, 8, 8, device="cuda")
+        S0 = torch.zeros(1, 2, 8, 8, device="cuda")
+        states, S = G._scan(M, N, S0, False)
+        assert states.shape == (1, 3, 2, 8, 8) and G.SCAN_TRITON
+    finally:
+        G.SCAN_TRITON = saved

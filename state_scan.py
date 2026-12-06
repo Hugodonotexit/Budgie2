@@ -86,6 +86,13 @@ def _state_scan_kernel(
     tl.store(S_ptr + s0_base + offs_k[:, None] * V + v_cols[None, :], S)
 
 
+def supports(K, V):
+    """Whether the kernel handles states of K x V (what state_scan asserts): both >= 16 (tl.dot) and powers of two. Smaller
+    or odd shapes (a tiny test model, a probe) take the PyTorch scan for that call; only a real Triton failure turns the
+    kernel off for the process (gated_delta_manual._scan)."""
+    return K >= 16 and V >= 16 and K & (K - 1) == 0 and V & (V - 1) == 0
+
+
 def state_scan(M, N, S0, reverse=False, transpose=False, BV=32, BK=32):
     B, n, H, K, K2 = M.shape
     V = N.shape[-1]

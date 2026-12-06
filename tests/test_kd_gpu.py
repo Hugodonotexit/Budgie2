@@ -96,7 +96,10 @@ def test_mapped_head_equals_the_dense_mapping(teacher, batch):
         dense = teacher.maps.topk_student(logits, 64, nxt)
         target = dense[3]
     same_ids = (fast[0] == dense[0].int()).float().mean()
-    dlogp = (fast[1] - dense[1]).abs().max()
+    # fast[1] is stored in fp16: half an ulp is 2^-11 of the value (0.0156 / 2 for log-probabilities of 16..32 nats, which
+    # the tails of the vocabulary reach), plus the fp16 logits the two paths round differently (different matmul
+    # kernels per GPU model): compare relative to max(|logp|, 1) with 1e-3 (~2 ulp), not an absolute 1e-3.
+    dlogp = ((fast[1].float() - dense[1]).abs() / dense[1].abs().clamp_min(1.0)).max()
     # The rest is 1 - (top-k mass), ill-conditioned in log space when tiny: compare probabilities.
     drest = (fast[2].exp() - dense[2].exp()).abs().max()
     print(f"\nfast vs dense mapping: ids equal {same_ids:.2%}, max |logp diff| {dlogp:.2e}, max |p_rest diff| {drest:.2e}")

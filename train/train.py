@@ -62,7 +62,7 @@ from ..compressed import CompressedAttention
 from ..configuration_budgie2 import Budgie2Config
 from ..engram import EngramMemory
 from ..modeling_budgie2 import Budgie2ForCausalLM
-from . import checkpointing, data, distill, drop_path, ema, growth, hooks, optim
+from . import checkpointing, data, distill, drop_path, ema, growth, hooks, optim, recompute
 from .train_config import GROUPS, STAGES, load_config, piecewise
 
 
@@ -200,14 +200,21 @@ def _checkpoint(fn, *args, **kwargs):
     return checkpoint(fn, *args, use_reentrant=False, **kwargs)
 
 
-def set_checkpointing(model, fraction, compile=False, compile_mode=None):
-    """Activation checkpointing (non-reentrant) on checkpointed_layers(fraction) only; returns their indices.
+def layers_of_kinds(model, kinds):
+    """Indices of the decoder layers whose layer kind (the block pattern's name: KDA, SWA, SWD, CSA, HCA, MQA) is in `kinds`."""
+    pattern = model.config.block_pattern
+    return [i for i in range(len(model.model.layers)) if pattern[i % len(pattern)] in kinds]
+
+
+def set_checkpointing(model, fraction=0.0, compile=False, compile_mode=None, kinds=None):
+    """Activation checkpointing (non-reentrant) on the layers of `kinds` (layer kind names), or, without kinds, on
+    checkpointed_layers(fraction) spread evenly over the stack; returns their indices.
 
     compile: torch.compile the layers. A layer compiled on its own and then checkpointed fails in backward (the recompute
     does not replay the compiled forward: torch.utils.checkpoint.CheckpointError), so a checkpointed layer is compiled
     together with its checkpoint (one compiled wrapper around checkpoint(layer), shared by the layers), the others on
     their own."""
-    on = set(checkpointed_layers(len(model.model.layers), fraction))
+    on = set(layers_of_kinds(model, kinds) if kinds is not None else checkpointed_layers(len(model.model.layers), fraction))
     fn = torch.compile(_checkpoint, mode=compile_mode, dynamic=False) if compile else _checkpoint
     for i, layer in enumerate(model.model.layers):
         layer._gradient_checkpointing_func = fn
@@ -396,6 +403,7 @@ class Trainer:
 
         self.drop, self.shape, self.first_step_of_shape, self.offload = None, None, False, None
         self.paths_logged = False
+        self.plan = None
         self.graphs = None
         if cfg.cuda_graphs:
             self.graphs = hooks.external(cfg.cuda_graph_module)
@@ -524,10 +532,37 @@ class Trainer:
         n = st.seq_len_at(step)
         return st.tokens_at(step) // (n * self.rt.world), n
 
+    def stage_rows(self, seq_len):
+        """The most rows per rank any step of the stage has at row length `seq_len` (what the micro-batch has to divide)."""
+        st = self.stage
+        tokens = {st.tokens_at(s) for s in st.change_points() if st.seq_len_at(s) == seq_len} or {st.tokens_per_step}
+        return max(t // (seq_len * self.rt.world) for t in tokens)
+
     def micro_rows(self, rows, seq_len, blocks):
-        """Rows per micro-batch: TrainConfig.depth_setting's micro_tokens // seq_len, lowered to a divisor of rows."""
-        want = max(1, self.cfg.depth_setting(blocks, seq_len)[0] // seq_len)
+        """Rows per micro-batch: the plan's (recompute.plan, "auto") or TrainConfig.depth_setting's micro_tokens // seq_len
+        ("manual"), lowered to a divisor of rows."""
+        if self.plan is not None and self.plan[0] == (blocks, seq_len):
+            want = self.plan[1].micro_rows
+        else:
+            want = max(1, self.cfg.depth_setting(blocks, seq_len)[0] // seq_len)
         return max(d for d in range(1, min(want, rows) + 1) if rows % d == 0)
+
+    def plan_recompute(self, rows, seq_len, blocks):
+        """recompute.plan for this model on this GPU, with the rows of the largest batch of the stage at this length (the
+        micro-batch is then lowered to a divisor of every step's rows); None when the plan is manual or on a CPU."""
+        cfg = self.cfg
+        if cfg.recompute != "auto" or self.rt.device.type != "cuda":
+            return None
+        pattern = self.model.config.block_pattern
+        layer_kinds = [pattern[i % len(pattern)] for i in range(len(self.model.model.layers))]
+        gib = 2.0 ** 30
+        weights = sum(p.numel() * p.element_size() for p in self.model.parameters() if p.device.type == "cuda")
+        static = 2 * weights + self.opt.state_bytes()                      # fp16 weights + gradients of the same size
+        budget = (cfg.memory_budget_gib or torch.cuda.get_device_properties(self.rt.device).total_memory / gib - 1.1) * gib
+        forced = tuple(cfg.recompute_kinds) if cfg.recompute_kinds is not None else None
+        if cfg.cuda_graphs and forced is None:
+            forced = ()                      # a captured stack does not combine with checkpointed layers (cuda_graph.py)
+        return recompute.plan(layer_kinds, rows, seq_len, static, budget, cfg.max_micro_rows, forced)
 
     def freeze_window(self, step):
         """The first block that trains when `step` lies in the growth_freeze_steps window after the last growth, else
@@ -559,19 +594,27 @@ class Trainer:
         if self.shape != (blocks, seq_len):
             _, frac, off = cfg.depth_setting(blocks, seq_len)
             n_layers = len(self.model.model.layers)
-            ckpt = set_checkpointing(self.model, frac, cfg.compile, cfg.compile_mode)
+            self.plan = None
+            plan = self.plan_recompute(self.stage_rows(seq_len), seq_len, blocks)
+            if plan is not None:
+                self.plan = ((blocks, seq_len), plan)
+                ckpt = set_checkpointing(self.model, compile=cfg.compile, compile_mode=cfg.compile_mode, kinds=plan.kinds)
+            else:
+                ckpt = set_checkpointing(self.model, frac, cfg.compile, cfg.compile_mode)
             if self.offload is not None:
                 self.offload.remove()
             offloaded = hooks.offload_layers(n_layers, ckpt, off)
             self.offload = hooks.install_offload(self.model, offloaded, cfg.activation_offload_module)
             self.shape, self.first_step_of_shape = (blocks, seq_len), True
             micro = self.micro_rows(rows, seq_len, blocks)
+            graphed = False
             if self.graphs is not None:
-                self.graphs.install(self.model, rows=micro, seq_len=seq_len)
+                graphed = bool(self.graphs.install(self.model, rows=micro, seq_len=seq_len, log=self.log))
             self.log(f"step {step}: {blocks} blocks x {seq_len} tokens: {rows} rows per rank in micro-batches of "
                      f"{micro}, {len(ckpt)} of {n_layers} layers recomputed in backward"
+                     + (f" ({plan.describe()})" if plan is not None else " (manual settings)")
                      + (f", {len(offloaded)} with activations offloaded to host memory" if offloaded else "")
-                     + (", CUDA graphs" if self.graphs is not None else ""))
+                     + (", CUDA graphs" if graphed else ""))
         frozen_from = self.freeze_window(step)
         if frozen_from != self.frozen_from:
             rx = re.compile(growth.new_block_regex(self.model.config, frozen_from)) if frozen_from is not None else None
@@ -831,6 +874,9 @@ class Trainer:
                                        f"{self.scaler.scale:g}): the weights have gone non-finite")
             else:
                 skips = 0
+            # A skipped step overflowed in its fp16 GRADIENTS; its forward loss is as good as any other's and is logged
+            # (only a non-finite loss itself is left out).
+            if math.isfinite(stats.get("loss", float("nan"))):
                 window["n"] += 1
                 for k in ("loss", "ce", "kd", "kd_kl", "kd_cover", "indexer"):
                     if k in stats:

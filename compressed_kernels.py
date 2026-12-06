@@ -90,7 +90,7 @@ if TRITON_ERROR is None:
             else:
                 e = s.to(tl.int64)
             k = tl.load(E + b * se_b + e[:, None] * se_n + d[None, :], mask=ok[:, None] & dok[None, :], other=0.0)
-            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2
+            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2.to(tl.float32)
             x = tl.where(ok[None, :], x, float("-inf"))
             m_new = tl.maximum(m_i, tl.max(x, 1))
             alpha = tl.exp2(m_i - m_new)
@@ -103,7 +103,7 @@ if TRITON_ERROR is None:
             j = j0 + tl.arange(0, BW)
             ok = j <= t
             k = tl.load(TOK + b * sk_b + j[:, None].to(tl.int64) * sk_t + d[None, :], mask=ok[:, None] & dok[None, :], other=0.0)
-            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2
+            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2.to(tl.float32)
             x = tl.where(ok[None, :], x, float("-inf"))
             m_new = tl.maximum(m_i, tl.max(x, 1))
             alpha = tl.exp2(m_i - m_new)
@@ -146,7 +146,7 @@ if TRITON_ERROR is None:
             else:
                 e = s.to(tl.int64)
             k = tl.load(E + b * se_b + e[:, None] * se_n + d[None, :], mask=ok[:, None] & dok[None, :], other=0.0)
-            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2
+            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2.to(tl.float32)
             p = tl.exp2(x - lse2[:, None])
             tl.store(MASS + (b * T + t) * K + s, tl.sum(p, 0), mask=ok)
 
@@ -178,12 +178,12 @@ if TRITON_ERROR is None:
             else:
                 e = s.to(tl.int64)
             k = tl.load(E + b * se_b + e[:, None] * se_n + d[None, :], mask=ok[:, None] & dok[None, :], other=0.0)
-            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2
+            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2.to(tl.float32)
             p = tl.where(ok[None, :], tl.exp2(x - lse2[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(k), input_precision="ieee")
             ds = p * (dp - delta[:, None])
             dq += tl.dot(ds.to(k.dtype), k, input_precision="ieee")
-            dk = tl.dot(tl.trans(ds.to(k.dtype)), q, input_precision="ieee") * scale \
+            dk = tl.dot(tl.trans(ds.to(k.dtype)), q, input_precision="ieee") * scale.to(tl.float32) \
                 + tl.dot(tl.trans(p.to(k.dtype)), do, input_precision="ieee")
             tl.atomic_add(DE + (b * N + e[:, None]) * D + d[None, :], dk, mask=ok[:, None] & dok[None, :], sem="relaxed")
         lo = tl.maximum(t - W + 1, 0)
@@ -191,15 +191,15 @@ if TRITON_ERROR is None:
             j = j0 + tl.arange(0, BW)
             ok = j <= t
             k = tl.load(TOK + b * sk_b + j[:, None].to(tl.int64) * sk_t + d[None, :], mask=ok[:, None] & dok[None, :], other=0.0)
-            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2
+            x = tl.dot(q, tl.trans(k), input_precision="ieee") * scale2.to(tl.float32)
             p = tl.where(ok[None, :], tl.exp2(x - lse2[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(k), input_precision="ieee")
             ds = p * (dp - delta[:, None])
             dq += tl.dot(ds.to(k.dtype), k, input_precision="ieee")
-            dk = tl.dot(tl.trans(ds.to(k.dtype)), q, input_precision="ieee") * scale \
+            dk = tl.dot(tl.trans(ds.to(k.dtype)), q, input_precision="ieee") * scale.to(tl.float32) \
                 + tl.dot(tl.trans(p.to(k.dtype)), do, input_precision="ieee")
             tl.atomic_add(DTOK + (b * T + j[:, None].to(tl.int64)) * D + d[None, :], dk, mask=ok[:, None] & dok[None, :], sem="relaxed")
-        tl.store(DQ + row[:, None] * D + d[None, :], (dq * scale).to(DQ.dtype.element_ty), mask=hd)
+        tl.store(DQ + row[:, None] * D + d[None, :], (dq * scale.to(tl.float32)).to(DQ.dtype.element_ty), mask=hd)
 
     # ------------------------------------------------------------------------------------------------ indexer
     @triton.jit
@@ -229,7 +229,7 @@ if TRITON_ERROR is None:
                 w = tl.load(IW + b * sw_b + t.to(tl.int64) * sw_t + hh, mask=iok, other=0.0).to(tl.float32)
                 x = tl.dot(a, tl.trans(k), input_precision="ieee")
                 acc += tl.maximum(x, 0.0) * w[:, None]
-            acc = acc * scale
+            acc = acc * scale.to(tl.float32)
             tl.store(out, tl.where(vis, acc, float("-inf")), mask=iok[:, None] & jok[None, :])
 
     @triton.jit
@@ -250,7 +250,7 @@ if TRITON_ERROR is None:
             w = tl.load(IW + b * sw_b + t.to(tl.int64) * sw_t + hh, mask=iok, other=0.0).to(tl.float32)
             acc += tl.maximum(x, 0.0) * w[:, None]
         vis = j[None, :] < ((t + 1) // M)[:, None]
-        tl.store(S + (b * Tc + i[:, None].to(tl.int64)) * Nc + j[None, :], tl.where(vis, acc * scale, float("-inf")), mask=ok)
+        tl.store(S + (b * Tc + i[:, None].to(tl.int64)) * Nc + j[None, :], tl.where(vis, acc * scale.to(tl.float32), float("-inf")), mask=ok)
 
     @triton.jit
     def _select_kernel(S, VK, IDX, t0, Tc, Nc, K, si_b, si_t,
@@ -308,7 +308,7 @@ if TRITON_ERROR is None:
                 e = s.to(tl.int64)
             k = tl.load(IK + b * sk_b + e[:, None] * sk_n + c[None, :], mask=ok[:, None] & cok[None, :], other=0.0)
             x = tl.dot(a, tl.trans(k), input_precision="ieee")
-            v = tl.sum(tl.maximum(x, 0.0) * w[:, None], 0) * scale
+            v = tl.sum(tl.maximum(x, 0.0) * w[:, None], 0) * scale.to(tl.float32)
             tl.store(OUT + (b * T + t) * K + s, tl.where(ok, v, 0.0), mask=s < K)
 
     @triton.jit
@@ -334,7 +334,7 @@ if TRITON_ERROR is None:
             else:
                 e = s.to(tl.int64)
             k = tl.load(IK + b * sk_b + e[:, None] * sk_n + c[None, :], mask=ok[:, None] & cok[None, :], other=0.0)
-            g = tl.load(G + (b * T + t) * K + s, mask=ok, other=0.0) * scale
+            g = tl.load(G + (b * T + t) * K + s, mask=ok, other=0.0) * scale.to(tl.float32)
             x = tl.dot(a, tl.trans(k), input_precision="ieee")                     # [BHI, BN]
             dw += tl.sum(tl.maximum(x, 0.0) * g[None, :], 1)
             # fp32 products: the indexer loss's gradients are small (KL / queries counted) and would underflow
@@ -545,18 +545,18 @@ def _kl_piece(iq, iw, IK, idx, mass, t0, m, scale):
 
 
 def indexer_kl(iq, iw, IK, idx, mass, m, scale):
-    """The indexer loss of one layer, (sum of KL over queries, queries counted), as compressed._attend computes it:
+    """The indexer loss of one layer, (sum of KL over queries, queries counted as a tensor), as compressed._attend computes it:
     target = the slots' attention mass (summed over heads) renormalized, KL(target || softmax(indexer scores over the
     same slots)). Differentiable in iq, iw, IK only. Computed KL_CHUNK queries at a time, each piece recomputed in
     the backward (checkpoint), so only a few [KL_CHUNK, top_k] temporaries exist, not [T, top_k] ones."""
     T = mass.shape[1]
-    kl, n = 0.0, 0
+    kl, n = 0.0, 0                 # n ends as a device tensor: counting on the host would stop the stream (CUDA graphs)
     for t0 in range(0, T, KL_CHUNK):
         sl = slice(t0, min(t0 + KL_CHUNK, T))
         args = (iq[:, sl], iw[:, sl], IK, None if idx is None else idx[:, sl], mass[:, sl], t0, m, scale)
         piece, has = torch.utils.checkpoint.checkpoint(_kl_piece, *args, use_reentrant=False)
         kl, n = kl + piece, n + has
-    return kl, int(n)
+    return kl, n
 
 
 def available(device):

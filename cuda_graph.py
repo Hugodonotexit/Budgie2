@@ -101,3 +101,25 @@ def release_body(model):
     eager_forward, _ = body.__dict__.pop("_graphed")
     del body.forward
     return body
+
+
+def install(model, rows, seq_len, log=print):
+    """The trainer's hook (train/hooks.py, TrainConfig.cuda_graphs): capture at [rows, seq_len], replacing an earlier
+    capture of another shape. Returns whether the stack is graphed; a capture that fails (an operation the graph cannot
+    hold) is logged and leaves the model eager, never half-captured."""
+    remove(model)
+    try:
+        capture_body(model, rows, seq_len)
+        return True
+    except Exception as e:
+        remove(model)
+        torch.cuda.synchronize()
+        log(f"cuda_graph: capture at {rows} x {seq_len} failed ({type(e).__name__}: {str(e).splitlines()[0][:200]}); running eagerly")
+        return False
+
+
+def remove(model):
+    """Undo install / capture_body if the model is captured."""
+    body = getattr(model, "model", model)
+    if hasattr(body, "_graphed"):
+        release_body(body)

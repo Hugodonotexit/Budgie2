@@ -123,13 +123,15 @@ def _scan(M, N, S0, reverse):
     BUDGIE2_BRANCH_SCAN=triton: one Triton kernel (state_scan.py) instead of n batched matmuls."""
     global SCAN_TRITON
     if SCAN_TRITON and M.is_cuda and M.dtype == torch.float32:      # fp64 (precision checks) takes the loop below
-        try:
-            from . import state_scan
-            return state_scan.state_scan(M, N, S0, reverse=reverse, transpose=reverse)
-        except Exception as e:        # no usable Triton: the batched-matmul loop below, once and for all
-            import warnings
-            warnings.warn(f"budgie2: Triton state scan unusable ({type(e).__name__}: {e}); using the PyTorch scan")
-            SCAN_TRITON = False
+        from . import state_scan
+        # A shape the kernel cannot take (states under 16 x 16: a tiny test model) goes to the loop for this call only.
+        if state_scan.supports(M.shape[-1], N.shape[-1]):
+            try:
+                return state_scan.state_scan(M, N, S0, reverse=reverse, transpose=reverse)
+            except Exception as e:        # no usable Triton: the batched-matmul loop below, once and for all
+                import warnings
+                warnings.warn(f"budgie2: Triton state scan unusable ({type(e).__name__}: {e}); using the PyTorch scan")
+                SCAN_TRITON = False
     n = M.shape[1]
     states = [None] * n
     S = S0

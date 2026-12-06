@@ -263,10 +263,16 @@ class TrainConfig:
     micro_tokens: int = 4096             # default tokens per micro-batch per GPU (rows = max(1, micro_tokens // seq_len))
     checkpoint_fraction: float = 1.0     # default fraction of decoder layers recomputed in backward
     depth_settings: dict = field(default_factory=lambda: dict(DEPTH_SETTINGS))
+    recompute: str = "auto"              # "auto": train/recompute.py picks the layer kinds recomputed in backward and the
+                                         # micro-batch for every (depth, length) from the GPU's memory; "manual": the
+                                         # depth_settings / micro_tokens / checkpoint_fraction above
+    recompute_kinds: tuple | None = None   # auto, but with this set of layer kinds forced (() = recompute nothing)
+    memory_budget_gib: float = 0.0       # peak allocated memory the plan may use; 0 = the GPU's total - 1.1 GiB
+    max_micro_rows: int | None = None    # upper bound of the plan's micro-batch rows
     compile: bool = False                # torch.compile each decoder layer (BUDGIE2_COMPILE)
-    cuda_graphs: bool = False            # CUDA-graph capture of the layers (hooks.py; the kdagpu component's module)
-    cuda_graph_module: str = "budgie2.cuda_graphs"
-    activation_offload_module: str = "budgie2.activation_offload"   # depth_settings "offload" (hooks.py); built-in
+    cuda_graphs: bool = False            # CUDA-graph capture of the layer stack (cuda_graph.py; fixed shape, no recompute, eager fallback)
+    cuda_graph_module: str = "budgie2.cuda_graph"
+    activation_offload_module: str = ""   # depth_settings "offload" (hooks.py); built-in
                                                                     # save_on_cpu when this module does not exist
     compile_mode: str | None = None      # torch.compile mode (None = default)
     kernels: tuple = ("loss",)           # budgie2.kernels.configure: fused linear cross entropy on the clusters
@@ -301,8 +307,10 @@ class TrainConfig:
     drop_path_scale: bool = True         # surviving layers' residual branches scaled by 1 / (1 - p) (inverted dropout)
 
     # fp16 loss scaling (the V100 has no bf16)
-    scaler_init: float = 2.0 ** 10       # measured: at init the 4-block model's largest gradient entries reach ~37 (loss
-                                         # scale 1), so 2^15 overflows for ~6 steps; the scaler grows it from here
+    scaler_init: float = 2.0 ** 6        # measured (integration smoke runs, embedding-initialised model, real text): the first
+                                         # steps overflow at scale 512 and 256 (4 blocks: 2 of the first 5 steps; 10 blocks x
+                                         # 4,096 tokens: every one of the first 5 down to 32), the global gradient norm being
+                                         # ~150 at init and the largest entries thousands; the scaler grows it from here
     scaler_growth_interval: int = 500
     scaler_min: float = 1.0
     scaler_max: float = 2.0 ** 24

@@ -89,7 +89,7 @@ def tiny_overrides(data_dir, output_dir, steps=3, seq_len=64, tokens_per_step=No
         "stage.phases": [[steps, seq_len]], "stage.tokens_per_step": tokens_per_step or 4 * seq_len,
         "stage.mix": mix or [[0.0, {"web": 1.0}]], "stage.lr": [[0, 3e-3]], "stage.csa_dense_steps": 0,
         "micro_tokens": 2 * seq_len, "eval_interval": 0, "eval_windows": 8, "eval_seq_len": seq_len,
-        "save_interval": 1000, "log_interval": 1, "kernels": [], "scaler_init": 1.0, "checkpoint_fraction": 0.0,
+        "save_interval": 1000, "log_interval": 1, "kernels": [], "scaler_init": 1.0, "checkpoint_fraction": 0.0, "recompute": "manual",
     }
     out.update(extra)
     return out

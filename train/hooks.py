@@ -8,7 +8,7 @@ install(model, layers) is used instead; it must return an object with remove().
 
 CUDA GRAPHS (TrainConfig.cuda_graphs). Budgie 2's per-layer launch overhead is large on a V100 (many small kernels in
 the KDA and CSA paths); a CUDA-graph capture of the step removes it. That capture is the kdagpu component's
-(TrainConfig.cuda_graph_module, default budgie2.cuda_graphs): when it is importable, the trainer calls
+(TrainConfig.cuda_graph_module, default budgie2.cuda_graph): when it is importable, the trainer calls
 module.install(model, rows=..., seq_len=...) every time the micro-batch shape changes (start, growth, length change)
 and module.remove(model) before a growth replaces the model; when it is not, the switch logs once and does nothing.
 
