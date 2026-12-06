@@ -124,7 +124,7 @@ def test_patches_to_image_inverts_the_processor():
     img = Image.fromarray(np.random.default_rng(1).integers(0, 255, (40, 70, 3), dtype=np.uint8))
     rows, cols = 3, 5
     patches = image_patches(img, rows, cols, patch=8, shuffle=2)
-    expect = torch.from_numpy(np.asarray(img.convert("RGB").resize((cols * 16, rows * 16), Image.Resampling.BILINEAR),
+    expect = torch.from_numpy(np.asarray(img.convert("RGB").resize((cols * 16, rows * 16), Image.Resampling.BICUBIC),
                                          dtype=np.float32)).permute(2, 0, 1) / 127.5 - 1
     assert torch.equal(patches_to_image(patches[None], rows * 2, cols * 2, 8, 3)[0], expect.permute(1, 2, 0))
 
