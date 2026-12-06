@@ -31,6 +31,7 @@ StubClient implements the interface without a teacher (tests, dry runs).
 """
 
 import importlib
+import math
 
 import numpy as np
 import torch
@@ -108,12 +109,42 @@ def make_client(kd_cfg, vocab_size):
     raise AttributeError(f"{kd_cfg.client} has no make_client, TeacherPool or (for one address) TeacherClient")
 
 
-def request(client, ids):
-    """Ask `client` for the targets of ids [B, T] (int64 numpy): a handle with .result()."""
+def request(client, ids, fraction=1.0, step=0):
+    """Ask `client` for the targets of ids [B, T] (int64 numpy): a handle with .result(). With fraction < 1
+    (KDConfig.row_fraction: the teachers cannot keep up with every row) only ceil(fraction * B) consecutive rows are
+    sent, starting where the previous step's stopped so every row position takes its turn (the KD component's
+    kd_rows); the other rows come back with valid False and train on the next-token loss alone."""
+    B = len(ids)
+    rows = np.arange(B) if fraction >= 1.0 else (step * (n := min(B, math.ceil(fraction * B))) + np.arange(n)) % B
+    if not len(rows):
+        return _Done(_no_targets(B, ids.shape[1], 1))
+    sub = ids if len(rows) == B else ids[rows]
     if hasattr(client, "request"):
-        out = client.request(ids)
-        return out if hasattr(out, "result") else _Done(out)
-    return _Submitted(client, client.submit(ids))
+        out = client.request(sub)
+        handle = out if hasattr(out, "result") else _Done(out)
+    else:
+        handle = _Submitted(client, client.submit(sub))
+    return handle if len(rows) == B else _Rows(handle, rows, B)
+
+
+def _no_targets(B, T, k):
+    """A result with no scored position."""
+    return (np.zeros((B, T, k), np.int64), np.full((B, T, k), -np.inf, np.float32), np.zeros((B, T), np.float32),
+            np.zeros((B, T), bool))
+
+
+class _Rows:
+    """The targets of some rows of a batch as the whole batch's: the other rows have no scored position."""
+
+    def __init__(self, handle, rows, batch_size):
+        self.handle, self.rows, self.B = handle, rows, batch_size
+
+    def result(self):
+        ids, logp, rest, valid = unpack(self.handle.result())
+        full = _no_targets(self.B, ids.shape[1], ids.shape[2])
+        for dst, src in zip(full, (ids, logp, rest, valid)):
+            dst[self.rows] = src
+        return full
 
 
 class _Done:

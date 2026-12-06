@@ -60,6 +60,7 @@ from torch.utils.checkpoint import checkpoint
 from .. import kernels
 from ..compressed import CompressedAttention
 from ..configuration_budgie2 import Budgie2Config
+from ..engram import EngramMemory
 from ..modeling_budgie2 import Budgie2ForCausalLM
 from . import checkpointing, data, distill, drop_path, ema, growth, hooks, optim
 from .train_config import GROUPS, STAGES, load_config, piecewise
@@ -135,19 +136,23 @@ def base_model_kwargs(cfg):
 
 def place(model, cfg, device):
     """Move a CPU fp32 model to `device`: cfg.weight_dtype parameters on a GPU, fp32 on the CPU (buffers keep their
-    dtype)."""
+    dtype). The Engram tables of a model with engram_offload stay where they are (fp32, host memory: the master weights
+    of engram_offload.HostEngramStore)."""
     dtype = getattr(torch, cfg.weight_dtype) if device.type == "cuda" else torch.float32
+    host = {id(t.weight) for m in model.modules() if isinstance(m, EngramMemory) and m.offload for t in m.tables}
     for p in model.parameters():
-        p.data = p.data.to(device=device, dtype=dtype)
+        if id(p) not in host:
+            p.data = p.data.to(device=device, dtype=dtype)
     for b in model.buffers():
         b.data = b.data.to(device)
     return model
 
 
-def build_model(cfg, blocks, device, fresh=True):
+def build_model(cfg, blocks, device, fresh=True, log=None):
     """The `blocks`-block model (growth.model_kwargs), initialised in fp32 on the CPU from cfg.seed (identical on every
-    rank, whatever the device), the vocabulary order of cfg.vocab_order set when `fresh` (a checkpoint brings its own
-    rank_of), then placed on `device`."""
+    rank, whatever the device), then placed on `device`. When `fresh` (a checkpoint brings its own rank_of and tables):
+    the vocabulary order of cfg.vocab_order is set, and then, if cfg.embed_init names a Qwen model, the adaptive
+    embedding tables and projections start from its token embeddings (embed_init.init_adaptive_from_qwen)."""
     mcfg = Budgie2Config(**growth.model_kwargs(base_model_kwargs(cfg), blocks))
     torch.manual_seed(cfg.seed)
     model = Budgie2ForCausalLM(mcfg)
@@ -156,6 +161,13 @@ def build_model(cfg, blocks, device, fresh=True):
         if len(order) != mcfg.vocab_size:
             raise ValueError(f"{cfg.vocab_order} orders {len(order)} tokens, the model has {mcfg.vocab_size}")
         model.model.embed.set_vocab_order(order)
+        if cfg.embed_init:
+            from ..embed_init import init_adaptive_from_qwen
+            info = init_adaptive_from_qwen(model, source=cfg.embed_init)
+            if log is not None:
+                kept = [f"{c['rows_set']}/{c['rows_set'] + c['rows_kept_random']}" for c in info["clusters"]]
+                log(f"embedding init from {cfg.embed_init}: scale {info['scale']:.3f}, rows set per cluster {kept}, "
+                    f"energy kept per cluster {[round(c['energy_kept'], 3) for c in info['clusters']]}")
     return place(model, cfg, device)
 
 
@@ -235,8 +247,14 @@ class EngramOffload:
     def step(self, lr, coef, skip):
         self.store.step(lr=lr * self.lr_mult, grad_scale=coef, skip=skip)
 
+    def synchronize(self):
+        """Wait for the background update: the host tables and Adam state are complete (before saving or reading them)."""
+        self.store.synchronize()
+
     def state_dict(self):
-        return self.store.state_dict()
+        """The store's Adam state as copies (the checkpoint writer's thread reads them while training goes on)."""
+        self.store.synchronize()
+        return {k: v.clone() for k, v in self.store.state_dict().items()}
 
     def load_state_dict(self, state):
         self.store.load_state_dict(state)
@@ -248,29 +266,45 @@ class EngramOffload:
 # ---------------------------------------------------------------------------------------------------- loss
 def forward_loss(model, ids, labels, document_starts, alpha, kd_targets=None):
     """One micro-batch's training loss and its parts (detached floats): (1 - alpha) CE + alpha KD + the CSA indexer
-    loss. kd_targets: distill.targets_for(...) of these rows, needed when alpha > 0. At alpha 1 the CE is still
-    computed (it is logged and compared with the teacher), without gradients."""
+    loss. kd_targets: distill.targets_for(...) of these rows, needed when alpha > 0.
+
+    Positions the teacher did not score (rows outside KDConfig.row_fraction, a dead teacher pool, Budgie-only ids) keep
+    their plain next-token loss at every alpha, as Budgie2ForCausalLM._distill_loss does: per position the loss is
+    (1 - alpha) CE + alpha KD where the teacher scored it and CE elsewhere, averaged over the labelled positions
+    (N CE_all - alpha K CE_kd + alpha K KD over N, K the scored positions). When every labelled position is scored and
+    alpha is 1, the CE is only logged (no gradient)."""
     out = model.model(input_ids=ids, document_starts=document_starts, use_cache=False)
     hidden, table, head = out.last_hidden_state, model.model.embed.adaptive, model.head
     terms, parts = [], {}
-    if alpha >= 1:
+    n_kd = n_label = 0
+    if alpha > 0:
+        valid = kd_targets[3]
+        n_kd, n_label = torch.stack([valid.sum(), (labels[:, 1:] >= 0).sum()]).tolist()      # one host sync
+    covered = alpha > 0 and n_kd == n_label
+    if alpha >= 1 and covered:
         with torch.no_grad():
             ce = head.loss(hidden.detach(), labels, table)
     else:
         ce = head.loss(hidden, labels, table)
-        terms.append((1.0 - alpha) * ce)
+        terms.append((1.0 - alpha) * ce if covered else ce)
     parts["ce"] = ce.detach().float()
-    if alpha > 0:
+    if alpha > 0 and n_kd:
         d = hidden.shape[-1]
         kd, entropy = distill.kd_loss(head, hidden[:, :-1].reshape(-1, d), table, *kd_targets)
-        terms.append(alpha * kd)
+        if covered:
+            terms.append(alpha * kd)
+        else:
+            kd_labels = labels.clone()
+            kd_labels[:, 1:] = kd_labels[:, 1:].masked_fill(~valid.view(labels.shape[0], -1), -100)
+            terms.append(alpha * (n_kd / n_label) * (kd - head.loss(hidden, kd_labels, table)))
         parts["kd"] = kd.detach().float()
         parts["kd_kl"] = (kd.detach() - entropy).float()
+        parts["kd_cover"] = torch.tensor(n_kd / n_label)
     aux = model.model.indexer_loss
     if aux is not None and model.config.indexer_loss_weight:
         terms.append(model.config.indexer_loss_weight * aux)
         parts["indexer"] = aux.detach().float()
-    loss = sum(terms[1:], terms[0])
+    loss = sum(terms[1:], terms[0]) if terms else hidden.sum() * 0.0     # (no labelled position at all: no gradient)
     parts["loss"] = loss.detach().float()
     return loss, parts
 
@@ -306,7 +340,12 @@ class Trainer:
         src = resume_dir or init_dir
         blocks = (checkpointing.saved_blocks(src) if src else st.blocks_at(0, self.full_blocks))
         t0 = time.time()
-        model = build_model(cfg, blocks, rt.device, fresh=src is None)
+        embed = src is None and bool(cfg.embed_init and cfg.vocab_order)
+        if embed and rt.rank != 0:        # rank 0 first: it fills embed_init's cache (Qwen's tensor, the PCA), the rest read it
+            self._barrier()
+        model = build_model(cfg, blocks, rt.device, fresh=src is None, log=self.log)
+        if embed and rt.rank == 0:
+            self._barrier()
         if src:
             checkpointing.load_weights(model, src)
         self.log(f"model: {sum(p.numel() for p in model.parameters()) / 1e9:.4f}B parameters, {blocks} blocks "
@@ -346,6 +385,7 @@ class Trainer:
             opt_parts = [r["optimizer"] for r in checkpointing.load_rank_files(init_dir).values()]
 
         self.drop, self.shape, self.first_step_of_shape, self.offload = None, None, False, None
+        self.paths_logged = False
         self.graphs = None
         if cfg.cuda_graphs:
             self.graphs = hooks.external(cfg.cuda_graph_module)
@@ -439,6 +479,8 @@ class Trainer:
         """Append blocks up to `blocks` (growth.grow), keep every old parameter's optimizer state and owner."""
         cfg, rt = self.cfg, self.rt
         old_blocks, t0 = self.model.config.num_blocks, time.time()
+        if self.engram is not None:
+            self.engram.synchronize()                 # growth.grow reads the host tables
         if self.drop is not None:
             self.drop.remove()
         if self.offload is not None:
@@ -596,7 +638,8 @@ class Trainer:
     def _draw(self, step):
         """Step `step`'s rows (prefetch thread), with the teacher's targets requested when distillation is on."""
         b = self.sampler.batch(step)
-        b.kd = distill.request(self.kd_client, b.ids) if self.kd_client is not None and self.alpha(step) > 0 else None
+        b.kd = (distill.request(self.kd_client, b.ids, self.stage.kd.row_fraction, step)
+                if self.kd_client is not None and self.alpha(step) > 0 else None)
         return b
 
     def _next_batch(self, step):
@@ -736,6 +779,8 @@ class Trainer:
         trainer_state = {"step": done, "stage": self.stage.name, "world": self.rt.world,
                          "scaler": self.scaler.state_dict(), "kd": dict(self.kd_state), "last_growth": self.last_growth,
                          "owners": self.opt.owner_map(), "config": dataclasses.asdict(self.cfg)}
+        if self.engram is not None:
+            self.engram.synchronize()        # the host tables are model weights: complete before rank 0 copies them
         rank_state = {"optimizer": self.opt.state_dict(), "sampler": self.sampler.state_dict(done)}
         if self.engram is not None:
             rank_state["engram"] = self.engram.state_dict()
@@ -773,13 +818,15 @@ class Trainer:
             else:
                 skips = 0
                 window["n"] += 1
-                for k in ("loss", "ce", "kd", "kd_kl", "indexer"):
+                for k in ("loss", "ce", "kd", "kd_kl", "kd_cover", "indexer"):
                     if k in stats:
                         window["sums"][k] = window["sums"].get(k, 0.0) + stats[k]
             window["tokens"] += stats["tokens"]
             if cuda and self.first_step_of_shape:
                 self._log_memory(mem_before, stats)
                 self.first_step_of_shape = False
+                if not self.paths_logged:
+                    self._log_fast_paths()
             if done % cfg.log_interval == 0 or done == st.steps:
                 self._log_window(done, stats, window)
             if cfg.eval_interval and self.eval_windows is not None and (done % cfg.eval_interval == 0 or done == st.steps):
@@ -795,6 +842,16 @@ class Trainer:
                 break
         self.ckpt.wait()
         self._barrier()
+
+    def _log_fast_paths(self):
+        """Which implementation the first step used for the layers with a fast and a fallback path (a kernel that cannot
+        build or run switches itself off with a warning, so the counts are the proof): CSA / HCA Triton kernels against
+        the PyTorch reference, KDA's fused CUDA chunk kernels against the hand-written path, the loss kernel."""
+        from .. import compressed_kernels, kda_manual
+        self.paths_logged = True
+        self.log(f"fast paths used: CSA/HCA {dict(compressed_kernels.PATHS)} (calls this far, forward + recompute), "
+                 f"KDA {dict(kda_manual.PATHS)} (traced calls), kernels {kernels.active()}, Engram offload "
+                 f"{'host store' if self.engram is not None else 'off'}, CUDA graphs {'on' if self.graphs is not None else 'off'}")
 
     def _log_memory(self, before, stats):
         """The memory of the first step at a new (depth, length) on this GPU (rank 0 logs; the ranks are similar)."""
@@ -822,7 +879,8 @@ class Trainer:
         peak = torch.cuda.max_memory_allocated() / 2 ** 30 if rt.device.type == "cuda" else 0.0
         parts = f"loss {means.get('loss', float('nan')):.4f} | ce {means.get('ce', float('nan')):.4f}"
         if "kd" in means:
-            parts += f" | kd {means['kd']:.4f} (kl {means['kd_kl']:.4f}, alpha {stats['alpha']:.3f})"
+            parts += (f" | kd {means['kd']:.4f} (kl {means['kd_kl']:.4f}, alpha {stats['alpha']:.3f}, "
+                      f"scored {means['kd_cover']:.2f})")
         if "indexer" in means:
             parts += f" | idx {means['indexer']:.4f}"
         shape = f"{stats['blocks']}x{stats['seq_len']}" + (f" drop {window['dropped'] / steps:.1f}" if window["dropped"] else "")

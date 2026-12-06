@@ -347,6 +347,56 @@ def test_kd_targets_and_loss():
     assert {"ce", "kd", "kd_kl", "loss"} <= set(parts)
 
 
+def test_kd_rows_without_teacher_keep_their_next_token_loss():
+    """request(fraction) sends a rotating subset of rows and returns the rest with valid False; forward_loss then
+    trains those positions on the plain NLL at every alpha (also at alpha 1), exactly as the model's own
+    _distill_loss does, and the plain loss when no position was scored."""
+    model, _ = tiny()
+    ids = np.random.default_rng(1).integers(3, 300, (4, 16))
+    stub = distill.StubClient(k=4, vocab_size=300)
+    got = [distill.unpack(distill.request(stub, ids, 0.5, step).result())[3].any(1) for step in range(3)]
+    assert [g.tolist() for g in got] == [[1, 1, 0, 0], [0, 0, 1, 1], [1, 1, 0, 0]]
+    labels = torch.from_numpy(ids)
+    kd = distill.unpack(distill.request(stub, ids, 0.5, 0).result())
+    t = distill.targets_for(kd, slice(0, 4), labels, "cpu")
+    table = model.model.embed.adaptive
+    for alpha in (0.5, 1.0):
+        model.zero_grad()
+        loss, parts = train.forward_loss(model, labels, labels, None, alpha, t)
+        loss.backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        model.zero_grad()
+        hidden = model.model(input_ids=labels).last_hidden_state
+        kd_dict = {"ids": torch.from_numpy(kd[0]), "logp": torch.from_numpy(kd[1]), "logp_rest": torch.from_numpy(kd[2]),
+                   "valid": torch.from_numpy(kd[3])}
+        ref = model._distill_loss(hidden, labels, table, kd_dict, alpha)
+        ref.backward()
+        mine = loss.item() - model.config.indexer_loss_weight * parts.get("indexer", torch.zeros(())).item()
+        assert abs(mine - ref.item()) < 1e-5 * max(1.0, abs(ref.item())), (alpha, mine, ref.item())
+        assert grads["model.embed.adaptive.tok.0.weight"].abs().sum() > 0
+        assert parts["kd_cover"].item() == pytest.approx(0.5)
+    none = distill.targets_for(distill.unpack(distill._no_targets(4, 16, 4)), slice(0, 4), labels, "cpu")
+    plain, _ = train.forward_loss(model, labels, labels, None, 0.0)
+    unscored, _ = train.forward_loss(model, labels, labels, None, 1.0, none)
+    assert abs(plain.item() - unscored.item()) < 1e-6
+
+
+def test_embedding_init_only_on_a_fresh_model(monkeypatch, tmp_path):
+    """build_model starts the adaptive tables from Qwen (embed_init) after the vocabulary order is set, and only for a
+    fresh model: a resumed or init_from model brings its own tables."""
+    order = np.random.default_rng(0).permutation(synthetic.TINY_VOCAB)
+    np.save(tmp_path / "order.npy", order)
+    seen = []
+    import budgie2.embed_init as ei
+    monkeypatch.setattr(ei, "init_adaptive_from_qwen",
+                        lambda model, source=None: seen.append((source, bool(model.model.embed.adaptive.rank_of.ne(torch.arange(300)).any())))
+                        or {"scale": 1.0, "clusters": [{"rows_set": 1, "rows_kept_random": 0, "energy_kept": 1.0}]})
+    cfg = _cfg(tmp_path, vocab_order=str(tmp_path / "order.npy"), embed_init="Qwen/Qwen3.5-2B")
+    train.build_model(cfg, 1, torch.device("cpu"), fresh=True)
+    train.build_model(cfg, 1, torch.device("cpu"), fresh=False)
+    assert seen == [("Qwen/Qwen3.5-2B", True)]
+
+
 # ---------------------------------------------------------------------------------------------------- whole runs
 def _run(data_dir, out, **kw):
     ov = synthetic.tiny_overrides(data_dir, out, **kw)

@@ -246,6 +246,7 @@ class CompressedAttention(nn.Module):
         if self._fused(qh, view, past):
             out, kl, n = self._attend_fused(qh, iq, iw, view)
         else:
+            compressed_kernels.PATHS["reference"] = compressed_kernels.PATHS.get("reference", 0) + 1
             out, kl, n = self._attend(qh, iq, iw, view, torch.arange(past, past + T, device=q.device))
         if cos.shape[-1]:
             out = RotaryEmbedding.unapply_partial(out, cos, sin)

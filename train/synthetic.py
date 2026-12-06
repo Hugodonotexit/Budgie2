@@ -85,7 +85,7 @@ def write_shards(root, categories, vocab=TINY_VOCAB, bos=TINY_BOS, seed=0, mean_
 def tiny_overrides(data_dir, output_dir, steps=3, seq_len=64, tokens_per_step=None, mix=None, **extra):
     """BUDGIE2_TRAIN_OVERRIDES-style fields for a CPU run of the tiny model on write_shards() data (stage "smoke")."""
     out = {
-        "data_dir": data_dir, "output_dir": output_dir, "model_config": TINY_MODEL, "vocab_order": "",
+        "data_dir": data_dir, "output_dir": output_dir, "model_config": TINY_MODEL, "vocab_order": "", "embed_init": "",
         "stage.phases": [[steps, seq_len]], "stage.tokens_per_step": tokens_per_step or 4 * seq_len,
         "stage.mix": mix or [[0.0, {"web": 1.0}]], "stage.lr": [[0, 3e-3]], "stage.csa_dense_steps": 0,
         "micro_tokens": 2 * seq_len, "eval_interval": 0, "eval_windows": 8, "eval_seq_len": seq_len,

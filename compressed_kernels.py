@@ -56,6 +56,7 @@ ENABLED = os.environ.get("BUDGIE2_CSA_KERNEL", "1") == "1"
 INDEX_BUDGET = int(os.environ.get("BUDGIE2_CSA_INDEX_BUDGET", 1 << 28))
 LOG2E = 1.4426950408889634
 _STATUS = {}                               # device -> None (works) or the error message
+PATHS = {}                                 # calls per path ("kernel" here, "reference" counted by compressed.py): the trainer logs it
 
 
 def _pow2(n, lo=16):
@@ -601,6 +602,7 @@ def attend(q, iq, iw, E, IK, tok, sinks, m, window, scale, top_k, dense, index_s
     """compressed._attend for a whole sequence from position 0, through the kernels. q [B, T, H, D] rotated; iq, iw,
     IK the indexer's (None for HCA); E [B, T // m, D], tok [B, T, D] rotated. Returns (out [B, T, H, D], KL sum or
     None, queries counted)."""
+    PATHS["kernel"] = PATHS.get("kernel", 0) + 1
     N = E.shape[1]
     indexed = iq is not None
     out_dtype = q.dtype

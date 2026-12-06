@@ -67,6 +67,14 @@ STAGES = {
         },
         "fim_spm_rate": 0.5,
     },
+    # A trial stage over one converted fineweb_edu shard (20M tokens): for trying a launch end to end on a scratch tree
+    # (docs/training.md, "Smoke run"); it reads no more than a shard holds.
+    "smoke": {
+        "block": 4096,
+        "seq_lens": [(0.0, 1024)],
+        "points": [(0.0, {"fineweb_edu": 1.0}), (0.02, {"fineweb_edu": 1.0})],
+        "fim_spm_rate": 0.5,
+    },
 }
 
 # Budgie 1's eval set (budgie_mix/eval_set.sources.json) is re-cut from these categories' held-out tails, so they are

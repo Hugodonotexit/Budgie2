@@ -54,6 +54,11 @@ class KDConfig:
     client: str = "budgie2.kd.teacher_server"   # module with make_client(cfg), TeacherPool or TeacherClient; "stub" = tests
     addresses: tuple = ()
     top_k: int = 64                 # the stub's k (a real teacher server decides its own)
+    row_fraction: float = 1.0       # the share of each batch's rows sent to the teachers (kd.teacher_server.kd_row_fraction:
+                                    # teacher tokens/s over the trainer's); the other rows train on CE alone. 1 = all
+    cache_dir: str | None = None    # an offline teacher cache (kd/cache.py) read before asking the teachers
+    cache_fallback: str | None = None   # "live" (default: uncached rows go to the teachers) or "none"
+    live_fraction: float = 1.0      # share of uncached rows sent to the live teachers
 
 
 @dataclass
@@ -244,6 +249,9 @@ class TrainConfig:
     model_config: dict = field(default_factory=dict)      # Budgie2Config fields of the FULL model (default architecture);
                                                           # the growth table builds shallower versions of it
     vocab_order: str = str(ROOT / "tokenizer" / "vocab_order.npy")   # set on a new model (model.set_vocab_order)
+    embed_init: str = "Qwen/Qwen3.5-2B"  # a fresh model's adaptive embedding tables start from this Qwen model's token
+                                         # embeddings (embed_init.py, after the vocabulary order; never on resume or
+                                         # init_from). "" = random init
     tokenizer_dir: str = str(ROOT / "tokenizer")          # copied into every checkpoint
 
     seed: int = 1234                     # model init, identical on every rank (a growth at step s uses seed + s)
