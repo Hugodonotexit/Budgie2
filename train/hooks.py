@@ -3,11 +3,11 @@
 HOST ACTIVATION OFFLOAD (depth_settings "offload": a fraction of the layers that are NOT recomputed). The tensors those
 layers save for backward go to pinned host memory during the forward and come back in backward
 (torch.autograd.graph.save_on_cpu), which trades PCIe traffic for GPU memory where recomputing would cost more. If
-TrainConfig.activation_offload_module names an importable module (the kdagpu component's overlapped offload), its
+TrainConfig.activation_offload_module names an importable module (an overlapped offload; none is shipped: offload was measured slower than recompute, docs/gpu-validation.md), its
 install(model, layers) is used instead; it must return an object with remove().
 
 CUDA GRAPHS (TrainConfig.cuda_graphs). Budgie 2's per-layer launch overhead is large on a V100 (many small kernels in
-the KDA and CSA paths); a CUDA-graph capture of the step removes it. That capture is the kdagpu component's
+the KDA and CSA paths); a CUDA-graph capture of the step removes it. That capture is cuda_graph.py's
 (TrainConfig.cuda_graph_module, default budgie2.cuda_graph): when it is importable, the trainer calls
 module.install(model, rows=..., seq_len=...) every time the micro-batch shape changes (start, growth, length change)
 and module.remove(model) before a growth replaces the model; when it is not, the switch logs once and does nothing.

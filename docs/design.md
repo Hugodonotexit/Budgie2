@@ -85,12 +85,12 @@ In rough order of need:
    (30-40 min). The stage-1 pool is 10 B tokens while the trainer's stage 1 reads 2.8 B (22,000 steps): reconcile
    `data/stages.py` with `train/train_config.py` (the pool is read in order, so the first 28% is a valid, evenly mixed
    prefix, but the demand it reserves from the sources is 3.6x too big).
-2. **KDA / kernel GPU validation and speed (the `kdagpu` branch, not merged).** CUDA-graph capture of the layer stack,
-   host activation offload (removes the ~28% recompute cost) and GPU validation fixes of the fused KDA kernels. The
-   trainer already calls `cuda_graph_module.install(model, rows=, seq_len=)` / `.remove(model)` and
-   `activation_offload_module.install(model, layers)`; the branch's modules have different names and entry points
-   (`cuda_graph.capture_body`, `offload.ActivationOffload`), so a thin adapter is needed when it merges. Without them stage 1
-   runs at the speeds in training.md (about 8-9 days for the 22,000-step schedule).
+2. **Speed.** Merged and measured ([gpu-validation.md](gpu-validation.md)): the fused KDA kernels (fused gate used by
+   every KDA layer), CUDA-graph capture of the layer stack (`cuda_graphs`, off by default: 1.8x for a one-row micro-batch
+   but no recompute, so below the planned step), and selective recompute with the micro-batch planned per shape
+   (`train/recompute.py`: stage 1 runs at 8.5k / 4.9k / 3.15k tokens/s at 4 x 1,024 / 7 x 2,048 / 10 x 4,096, about 7.4 days
+   for the 22,000-step schedule). Host activation offload was measured slower than recompute and dropped. What is left is
+   the layers themselves (KDA, CSA, HCA kernels) and CPU-bound launch overhead at small micro-batches.
 3. **Teacher servers and the stop rule.** The 3060 on this machine serves Qwen3.5-0.8B-4B; Qwen4-35B-A3B needs an sm70
    llama.cpp build on `second`. The stop rule needs the teacher's held-out CE (`teacher_server.py ce --ids eval_set.npy`,
    then `stage.kd.teacher_ce`): the pool client has no `teacher_ce` of its own. Measure the real trainer / teacher

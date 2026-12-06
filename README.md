@@ -15,8 +15,8 @@ pipeline; no weights or data.
 > Triton kernels for CSA / HCA ([docs/csa-kernels.md](docs/csa-kernels.md)), the Engram host-memory store
 > ([docs/engram-offload.md](docs/engram-offload.md)), the Qwen embedding init ([docs/embedding-init.md](docs/embedding-init.md))
 > and Budgie 1's pretrained vision tower ([docs/vision.md](docs/vision.md)). Nothing has been trained beyond smoke runs;
-> the full corpus has not been retokenized yet. Open: GPU validation of the KDA kernels at scale and CUDA-graph / activation-offload
-> speedups (the `kdagpu` work, not merged), long-context and image stages in the trainer, decoding speed
+> the full corpus has not been retokenized yet. Stage 1 runs at 8.5k / 4.9k / 3.15k tokens/s on three V100s ([docs/gpu-validation.md](docs/gpu-validation.md)). Open: faster
+> layer kernels, long-context and image stages in the trainer, decoding speed
 > ([docs/design.md](docs/design.md#open-work)). Budgie 1 is discontinued (2026-12-06); Budgie 2 takes over its hardware.
 
 ## The model
@@ -288,7 +288,7 @@ report), `tests/test_tokenizer.py` (the trimmed tokenizer against Qwen's, round 
 | `tools/count_params.py` | parameter, cache and FLOP report |
 | `tools/build_tokenizer.py`, `tools/vocab_order.py` | build `tokenizer/` from Qwen3.5's tokenizer; rank the vocabulary by frequency on a sample of Budgie 1's corpus |
 | `tokenizer/`, `config.json`, `generation_config.json` | tokenizer, chat template, distillation maps and frequency order; default architecture; generation settings |
-| `docs/` | [architecture](docs/architecture.md), [design notes and open work](docs/design.md), [tokenizer](docs/tokenizer.md), [embedding init](docs/embedding-init.md), [training](docs/training.md), [data](docs/data.md), [distillation](docs/distillation.md), [CSA / HCA kernels](docs/csa-kernels.md), [Engram offload](docs/engram-offload.md), [vision](docs/vision.md); `structure.svg` (drawn from `config.json` by `make_structure_diagram.py`) and `vision.svg` (by `make_vision_diagram.py`) |
+| `docs/` | [architecture](docs/architecture.md), [design notes and open work](docs/design.md), [tokenizer](docs/tokenizer.md), [embedding init](docs/embedding-init.md), [GPU validation](docs/gpu-validation.md), [training](docs/training.md), [data](docs/data.md), [distillation](docs/distillation.md), [CSA / HCA kernels](docs/csa-kernels.md), [Engram offload](docs/engram-offload.md), [vision](docs/vision.md); `structure.svg` (drawn from `config.json` by `make_structure_diagram.py`) and `vision.svg` (by `make_vision_diagram.py`) |
 | `CHANGELOG.md` | what changed from Budgie 1 |
 
 ## Licence

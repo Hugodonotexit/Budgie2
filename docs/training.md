@@ -20,7 +20,8 @@ It resumes from the newest checkpoint in its output directory (default `/home/hu
 | `distill.py` | the KD client interface (teacher pool / stub), KD loss, alpha schedule |
 | `ema.py`, `average.py` | weight EMA in host memory; averaged checkpoints |
 | `checkpointing.py` | async checkpoints, keep last N, exact resume |
-| `hooks.py` | switch points: host activation offload, CUDA graphs (kdagpu component) |
+| `recompute.py` | which layer kinds to recompute in backward and the micro-batch, from the GPU's memory |
+| `hooks.py` | switch points: CUDA graphs (`cuda_graph.py`), host activation offload (dropped: slower than recompute) |
 | `gpu_smoke.py`, `synthetic.py` | GPU checks on synthetic shards; the tiny model of the tests |
 
 Environment switches: `BUDGIE2_STAGE`, `BUDGIE2_OUTPUT_DIR`, `BUDGIE2_DATA_DIR`, `BUDGIE2_COMPILE` (1/0),
@@ -63,16 +64,37 @@ for the EMA weights.
 * **ZeRO-1.** Each rank keeps the optimizer state of a third of the parameters (greedy balance of the estimated step
   cost) and steps only those, then broadcasts them. Muon momentum is fp16 with one fp32 scale per tensor (one buffer per
   matrix), AdamW moments fp32: ~0.8 GiB per rank at 4 blocks, ~1.7 GiB at 10.
-* **Activation checkpointing, per (depth, length)** (`DEPTH_SETTINGS`): every layer's activations are large (measured
+* **Activation checkpointing, per (depth, length)** (`recompute = "auto"`: `train/recompute.py`; `"manual"`: `DEPTH_SETTINGS`): every layer's activations are large (measured
   with tools/profile_layers.py at width 1280: KDA 174 KiB per token, SWA 92, HCA 137-141, CSA 176-286, MQA 88; 1.46-1.57
   MiB per token per block), so recomputing is cheaper than shrinking the micro-batch: see the table.
 * Engram tables can live in host memory (`engram_offload` in the model config: `engram_offload.HostEngramStore`; the
   trainer builds it for the model, calls prefetch before a step's forwards, adds its gradient norm to the global one and
   steps it after the dense step, `place()` leaves the fp32 tables on the host, the Adam state goes into each rank's
   checkpoint file and the tables into model.safetensors, after a `synchronize()`).
-* Host activation offload (`"offload"` in a DEPTH_SETTINGS entry: a fraction of the layers not recomputed) and CUDA
-  graphs (`cuda_graphs`) are switch points for the kdagpu component (hooks.py); the offload falls back to torch's
-  save_on_cpu.
+* **Selective recompute and the micro-batch are planned** (`train/recompute.py`, `TrainConfig.recompute = "auto"`, the
+  default): for each (blocks, length) the trainer estimates the peak of every (micro-batch, set of layer kinds to
+  recompute) from the actual weight / gradient / optimizer bytes and per-kind constants, and picks the one with the least
+  modelled time per token under `memory_budget_gib` (GPU total - 1.1 GiB); it logs the choice and the estimated peak at the
+  first step of each shape. Measured on the 3 V100s (real model, 6 steps, no KD, Triton CSA / HCA kernels, KDA fast paths):
+
+  | blocks x length | tokens / step | micro-batch, recomputed | peak GiB | s/step | tokens/s |
+  |---|---|---|---|---|---|
+  | 4 x 1,024 | 49,152 | 16 rows, all (auto) | 11.8 | 5.75 | 8.5k |
+  | 4 x 1,024 | 49,152 | 4 rows, KDA SWA SWD MQA | 9.6 | 5.75 | 8.5k |
+  | 4 x 1,024 | 49,152 | 2 rows, KDA only | 9.1 | 8.5-11.4 | 4.3-5.8k |
+  | 4 x 1,024 | 49,152 | 1 row, nothing | 10.3 | 11.3 | 4.3k |
+  | 4 x 1,024 | 49,152 | 1 row, nothing, CUDA graphs | 7.1 | 6.4 | 7.7k |
+  | 7 x 2,048 | 147,456 | 4 rows, all (auto) | 12.5 | 29.8 | 4.9k |
+  | 10 x 4,096 | 147,456 | 1 row, all (auto) | 13.3 | 46.6 | 3.15k |
+  | 10 x 4,096, Engram tables in host RAM | 147,456 | 1 row, all | 13.0 | 49-59 (CPU shared) | 2.4-3.0k |
+
+  The micro-batch size matters far more than the recompute set: below ~4 rows of 1,024 tokens a step is launch-bound, so
+  recomputing everything at the largest micro-batch that fits is as fast as recomputing a part at 4 rows (8.5k tokens/s
+  either way) and much faster than not recomputing at one row. CUDA graphs (`cuda_graphs: true`) remove most of the launch
+  overhead of a one-row micro-batch (1.8x), but a captured stack cannot be combined with recompute (the capture is its own
+  memory plan), so it ends below the 8.5k of the planned eager step; it also falls back to eager for micro-batches with
+  document masking. Host activation offload was slower than recomputing at every setting measured (577-1,858 ms against 666
+  for recompute-all at 4 blocks x 1,024, one row) and is not used (`docs/gpu-validation.md`).
 
 ### Measured on the three V100s (2026-12-06)
 
@@ -117,9 +139,12 @@ What the table says:
   measured on 3. The all-reduce is 0.1-0.4 s and the optimizer 0.5-0.7 s of every step (Muon's Newton-Schulz on a third
   of the matrices per rank); neither is where the time goes. Faster layers (the csa / kdagpu components), CUDA graphs
   and host activation offload (which removes the recompute, -28%) are the levers, through the switch points of hooks.py.
-* The first steps of a fresh run skip a few steps on fp16 overflow while the loss scale falls from 1,024 (real text:
-  one in the first 60; random tokens, whose first-token loss is 20 nats in the adaptive softmax's tail clusters, skip the
-  first 4-5): that is the scaler doing its job, and 20 consecutive skips abort the run.
+* The loss scale starts at 64 (`scaler_init`; was 1,024): with the Qwen-initialised embedding the global gradient norm
+  is ~150 at 4 blocks (the largest entries thousands) and ~6,500 at 10 blocks, so scales of 256 and 512 overflowed fp16
+  gradients in 2 of the first 5 steps at 4 blocks and in all of the first 5 at 10 blocks x 4,096. At 64 the 4- and 7-block
+  runs skip no step; a fresh 10-block model still halves to 16 in its first steps. That is the scaler doing its job (a
+  skipped step is not applied but its forward loss is logged), and 20 consecutive skips abort the run. After growth the
+  scaler keeps its state.
 * Checkpoint of the 4-block model (real size): save pauses training 1.0 s and finishes writing in 3.3 s, a resume loads in
   17 s and continues from step 4 (LR as scheduled, loss 11.01 / 10.92 at steps 5 / 6 against 10.98-11.00 / 10.90-10.92 in
   uninterrupted runs: fp16 summation order differs between runs; bit-exact resume is what the tiny GPU test and the CPU tests check).
@@ -243,11 +268,11 @@ interface without a teacher (tests, dry runs).
 
 | phase | steps | blocks (params) | row length | tokens per step | s/step | tokens | wall time |
 |---|---|---|---|---|---|---|---|
-| A | 0 - 1,000 | 4 (0.99B) | 1,024 | 49,152 | 5.9 | 0.05B | 1.6 h |
-| A | 1,000 - 8,000 | 4 | 1,024 | 98,304 | 11.7 | 0.69B | 22.8 h |
-| B | 8,000 - 14,000 | 7 (1.59B) | 2,048 | 147,456 | 32 | 0.88B | 53 h |
-| C | 14,000 - 22,000 | 10 (2.23B) | 4,096 | 147,456 | 59 | 1.18B | 131 h |
-| | 22,000 | | | | | **2.80B** | **~8.7 days** |
+| A | 0 - 1,000 | 4 (0.99B) | 1,024 | 49,152 | 5.75 | 0.05B | 1.6 h |
+| A | 1,000 - 8,000 | 4 | 1,024 | 98,304 | 11.5 | 0.69B | 22.4 h |
+| B | 8,000 - 14,000 | 7 (1.59B) | 2,048 | 147,456 | 29.8 | 0.88B | 50 h |
+| C | 14,000 - 22,000 | 10 (2.23B) | 4,096 | 147,456 | 46.6 | 1.18B | 104 h |
+| | 22,000 | | | | | **2.80B** | **~7.4 days** |
 
 (evaluation, checkpoints and the first step of each shape add a few percent). Reasoning:
 

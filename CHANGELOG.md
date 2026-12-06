@@ -9,9 +9,13 @@
   LR points, KD block), weight EMA in host memory, async checkpoints with exact resume, evaluation, SIGTERM-safe stop;
   `train/gpu_smoke.py`; [docs/training.md](docs/training.md). Wired to the other components: the Qwen embedding init at
   step 0 of a fresh run (rank 0 computes, the ranks take a broadcast copy), the KD teacher pool (`kd.teacher_server`), the
-  Engram host store, the data component's block pools, a log of which CSA / KDA kernels a run actually used, and hook
-  points for CUDA graphs and host activation offload (`cuda_graphs`, `activation_offload_module`, a DEPTH_SETTINGS `offload`
-  fraction: inactive until the kdagpu work is merged).
+  Engram host store, the data component's block pools, a log of which CSA / KDA kernels a run actually used, CUDA-graph
+  capture of the layer stack (`cuda_graphs`, off by default), and a planner (`train/recompute.py`) that picks the layer
+  kinds recomputed in backward and the micro-batch per (depth, length) from the GPU's memory. Fixed: the loss scale starts
+  at 64 (1,024 overflowed), a skipped step logs its real loss.
+- `docs/gpu-validation.md`: KDA GPU validation fixes (RoPE backward with batch-expanded tables, fp64 on GPU, state-scan
+  shapes), `cuda_graph.py` (CUDA-graph capture), `offload.py` (host activation offload: measured slower than recompute,
+  not used), validation and benchmark tools.
 - `data/` (retokenization): Budgie 1's lossless corpus is detokenized and retokenized document by document into uint32
   Budgie 2 ids (loss masks through character offsets, chats re-rendered in Qwen3.5's template, FIM with Qwen's
   sentinels), verified against the originals; the stage table, read-once block pools and the reader the trainer uses;
