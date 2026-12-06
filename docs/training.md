@@ -41,7 +41,9 @@ blocks a growth freeze holds.
 
 Loss of a micro-batch: `(1 - alpha) * CE + alpha * KD + indexer_loss_weight * CSA indexer KL`. CE is the adaptive
 softmax's (Liger's fused kernel on a GPU), KD the forward cross-entropy to the teacher's top-k + rest distribution
-(the KD component's `head.kd_loss` when present, else distill.py's chunked fallback), alpha 0 when distillation is off.
+(`head.kd_loss`, else distill.py's chunked fallback), alpha 0 when distillation is off. Positions the teacher did not
+score (rows outside `stage.kd.row_fraction`, a dead teacher pool, Budgie-only ids) keep their plain next-token loss at
+every alpha, as in the model's own `_distill_loss`: N CE_all - alpha K CE_kd + alpha K KD over N for K scored positions of N.
 
 Logs: `train.log` (`step | loss | ce | kd (kl, alpha) | idx | lr | gnorm | scale | skipped | <blocks>x<len> drop |
 tok/s | s/step (fwd+bwd, all-reduce, optimizer) | peak GiB`), a memory breakdown at the first step of every new
@@ -64,9 +66,10 @@ for the EMA weights.
 * **Activation checkpointing, per (depth, length)** (`DEPTH_SETTINGS`): every layer's activations are large (measured
   with tools/profile_layers.py at width 1280: KDA 174 KiB per token, SWA 92, HCA 137-141, CSA 176-286, MQA 88; 1.46-1.57
   MiB per token per block), so recomputing is cheaper than shrinking the micro-batch: see the table.
-* Engram tables can live in host memory (`engram_offload` in the model config, the engram component's
-  HostEngramStore; the trainer calls prefetch / grad_norm_sq / step around the step and keeps the store's state in the
-  checkpoints).
+* Engram tables can live in host memory (`engram_offload` in the model config: `engram_offload.HostEngramStore`; the
+  trainer builds it for the model, calls prefetch before a step's forwards, adds its gradient norm to the global one and
+  steps it after the dense step, `place()` leaves the fp32 tables on the host, the Adam state goes into each rank's
+  checkpoint file and the tables into model.safetensors, after a `synchronize()`).
 * Host activation offload (`"offload"` in a DEPTH_SETTINGS entry: a fraction of the layers not recomputed) and CUDA
   graphs (`cuda_graphs`) are switch points for the kdagpu component (hooks.py); the offload falls back to torch's
   save_on_cpu.
@@ -225,8 +228,10 @@ short decay at its end.
 ### Distillation (distill.py, the KD component's kd/)
 
 `stage.kd`: `enabled`, `alpha_points` (stage 1: 1 -> 0 linearly by step 10,000), `stop_on_teacher_ce` with
-`teacher_ce` (or the client's `teacher_ce(windows)`), `stop_patience`, `client` (default `budgie2.kd.teacher_server`:
-its `TeacherPool(addresses)` splits each request over the teacher servers by speed), `addresses`. The trainer asks a
+`teacher_ce` (or the teacher CE measured through the pool on the eval windows: `distill.teacher_ce`), `stop_patience`, `client` (default `budgie2.kd.teacher_server`:
+its `TeacherPool(addresses)` splits each request over the teacher servers by speed), `addresses`, `row_fraction` (share of
+each batch's rows sent to the teachers: `kd_row_fraction`, teacher tokens/s over the trainer's), `cache_dir` / `cache_fallback` /
+`live_fraction` (an offline cache, kd/cache.py). The shared secret is `BUDGIE2_KD_AUTHKEY`. The trainer asks a
 step ahead from its prefetch thread with the rows exactly as the student sees them (so it works across growth and
 length changes: the teacher sees token ids only). Once the student's eval CE reaches the teacher's, distillation stops
 for good (alpha 0, the teachers are no longer asked; the decision is saved in checkpoints). `client: "stub"` runs the

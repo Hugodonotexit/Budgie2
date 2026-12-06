@@ -4,6 +4,28 @@
 
 ### Added
 
+- `train/` (trainer): Muon + AdamW on fp16 weights with stochastic rounding, ZeRO-1, one gradient all-reduce per step,
+  stage table (length phases, batch ramp, depth growth by stacking with function-preserving `stack_zero`, stochastic depth,
+  LR points, KD block), weight EMA in host memory, async checkpoints with exact resume, evaluation, SIGTERM-safe stop;
+  `train/gpu_smoke.py`; [docs/training.md](docs/training.md). Wired to the other components: the Qwen embedding init at
+  step 0 of a fresh run (rank 0 computes, the ranks take a broadcast copy), the KD teacher pool (`kd.teacher_server`), the
+  Engram host store, the data component's block pools, a log of which CSA / KDA kernels a run actually used, and hook
+  points for CUDA graphs and host activation offload (`cuda_graphs`, `activation_offload_module`, a DEPTH_SETTINGS `offload`
+  fraction: inactive until the kdagpu work is merged).
+- `data/` (retokenization): Budgie 1's lossless corpus is detokenized and retokenized document by document into uint32
+  Budgie 2 ids (loss masks through character offsets, chats re-rendered in Qwen3.5's template, FIM with Qwen's
+  sentinels), verified against the originals; the stage table, read-once block pools and the reader the trainer uses;
+  `run_retokenize.sh`; [docs/data.md](docs/data.md). A `smoke` stage over one converted shard for end-to-end trials.
+- `kd/` (distillation): Qwen3.5 / Qwen4 teacher servers (HF or llama.cpp), a pool client that splits rows by speed and
+  survives dropouts, the student's top-k + rest forward-KL loss (`AdaptiveSoftmaxHead.kd_loss`, `forward(kd_targets=,
+  kd_alpha=)`), an offline top-32 teacher cache, alpha schedule and stop rule; [docs/distillation.md](docs/distillation.md).
+  Positions the teacher did not score keep their next-token loss at every alpha.
+- `compressed_kernels.py`: Triton kernels for CSA / HCA (top-k indexer, sparse attention forward + backward, indexer KL),
+  on by default on CUDA (`BUDGIE2_CSA_KERNEL=0` for the reference); [docs/csa-kernels.md](docs/csa-kernels.md).
+- `engram_offload.py`: `engram_offload=True` keeps the Engram tables and their Adam state in host RAM (sparse Adam on the
+  CPU, rows prefetched one step ahead): 1.65 GiB -> ~0.45 GiB of GPU memory per card; [docs/engram-offload.md](docs/engram-offload.md).
+- Budgie 1's MAE-pretrained vision tower is reused (`tools/convert_mae_tower.py`, `add_vision(tower_weights=)`; the
+  projector is new); the processor resizes bicubic as the MAE run did; [docs/vision.md](docs/vision.md).
 - `embed_init.py`: the adaptive embedding tables (and so the tied head) start from Qwen3.5-2B's token embeddings: a
   sqrt-frequency-weighted uncentered PCA 2048 -> 1280, each tail cluster's best rank-w subspace as its projection,
   scaled to the random init's RMS; `tools/init_embeddings.py` (cache + report), `tools/embed_init_ab.py` (CPU A/B),

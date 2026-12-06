@@ -39,6 +39,7 @@ and backward); if that fails the module warns once and compressed.py keeps its r
 """
 
 import os
+import threading
 import warnings
 
 import torch
@@ -566,13 +567,36 @@ def available(device):
     key = str(device)
     if key not in _STATUS:
         try:
-            _self_test(device)
+            _isolated(_self_test, device)
             _STATUS[key] = None
         except Exception as e:      # compile errors, unsupported GPU, out of resources
             _STATUS[key] = f"{type(e).__name__}: {e}"
             warnings.warn(f"budgie2: CSA / HCA Triton kernels unusable on {key} ({_STATUS[key]}); "
                           "using the PyTorch reference (compressed.py)")
     return _STATUS[key] is None
+
+
+def _isolated(fn, device):
+    """fn(device) in a thread of its own. The first call of available() happens inside the model's first forward, which
+    under activation checkpointing runs in torch.utils.checkpoint's saved-tensor hooks (thread-local state): the
+    self-test's own backward would trip them (_StopRecomputationError), the kernels would be declared unusable in the
+    original forward, and the recompute would then take another path ("a different number of tensors was saved"). A
+    new thread has no such state."""
+    box = []
+
+    def run():
+        try:
+            if device.index is not None:
+                torch.cuda.set_device(device)
+            fn(device)
+        except BaseException as e:
+            box.append(e)
+
+    t = threading.Thread(target=run, name="csa-kernel-self-test")
+    t.start()
+    t.join()
+    if box:
+        raise box[0]
 
 
 @torch.enable_grad()

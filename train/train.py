@@ -148,11 +148,13 @@ def place(model, cfg, device):
     return model
 
 
-def build_model(cfg, blocks, device, fresh=True, log=None):
+def build_model(cfg, blocks, device, fresh=True, log=None, embed=True):
     """The `blocks`-block model (growth.model_kwargs), initialised in fp32 on the CPU from cfg.seed (identical on every
     rank, whatever the device), then placed on `device`. When `fresh` (a checkpoint brings its own rank_of and tables):
     the vocabulary order of cfg.vocab_order is set, and then, if cfg.embed_init names a Qwen model, the adaptive
-    embedding tables and projections start from its token embeddings (embed_init.init_adaptive_from_qwen)."""
+    embedding tables and projections start from its token embeddings (embed_init.init_adaptive_from_qwen) unless
+    `embed` is False (the trainer runs it on rank 0 only and broadcasts the result: the PCA and SVDs are not bitwise
+    reproducible across processes, and the ranks must hold identical weights)."""
     mcfg = Budgie2Config(**growth.model_kwargs(base_model_kwargs(cfg), blocks))
     torch.manual_seed(cfg.seed)
     model = Budgie2ForCausalLM(mcfg)
@@ -161,9 +163,14 @@ def build_model(cfg, blocks, device, fresh=True, log=None):
         if len(order) != mcfg.vocab_size:
             raise ValueError(f"{cfg.vocab_order} orders {len(order)} tokens, the model has {mcfg.vocab_size}")
         model.model.embed.set_vocab_order(order)
-        if cfg.embed_init:
+        if cfg.embed_init and embed:
             from ..embed_init import init_adaptive_from_qwen
-            info = init_adaptive_from_qwen(model, source=cfg.embed_init)
+            threads = torch.get_num_threads()
+            torch.set_num_threads(max(threads, min(16, os.cpu_count() or 1)))      # torchrun sets 1: the PCA is a big SVD
+            try:
+                info = init_adaptive_from_qwen(model, source=cfg.embed_init)
+            finally:
+                torch.set_num_threads(threads)
             if log is not None:
                 kept = [f"{c['rows_set']}/{c['rows_set'] + c['rows_kept_random']}" for c in info["clusters"]]
                 log(f"embedding init from {cfg.embed_init}: scale {info['scale']:.3f}, rows set per cluster {kept}, "
@@ -333,6 +340,10 @@ class Trainer:
                                  f"config has {self.full_blocks}")
         if rt.device.type == "cuda" and cfg.kernels:
             kernels.configure(**{k: True for k in cfg.kernels})
+        if rt.device.type == "cuda":                 # compile + self-test the CSA / HCA kernels now, not inside step 0's forward
+            from .. import compressed_kernels
+            self.log(f"CSA / HCA Triton kernels {'usable' if compressed_kernels.available(rt.device) else 'NOT usable: reference path'}"
+                     f" on {rt.device}")
 
         # --- weights: resume > init_from > fresh -------------------------------------------------------------
         resume_dir = checkpointing.latest(cfg.output_dir) if cfg.resume else None
@@ -341,11 +352,10 @@ class Trainer:
         blocks = (checkpointing.saved_blocks(src) if src else st.blocks_at(0, self.full_blocks))
         t0 = time.time()
         embed = src is None and bool(cfg.embed_init and cfg.vocab_order)
-        if embed and rt.rank != 0:        # rank 0 first: it fills embed_init's cache (Qwen's tensor, the PCA), the rest read it
-            self._barrier()
-        model = build_model(cfg, blocks, rt.device, fresh=src is None, log=self.log)
-        if embed and rt.rank == 0:
-            self._barrier()
+        model = build_model(cfg, blocks, rt.device, fresh=src is None, log=self.log, embed=rt.rank == 0)
+        if embed and rt.distributed:      # rank 0 initialised the adaptive tables from Qwen: every rank takes its copy
+            for p in model.model.embed.adaptive.parameters():
+                dist.broadcast(p.data, src=0)
         if src:
             checkpointing.load_weights(model, src)
         self.log(f"model: {sum(p.numel() for p in model.parameters()) / 1e9:.4f}B parameters, {blocks} blocks "
@@ -620,18 +630,17 @@ class Trainer:
         path = cfg.eval_set
         if not os.path.exists(path):
             path = os.path.join(cfg.output_dir, "eval_set.npy")
-            if not os.path.exists(path):
-                if self.rt.rank == 0:
-                    arr, names = data.holdout_windows(cfg.data_dir, self.sampler.names or self.sampler.pool_names,
-                                                      cfg.eval_windows,
-                                                      cfg.eval_seq_len, cfg.holdout_fraction, cfg.data_seed)
-                    np.save(path + ".tmp.npy", arr)
-                    os.replace(path + ".tmp.npy", path)
-                    with open(os.path.splitext(path)[0] + ".sources.json", "w") as f:
-                        json.dump(names, f)
-                    self.log(f"eval: no {cfg.eval_set}; drew {len(arr)} windows of {cfg.eval_seq_len} from the "
-                             f"held-out tails of {names} into {path}")
-                self._barrier()
+            if self.rt.rank == 0 and not os.path.exists(path):
+                arr, names = data.holdout_windows(cfg.data_dir, self.sampler.names or self.sampler.pool_names,
+                                                  cfg.eval_windows,
+                                                  cfg.eval_seq_len, cfg.holdout_fraction, cfg.data_seed)
+                np.save(path + ".tmp.npy", arr)
+                os.replace(path + ".tmp.npy", path)
+                with open(os.path.splitext(path)[0] + ".sources.json", "w") as f:
+                    json.dump(names, f)
+                self.log(f"eval: no {cfg.eval_set}; drew {len(arr)} windows of {cfg.eval_seq_len} from the "
+                         f"held-out tails of {names} into {path}")
+            self._barrier()          # every rank, whether or not the file existed when it looked (rank 0 may write it meanwhile)
         return data.load_eval_windows(path, cfg.eval_windows, cfg.eval_seq_len)
 
     # ------------------------------------------------------------------ data
@@ -733,8 +742,8 @@ class Trainer:
             return
         if self.kd_state["teacher_ce"] is None:
             value = torch.tensor([float("nan")], dtype=torch.float64, device=self.rt.device)
-            if self.rt.rank == 0 and hasattr(self.kd_client, "teacher_ce"):
-                value[0] = self.kd_client.teacher_ce(self.eval_windows.numpy())
+            if self.rt.rank == 0:
+                value[0] = distill.teacher_ce(self.kd_client, self.eval_windows.numpy())
             if self.rt.distributed:
                 dist.broadcast(value, src=0)
             if math.isnan(value.item()):

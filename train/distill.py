@@ -155,6 +155,23 @@ class _Done:
         return self.value
 
 
+def teacher_ce(client, windows, batch=4):
+    """The teacher's mean next-token loss (nats) on eval windows [N, L] (numpy int64) for the stop rule: the client's own
+    teacher_ce(windows) if it has one, else the mean of `target_logp` (the log-probability of the actual next token,
+    which the KD component's teachers return) over the positions that are valid, asked through the pool like a
+    training batch. NaN when the client returns no target_logp."""
+    if hasattr(client, "teacher_ce"):
+        return float(client.teacher_ce(windows))
+    total, count = 0.0, 0
+    for r in range(0, len(windows), batch):
+        out = request(client, windows[r:r + batch]).result()
+        if not isinstance(out, dict) or "target_logp" not in out:
+            return float("nan")
+        t = np.asarray(out["target_logp"])[np.asarray(out["valid"], bool)].astype(np.float64)
+        total, count = total - float(t.sum()), count + t.size
+    return total / count if count else float("nan")
+
+
 def unpack(result):
     """A client's result (tuple or dict) -> (topk_ids, topk_logp, logp_rest, valid) as numpy arrays."""
     if isinstance(result, dict):

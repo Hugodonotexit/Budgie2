@@ -67,22 +67,41 @@ shared pairs; the fp16 KDA state's drift above; CSA and HCA equal a per-query fl
 
 ## Open work
 
+Done since the first draft (2026-12-06): the trainer ([training.md](training.md)), the retokenization pipeline and stage
+pools ([data.md](data.md)), distillation ([distillation.md](distillation.md)), Triton kernels for CSA / HCA
+([csa-kernels.md](csa-kernels.md)), the Engram host store ([engram-offload.md](engram-offload.md)), the Qwen embedding
+init ([embedding-init.md](embedding-init.md)) and the reuse of Budgie 1's vision tower ([vision.md](vision.md)). A smoke
+run of all of them together has trained on the three V100s (training.md, "Smoke run").
+
+Decisions taken while building them: tokenizer = Qwen3.5's, trimmed; KD = forward KL on the teacher's top-k + rest, alpha
+1 -> 0, from a pool of Qwen3.5 teachers (0.8B-4B on the 3060 / laptop cards, Qwen4-35B-A3B through llama.cpp on a V100),
+rows the teachers cannot keep up with train on CE alone; memory scheme = fp16 weights with stochastic rounding (no
+master copy), ZeRO-1 optimizer shards, recompute-all activation checkpointing at the largest micro-batch that fits,
+Engram tables in host RAM; stage 1 grows 4 -> 7 -> 10 blocks (`stack_zero`) while the window goes 1,024 -> 2,048 -> 4,096.
+
 In rough order of need:
 
-1. **Trainer integration.** hsa-transformers' `train.py` imports Budgie 1; Budgie 2 needs its own data / optimizer
-   wiring (parameter groups for the new names: KDA gates, pool biases, indexer, Engram tables).
-2. **Data.** Budgie 1's corpus retokenized with the new tokenizer (ids become uint32), and stage pools rebuilt over it.
-3. **Distillation.** Soft-label KD (forward KL, T = 1) from a pool of Qwen teachers early in stage 1, alpha ramping
-   1 -> 0, stopping when the student's held-out CE reaches the teacher's: teacher servers, client, and the top-k + rest
-   loss through the adaptive softmax.
-4. **A GPU path for CSA / HCA.** The PyTorch reference scores every entry and masks, O(T^2 / m) per layer; long-context
-   training needs a gathered top-k attention (or FlexAttention with a selection block mask) and a fused lightning
-   indexer.
-5. **GPU validation.** The fast KDA path is on by default but has only been checked by CPU emulation: run
-   `fused/kda/test_fused.py`, `tests/test_kernels.py`, `tests/test_state_scan.py` and the decode kernel on a GPU at
-   Budgie 2's shapes (24 heads), then memory and speed of a real step, once a card is free.
-6. **Indexer warm-up schedule.** `csa_dense=True` exists; when to switch it off is a training decision.
-7. **Decoding speed.** The KDA state update is one fused Triton kernel (`kda_decode.py`, untimed); the rest is eager,
-   and Budgie 1's CUDA-graph decoder would need porting to the new cache.
-8. **Padded batches** in CSA / HCA (block alignment per row), long-sequence training mode (activation offload, chunked
-   layers), the vision tower's integration with the new trunk.
+1. **Retokenize the corpus.** `./run_retokenize.sh` (2.5-4 h, ~0.55 TB) has not been run; the stage-1 pool needs its first tier
+   (30-40 min). The stage-1 pool is 10 B tokens while the trainer's stage 1 reads 2.8 B (22,000 steps): reconcile
+   `data/stages.py` with `train/train_config.py` (the pool is read in order, so the first 28% is a valid, evenly mixed
+   prefix, but the demand it reserves from the sources is 3.6x too big).
+2. **KDA / kernel GPU validation and speed (the `kdagpu` branch, not merged).** CUDA-graph capture of the layer stack,
+   host activation offload (removes the ~28% recompute cost) and GPU validation fixes of the fused KDA kernels. The
+   trainer already calls `cuda_graph_module.install(model, rows=, seq_len=)` / `.remove(model)` and
+   `activation_offload_module.install(model, layers)`; the branch's modules have different names and entry points
+   (`cuda_graph.capture_body`, `offload.ActivationOffload`), so a thin adapter is needed when it merges. Without them stage 1
+   runs at the speeds in training.md (about 8-9 days for the 22,000-step schedule).
+3. **Teacher servers and the stop rule.** The 3060 on this machine serves Qwen3.5-0.8B-4B; Qwen4-35B-A3B needs an sm70
+   llama.cpp build on `second`. The stop rule needs the teacher's held-out CE (`teacher_server.py ce --ids eval_set.npy`,
+   then `stage.kd.teacher_ce`): the pool client has no `teacher_ce` of its own. Measure the real trainer / teacher
+   speeds to set `stage.kd.row_fraction`.
+4. **Later stages in the trainer.** Only stage 1 and `smoke` are in the stage table: long context (YaRN, 16k-512k with
+   context parallelism or per-layer checkpointing), image stages (tower + projector groups, `add_vision(tower_weights=)`),
+   SFT / DPO, and the matching data stages.
+5. **Indexer warm-up schedule.** `csa_dense_steps` (1,000 in stage 1) is a guess; check the indexer loss at its end.
+6. **Decoding speed.** The KDA state update is one fused Triton kernel (`kda_decode.py`, untimed); the rest is eager, and
+   Budgie 1's CUDA-graph decoder would need porting to the new cache. CSA / HCA cached decoding and chunked prefill with a
+   past still use the O(T * T / m) reference.
+7. **Padded batches** in CSA / HCA (block alignment per row), 512k training memory for CSA / HCA (above ~128k one layer's
+   surroundings dominate, not the kernel), images above 4,096 tokens (the tower never saw them; YaRN on its global
+   layers is untested).

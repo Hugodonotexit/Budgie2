@@ -279,3 +279,19 @@ def test_long_sequence_smoke(kind, T):
     assert all(torch.isfinite(p.grad).all() for p in mod.parameters() if p.grad is not None)
     peak = (torch.cuda.max_memory_allocated() - base) / 2**30
     assert peak < (6 if T <= 32768 else 12), peak
+
+
+def test_first_availability_check_inside_a_checkpointed_forward():
+    """available() is first called inside the model's first forward, which under activation checkpointing runs in
+    torch.utils.checkpoint's saved-tensor hooks: the self-test must not trip them (it used to be declared a failure
+    there, and the recompute then took the kernels while the original forward took the reference: CheckpointError)."""
+    from torch.utils.checkpoint import checkpoint
+    ck._STATUS.pop(str(torch.device(DEV)), None)
+    x = torch.randn(4, 4, device=DEV, requires_grad=True)
+
+    def fn(v):
+        assert ck.available(torch.device(DEV)), ck._STATUS
+        return v * 2
+
+    checkpoint(fn, x, use_reentrant=False).sum().backward()
+    assert ck._STATUS[str(torch.device(DEV))] is None

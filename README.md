@@ -5,15 +5,19 @@ attention chosen for a small decoding cache at long context: sliding-window atte
 sparse** and **heavily compressed** attention, and a multi-query layer that reaches the whole 512k context. It keeps Budgie 1's depthwise causal
 convolutions, deep FFN, QK-norm, attention sinks, fp32 residual stream and adaptive softmax, and replaces Budgie 1's
 input n-grams with an **Engram**-style gated n-gram memory read at three depths. This repository holds the model code,
-tokenizer (Qwen3.5's, trimmed to English) and chat template in Hugging Face format: no weights, training code or data.
+tokenizer (Qwen3.5's, trimmed to English) and chat template in Hugging Face format, the data conversion, the trainer and the distillation
+pipeline; no weights or data.
 
-> Status (2026-12-06): new repository, forked from Budgie 1 (`hsa-transformers/budgie` at `ea574c7`). The model code
-> and CPU tests work, and the tokenizer is final: Qwen3.5's, trimmed to English, so a Qwen3.5 teacher can be distilled
-> into Budgie 2 with soft labels ([docs/tokenizer.md](docs/tokenizer.md)). Nothing has been trained yet; the trainer,
-> the retokenized data and the distillation pipeline are being built. The compressed layers run a
-> plain PyTorch reference implementation (no fused GPU kernel), and decoding is eager apart from a fused KDA state
-> update (Budgie 1's CUDA-graph decoder is not ported). The GPU paths (fp16 KDA kernels, the decode kernel) are on by
-> default but not yet run on a GPU with Budgie 2's shapes. Budgie 1 is discontinued (2026-12-06); Budgie 2 takes over its hardware.
+> Status (2026-12-06): new repository, forked from Budgie 1 (`hsa-transformers/budgie` at `ea574c7`). Everything
+> needed to start stage 1 is written and has run on the three V100s (see "Training" below): the model, the trimmed
+> Qwen3.5 tokenizer, the retokenization of Budgie 1's corpus ([docs/data.md](docs/data.md)), the trainer
+> ([docs/training.md](docs/training.md)), distillation from Qwen3.5 teachers ([docs/distillation.md](docs/distillation.md)),
+> Triton kernels for CSA / HCA ([docs/csa-kernels.md](docs/csa-kernels.md)), the Engram host-memory store
+> ([docs/engram-offload.md](docs/engram-offload.md)), the Qwen embedding init ([docs/embedding-init.md](docs/embedding-init.md))
+> and Budgie 1's pretrained vision tower ([docs/vision.md](docs/vision.md)). Nothing has been trained beyond smoke runs;
+> the full corpus has not been retokenized yet. Open: GPU validation of the KDA kernels at scale and CUDA-graph / activation-offload
+> speedups (the `kdagpu` work, not merged), long-context and image stages in the trainer, decoding speed
+> ([docs/design.md](docs/design.md#open-work)). Budgie 1 is discontinued (2026-12-06); Budgie 2 takes over its hardware.
 
 ## The model
 
@@ -88,7 +92,7 @@ tensor-core matmuls, a Triton state scan (`BUDGIE2_BRANCH_*=0` each turns one of
 Liger kernels the architecture has no use for (SwiGLU / GeGLU, LayerNorm, modulated RMSNorm, multi-token attention, softmax,
 sparsemax, mHC, the int2 x int8 matmul) are not used. `tests/test_kernels.py` (needs a CUDA GPU) compares the Liger and
 xformers kernels with the PyTorch path on the model's own code, forward and backward; the tower's FlexAttention path is
-tested in `tests/test_vision_flex.py`. The compressed attention layers (CSA / HCA) have no fused kernel yet.
+tested in `tests/test_vision_flex.py`. The compressed attention layers (CSA / HCA) have Triton kernels (`compressed_kernels.py`, on by default on CUDA, `BUDGIE2_CSA_KERNEL=0` for the reference; [docs/csa-kernels.md](docs/csa-kernels.md)).
 
 ## Use
 
@@ -143,17 +147,19 @@ and `tool` messages; see [docs/tokenizer.md](docs/tokenizer.md). No checkpoint h
 
 ### Images
 
-Image input is off by default (`vision_config=None`: no extra modules or keys). `model.add_vision()` gives a text
-checkpoint Budgie's own vision transformer and a projector, both new and **trained from scratch** (no pretrained
-encoder), leaving every text weight as it is. The tower is built from Budgie's parts (RMSNorm, QK-norm, the deep FFN)
-with 2-D rotary positions, so any resolution and aspect ratio works. Most tower layers attend within 16 × 16-patch
-windows; every 4th is global, with compressed + selected attention (NSA-style, `sparse.py`) for large images, so a full screenshot costs ~30× less tower attention than full attention would. A conv stem
-replaces the patch embedding, and Q, K/V and the FFN of every tower layer read a 3 × 3 depthwise conv (the text
-model's convs, made 2-D), which helps a tower trained from scratch learn locality. As in Qwen3-VL / Qwen3.5, one token covers
-32 × 32 px and each image keeps its aspect ratio, between `min_image_tokens` and `max_image_tokens` tokens (64 and
-8,192 since 2026-11-13, 4,096 before; per call with `proc(..., max_image_tokens=...)`). A 1920 × 1080 screenshot stays
-at full resolution (34 rows × 60 = 2,040 tokens), and so does a 3840 × 2160 one (68 × 120 = 8,160). For images larger
-than the tower was trained on, the tower's `rope_extension` (YaRN or linear, as the text model's) stretches the 2-D
+Image input is off by default (`vision_config=None`: no extra modules or keys). `model.add_vision(tower_weights=...)` gives a
+text checkpoint Budgie's own vision transformer and a projector, leaving every text weight as it is. The tower starts
+from **Budgie 1's MAE-pretrained tower** (step 433,594; the same network, converted by `tools/convert_mae_tower.py` into
+`/home/hugo/Budgie2-assets/vision_tower_mae.safetensors`, outside git; [docs/vision.md](docs/vision.md)); without a weights file it is a
+new tower. The projector (it maps into width 1280) is always new. The tower is built from Budgie's parts (RMSNorm,
+QK-norm, the deep FFN) with 2-D rotary positions, so any resolution and aspect ratio works. Most tower layers attend
+within 16 × 16-patch windows; every 4th is global, with compressed + selected attention (NSA-style, `sparse.py`) for large
+images, so a full screenshot costs ~30× less tower attention than full attention would. A conv stem replaces the patch
+embedding, and Q, K/V and the FFN of every tower layer read a 3 × 3 depthwise conv (the text model's convs, made 2-D). As in Qwen3-VL /
+Qwen3.5, one token covers 32 × 32 px and each image keeps its aspect ratio, between `min_image_tokens` and
+`max_image_tokens` tokens (64 and 8,192; per call with `proc(..., max_image_tokens=...)`). A 1920 × 1080 screenshot stays
+at full resolution (34 rows × 60 = 2,040 tokens), and so does a 3840 × 2160 one (68 × 120 = 8,160); the tower never saw
+images above 4,096 tokens. For images larger than the tower was trained on, the tower's `rope_extension` (YaRN or linear, as the text model's) stretches the 2-D
 rotary positions of its global layers. In the text an image is `<|vision_start|>`, then each row of `<|image_pad|>` tokens
 followed by `<|image_row|>`, then `<|vision_end|>`; the row tokens tell the model the grid's width. The `<|image_pad|>` embeddings
 are replaced with the projected image features, and nothing in the span is ever predicted.
@@ -161,7 +167,7 @@ are replaced with the projected image features, and nothing in the span is ever 
 ```python
 from budgie2 import Budgie2Processor
 
-model.add_vision()                                   # once, on a text model; saved with the checkpoint after that
+model.add_vision(tower_weights="/home/hugo/Budgie2-assets/vision_tower_mae.safetensors")   # once, on a text model; saved with the checkpoint after that
 proc = Budgie2Processor(tok, model.config)
 msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Where is the Save button?"}]}]
 text = proc.apply_chat_template(msgs, add_generation_prompt=True)          # <|vision_start|><|image_pad|><|vision_end|> per image
@@ -178,8 +184,41 @@ are zeroed before the stem, so nothing of a dropped patch reaches a kept one. It
 `dense_max_patches` patches (compressed + selected attention needs the full grid). Consecutive images with the same
 number of patches go through the global layers as one batched attention call.
 
-The vision tower is unchanged from Budgie 1 (it plugs in at the embeddings only); no Budgie 2 checkpoint has been
-trained with images.
+The vision tower is Budgie 1's (it plugs in at the embeddings only); no Budgie 2 checkpoint has been trained with images, so
+the projector is untrained.
+
+## Data, training and distillation
+
+Budgie 2's corpus is Budgie 1's lossless tokenized corpus, detokenized and retokenized ([docs/data.md](docs/data.md)):
+
+```bash
+./run_retokenize.sh                              # nohup, resumable: stage 1's files first (~30-40 min), then a read-once pool, then the rest (2.5-4 h, ~0.55 TB)
+python data/retokenize.py --trees text --categories babylm --out /tmp/x --workers 8     # a trial on one category
+python data/pools.py --stage 1                   # stage 1's block pool (run_retokenize.sh does it)
+```
+
+Training runs one stage of the stage table (`train/train_config.py`) on the three V100s, with the trainer's own loop
+(no DDP wrapper), plain Muon + AdamW on fp16 weights, depth growth 4 -> 7 -> 10 blocks, and an optional distillation
+term ([docs/training.md](docs/training.md)):
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3
+torchrun --nproc_per_node=3 train/train.py                       # stage 1 (BUDGIE2_STAGE), resumes from its output dir by itself
+```
+
+Distillation ([docs/distillation.md](docs/distillation.md)): start a teacher server per teacher (`kd/serve_teacher.sh
+qwen35-4b-main`, or `python kd/teacher_server.py serve --model Qwen/Qwen3.5-0.8B`), with one shared secret, then enable the
+KD block of the stage:
+
+```bash
+export BUDGIE2_KD_AUTHKEY=<secret>               # on the servers and on the trainer
+BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["127.0.0.1:7341"], "stage.kd.row_fraction": 0.5}' \
+    torchrun --nproc_per_node=3 train/train.py
+```
+
+A fresh run starts its adaptive embedding from Qwen3.5-2B's token embeddings (`embed_init`), grows `stack_zero`, and
+logs which CSA / KDA kernels it really used after its first step (`fast paths used: ...`). `docs/training.md` has the
+smoke-run recipe (convert one shard, build the `smoke` pool, run 30 steps with growth, KD and a resume).
 
 ## Architecture in short
 
@@ -200,14 +239,14 @@ trained with images.
   `sum_h w_h relu(q_h . k)`; ties go to the more recent entry.
 * **Engram** (`engram.py`): orders 2-4, 8 hash heads, tables of 491,520 x 64 per order (94 M); per token the 24 rows
   are one 1,536-dim memory vector, read before layers 0, 20 and 60 as `h += sigmoid(norm(h) . norm(W_k m) / sqrt(d)) W_v m`.
-* **Input / output**: frequency-sorted adaptive embedding (clusters at 20k / 48k / 96k, each half as wide), tied
+* **Input / output**: frequency-sorted adaptive embedding (clusters at ranks 12,288 / 24,576 / 53,248, each half as wide), tied
   adaptive softmax with soft-capped logits.
 * **Positions**: RoPE theta 500,000, angles in fp64; `rope_extension` (YaRN or linear) on the long-range kinds only.
 
 ## Tests
 
 ```bash
-CUDA_VISIBLE_DEVICES="" pytest tests      # CPU only, about 2 minutes
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 pytest tests      # CPU only, 3-5 minutes
 ```
 
 `tests/test_model.py`: a tiny model with every layer kind: log-probabilities, causality, every parameter receives a
@@ -221,8 +260,9 @@ state (round trip; 7.5e-4 relative RMS output error after 64k decoded tokens), t
 emulation, and the Triton decode kernel through Triton's CPU interpreter. `tests/test_documents.py`: packed
 documents give the outputs and gradients of each document alone. Also the vision tests, `tests/test_branch_manual.py`
 (KDA's hand-written backward), `tests/test_repo.py` (config.json, tokenizer, chat template against Qwen3.5's, the size
-report), `tests/test_tokenizer.py` (the trimmed tokenizer against Qwen's, round trips, the distillation maps), and
-GPU-only tests (`test_kernels.py`, `test_state_scan.py`) that are skipped without a GPU.
+report), `tests/test_tokenizer.py` (the trimmed tokenizer against Qwen's, round trips, the distillation maps), `tests/test_train.py`,
+`test_data.py`, `test_kd*.py`, `test_engram_offload.py`, `test_embed_init.py`, and GPU-only tests (`test_kernels.py`,
+`test_state_scan.py`, `test_compressed_kernels.py`, `test_kd_gpu.py`) that are skipped without a GPU.
 
 ## Repository layout
 
@@ -241,10 +281,14 @@ GPU-only tests (`test_kernels.py`, `test_state_scan.py`) that are skipped withou
 | `kernels.py` | optional fused kernels and their self-checks |
 | `vocab_map.py` | id maps between this tokenizer and Qwen3.5's, mapping a Qwen teacher's distribution onto Budgie's vocabulary (distillation) |
 | `embed_init.py`, `tools/init_embeddings.py`, `tools/embed_init_ab.py` | start the adaptive embedding tables (and the tied head) from Qwen3.5-2B's token embeddings by PCA ([docs/embedding-init.md](docs/embedding-init.md)) |
+| `compressed_kernels.py`, `engram_offload.py` | Triton kernels for CSA / HCA; the host-memory Engram store ([csa-kernels](docs/csa-kernels.md), [engram-offload](docs/engram-offload.md)) |
+| `train/` | the trainer: stage table, optimizer (Muon + AdamW), growth, data reading, KD hook, EMA, checkpoints ([training](docs/training.md)) |
+| `data/`, `run_retokenize.sh` | Budgie 1 -> Budgie 2 retokenization, verification, stage pools and reader ([data](docs/data.md)) |
+| `kd/` | distillation: teacher servers and pool client, offline cache, schedule ([distillation](docs/distillation.md)) |
 | `tools/count_params.py` | parameter, cache and FLOP report |
 | `tools/build_tokenizer.py`, `tools/vocab_order.py` | build `tokenizer/` from Qwen3.5's tokenizer; rank the vocabulary by frequency on a sample of Budgie 1's corpus |
 | `tokenizer/`, `config.json`, `generation_config.json` | tokenizer, chat template, distillation maps and frequency order; default architecture; generation settings |
-| `docs/` | [architecture](docs/architecture.md), [design notes and open work](docs/design.md), [tokenizer](docs/tokenizer.md), [embedding init](docs/embedding-init.md); `structure.svg` (drawn from `config.json` by `make_structure_diagram.py`) and `vision.svg` (by `make_vision_diagram.py`) |
+| `docs/` | [architecture](docs/architecture.md), [design notes and open work](docs/design.md), [tokenizer](docs/tokenizer.md), [embedding init](docs/embedding-init.md), [training](docs/training.md), [data](docs/data.md), [distillation](docs/distillation.md), [CSA / HCA kernels](docs/csa-kernels.md), [Engram offload](docs/engram-offload.md), [vision](docs/vision.md); `structure.svg` (drawn from `config.json` by `make_structure_diagram.py`) and `vision.svg` (by `make_vision_diagram.py`) |
 | `CHANGELOG.md` | what changed from Budgie 1 |
 
 ## Licence

@@ -381,6 +381,20 @@ def test_kd_rows_without_teacher_keep_their_next_token_loss():
     assert abs(plain.item() - unscored.item()) < 1e-6
 
 
+def test_teacher_ce_from_a_pool_result():
+    """The stop rule's teacher CE for a client without teacher_ce(): the mean -target_logp over valid positions."""
+    class Pool:                                  # submit / result, like kd.teacher_server.TeacherPool
+        def submit(self, ids):
+            B, T = ids.shape
+            return {"target_logp": np.full((B, T), -2.0, np.float32), "valid": np.arange(T)[None].repeat(B, 0) < T - 1,
+                    "ids": np.zeros((B, T, 1)), "logp": np.zeros((B, T, 1)), "logp_rest": np.zeros((B, T))}
+
+        def result(self, ticket):
+            return ticket
+    assert distill.teacher_ce(Pool(), np.zeros((6, 8), np.int64), batch=4) == pytest.approx(2.0)
+    assert distill.teacher_ce(distill.StubClient(), np.zeros((2, 8), np.int64)) == pytest.approx(-np.log(0.7))
+
+
 def test_embedding_init_only_on_a_fresh_model(monkeypatch, tmp_path):
     """build_model starts the adaptive tables from Qwen (embed_init) after the vocabulary order is set, and only for a
     fresh model: a resumed or init_from model brings its own tables."""
@@ -394,6 +408,7 @@ def test_embedding_init_only_on_a_fresh_model(monkeypatch, tmp_path):
     cfg = _cfg(tmp_path, vocab_order=str(tmp_path / "order.npy"), embed_init="Qwen/Qwen3.5-2B")
     train.build_model(cfg, 1, torch.device("cpu"), fresh=True)
     train.build_model(cfg, 1, torch.device("cpu"), fresh=False)
+    train.build_model(cfg, 1, torch.device("cpu"), fresh=True, embed=False)      # ranks > 0: rank 0's tables are broadcast
     assert seen == [("Qwen/Qwen3.5-2B", True)]
 
 

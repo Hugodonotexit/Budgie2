@@ -131,9 +131,15 @@ queries and layers (`model.model.indexer_loss`). Its inputs and target are detac
 parameters (`idx_q`, `idx_w`, `idx_kv_proj`, `idx_pool_bias`), and the main loss never reaches them (selection is not
 differentiable). `Budgie2ForCausalLM` adds it times `indexer_loss_weight` (1.0).
 
-**Implementation.** A PyTorch reference: queries `QUERY_CHUNK` (256) at a time, scores against every entry with the
-non-selected ones masked, O(T^2 / m) per layer. Fine for development and short training; long-context training needs
-a gathered or fused kernel. Padded batches are refused.
+**Implementation.** Two paths with the same math. The PyTorch reference (`_attend`: queries `QUERY_CHUNK` (256) at a
+time, scores against every entry with the non-selected ones masked, O(T^2 / m) per layer) runs on the CPU, in cached
+decoding steps and in chunked prefill with a past. On CUDA, a whole sequence from position 0 (training, evaluation,
+fresh prefill, each packed document) runs the Triton kernels of `compressed_kernels.py` instead: a top-k indexer with
+the reference's tie rule, one sparse-attention kernel (selected entries + window + sink in one softmax) forward and
+backward, and the indexer KL from the selected entries' attention mass ([csa-kernels.md](csa-kernels.md)).
+`BUDGIE2_CSA_KERNEL=0` switches them off; a kernel that cannot compile warns once and the layer falls back to the
+reference (`compressed_kernels.PATHS` counts calls per path, and the trainer logs it after its first step). Padded
+batches are refused.
 
 ## Feed-forward
 
@@ -163,6 +169,9 @@ injection point has its own
     h += sigmoid(rmsnorm(h) . rmsnorm(W_k m) / sqrt(d)) * W_v m
 
 (W_k, W_v: 1,536 → 1,280). Tables 94.4M, projections 11.8M. History before the text (or the document) is the pad id.
+With `engram_offload` the tables are host-memory fp32 master weights that a `HostEngramStore` trains with a sparse (lazy) Adam
+on the CPU, prefetching the rows each batch reads one step ahead; the model's output is unchanged
+([engram-offload.md](engram-offload.md)).
 
 ## Positions
 
@@ -211,6 +220,7 @@ and ~42 MiB of fixed state.
 | `engram_orders`, `engram_heads` | (2, 3, 4), 8 | `()` turns Engram off |
 | `engram_buckets`, `engram_dim` | 491520, 64 | rows per order's table, row width |
 | `engram_layers` | (0, 20, 60) | injection points |
+| `engram_offload` | False | the Engram tables live in host RAM as fp32 master weights, only the rows a batch reads go to the GPU (`engram_offload.HostEngramStore`, [engram-offload.md](engram-offload.md)) |
 | `adaptive_cutoffs`, `adaptive_div`, `logit_softcap` | (12288, 24576, 53248), 2, 50 | |
 | `max_position_embeddings` | 524288 | the context (512k) |
 | `rope_theta`, `rope_extension` | 500000, None | YaRN x8 from 65,536 is the plan for reaching 512k |
