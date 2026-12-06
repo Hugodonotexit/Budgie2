@@ -27,6 +27,8 @@ TYPES = {   # windows shorter than the 192-token test sequences, so the windowed
     "KDA": {"mixer": "kda"},
     "SWA": {"mixer": "attention", "window": 32, "dilation": 4, "kv_heads": 2, "head_dim": 128, "rope_dims": 128,
             "extend": False, "conv": 4},
+    "SWD": {"mixer": "attention", "window": 16, "dilation": 4, "kv_heads": 1, "head_dim": 128, "rope_dims": 128,
+            "extend": False, "conv": 4},
     "CSA": {"mixer": "csa", "head_dim": 128, "compress": 4, "overlap": True, "top_k": 16, "window": 32,
             "index_heads": 2, "index_dim": 64, "rope_dims": 32, "extend": True, "conv": 4},
     "HCA": {"mixer": "hca", "head_dim": 128, "compress": 16, "overlap": False, "window": 32, "rope_dims": 32,
