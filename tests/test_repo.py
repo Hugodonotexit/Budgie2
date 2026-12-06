@@ -151,8 +151,8 @@ def test_tool_calls_use_qwens_xml_format(tok):
 
 def test_size_report_of_the_default_config():
     """tools/count_params.py on Budgie2Config(): 2.23B parameters (2.20B before the 140k-token Qwen3.5 vocabulary; the
-    adaptive embedding + head went from 36M to 68.5M), 1,780 cache bytes per token at long range, under 1 GiB of cache
-    for one 512k-token sequence."""
+    adaptive embedding + head went from 36M to 68.5M), 5,620 cache bytes per token at long range (MQA with 4 KV heads
+    since 2026-12-06; 1,780 with one), 2.7-2.9 GiB of cache for one 512k-token sequence."""
     import importlib.util
     import torch
     spec = importlib.util.spec_from_file_location("count_params", ROOT / "tools" / "count_params.py")
@@ -163,9 +163,9 @@ def test_size_report_of_the_default_config():
         model = cp.Budgie2ForCausalLM(cfg)
     total = sum(p.numel() for p in model.parameters())
     assert 2.225e9 < total < 2.24e9, total
-    assert round(cp.long_range_bytes(cfg)) == 1780      # MQA keeps (131,072 - 1) * 4 tokens: 4 short of 512k
+    assert round(cp.long_range_bytes(cfg)) == 5620      # MQA keeps (131,072 - 1) * 4 tokens: 4 short of 512k
     grow, fixed = cp.cache_bytes(cfg, 1 << 19)
-    assert 0.9 < (grow + fixed) / 2**30 < 1.0
+    assert 2.7 < (grow + fixed) / 2**30 < 2.9
 
 
 def test_structure_diagram_is_fresh(tmp_path):

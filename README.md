@@ -23,15 +23,16 @@ tokenizer (Qwen3.5's, trimmed to English) and chat template in Hugging Face form
 | Kind | Layers | What it is | Heads | Cache per sequence |
 |---|---|---|---|---|
 | KDA | 50 | Kimi Delta Attention: a delta-rule linear-attention state per head, decayed per key channel | 24 x 128 | fixed: state (fp16 + per-row scale) |
-| SWA | 20 | sliding window 1,024, undilated (every recent token exactly), full RoPE | 24 q / 12 KV x 64 | ring of 1,023 tokens |
+| SWA | 10 | sliding window 1,024, undilated (every recent token exactly), full RoPE | 24 q / 12 KV x 64 | ring of 1,023 tokens |
+| SWD | 10 | dilated sliding window: 256 keys at stride 4 (the same 1k reach, coarse), full RoPE | 24 q / 6 KV x 64 | ring of 1,020 tokens |
 | CSA | 10 | compressed sparse: 4 tokens pooled (over an overlapping 8) into one 128-dim K = V entry; a lightning indexer picks the top 512 entries per query; plus the last 128 tokens and a sink | 24 x 128 q, 1 shared entry | 1 entry + 1 index key per 4 tokens |
 | HCA | 10 | heavily compressed: 128 tokens pooled into one entry, every entry attended; plus the last 128 tokens and a sink | 24 x 128 q, 1 shared entry | 1 entry per 128 tokens |
-| MQA | 10 | window 131,072 at dilation 4 (reach 512k, the whole context), one KV head | 24 q / 1 KV x 64 | K + V per token |
+| MQA | 10 | window 131,072 at dilation 4 (reach 512k, the whole context), grouped-query | 24 q / 4 KV x 64 | K + V per token |
 
-Each block is `KDA, SWA, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA`, every layer followed by the deep FFN
+Each block is `KDA, SWD, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA`, every layer followed by the deep FFN
 (1280 → 1600 → 1600 → 1600 → 1280, a 1.25x expansion, ~2.8x a plain FFN's parameters). Blocks 2, 4, ... reuse the MQA
 K/V and the CSA entries + index keys of the block before. CSA, HCA and MQA put RoPE on part of each head only (32
-dims), and those are the dims `rope_extension` (YaRN) stretches; SWA's full RoPE is never stretched.
+dims), and those are the dims `rope_extension` (YaRN) stretches; SWA's and SWD's full RoPE is never stretched.
 
 ![Budgie 2 structure: the layer stack, one layer, and what each mixer kind reads](docs/structure.svg)
 
@@ -39,9 +40,9 @@ dims), and those are the dims `rope_extension` (YaRN) stretches; SWA's full RoPE
 
 | | |
 |---|---|
-| parameters | FFN 922 M, KDA 806 M, SWA 118 M, CSA 90 M, HCA 82 M, MQA 40 M, Engram 106 M, embedding + head 69 M: **2.23 B** |
-| decoding cache | **1,780 B per token** past the SWA windows (MQA 1,280, CSA 480, HCA 20) + ~42 MiB fixed: 0.15 GiB at 32k, 0.32 GiB at 128k, **0.97 GiB at 512k** (Budgie 1: 1.37 and 2.94 GiB at 32k and 128k) |
-| forward FLOPs / token | ~4.7 G at 4k, 5.6 G at 32k, 8.8 G at 128k, 13.5 G at 512k |
+| parameters | FFN 922 M, KDA 806 M, CSA 90 M, HCA 82 M, SWA 59 M, SWD 49 M, MQA 43 M, Engram 106 M, embedding + head 69 M: **2.23 B** |
+| decoding cache | **5,620 B per token** past the SWA windows (MQA 5,120, CSA 480, HCA 20) + ~42 MiB fixed: 0.26 GiB at 32k, 0.77 GiB at 128k, **2.83 GiB at 512k** (Budgie 1: 1.37 and 2.94 GiB at 32k and 128k) |
+| forward FLOPs / token | ~4.6 G at 4k, 5.6 G at 32k, 8.8 G at 128k, 13.5 G at 512k |
 
 ## Install
 

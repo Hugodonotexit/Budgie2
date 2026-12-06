@@ -1,22 +1,25 @@
 """Configuration for Budgie 2: a hybrid of Kimi Delta Attention (KDA) layers and four kinds of attention.
 
-A block is ten layers, `KDA, SWA, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA` by default, each followed by Budgie's deep
+A block is ten layers, `KDA, SWD, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA` by default, each followed by Budgie's deep
 FFN; the model is `num_blocks` (10) such blocks. Every layer kind is an entry of `mixer_types`:
 
     KDA  Kimi Delta Attention (kda.py): a linear-attention layer with a fixed-size state per head, decayed per key
          channel and written with the delta rule. No positions (the decay supplies recency), no KV cache.
     SWA  sliding-window attention (attention.py): window 1,024, undilated (every one of the last 1,024 tokens), full RoPE,
          grouped-query (24 query heads of 64, 12 KV heads).
+    SWD  dilated sliding-window attention (attention.py): window 256 at dilation 4 (the same 1k reach as SWA at a
+         quarter of the keys), full RoPE, 24 query heads of 64, 6 KV heads. The cheap, coarse local layer; SWA is
+         the exact one.
     CSA  compressed sparse attention (compressed.py, after DeepSeek-V4): every 4 tokens are pooled (over an
          overlapping 8-token span) into one 128-dim entry that is both key and value; a lightning indexer picks
          the top 512 entries for each query, which attends over them, the last 128 tokens and a sink.
     HCA  heavily compressed attention (compressed.py): 128 tokens pooled into one entry (no overlap), every entry
          attended densely, plus the last 128 tokens and a sink.
-    MQA  multi-query attention (attention.py): window 131,072 at dilation 4 (reach 512k, the whole context), one
-         64-dim KV head.
+    MQA  multi-query attention (attention.py): window 131,072 at dilation 4 (reach 512k, the whole context), 4 KV
+         heads of 64 (grouped-query: 6 query heads per KV head).
 
 The long-range kinds (CSA, HCA, MQA) put rotary positions on part of each head only (`rope_dims`, the last dims of
-the head) and are the ones config.rope_extension (YaRN) stretches; SWA uses full RoPE and is never stretched.
+the head) and are the ones config.rope_extension (YaRN) stretches; SWA and SWD use full RoPE and are never stretched.
 """
 
 from transformers import PretrainedConfig
@@ -35,14 +38,16 @@ DEFAULT_MIXER_TYPES = {
     "KDA": {"mixer": "kda"},
     "SWA": {"mixer": "attention", "window": 1024, "dilation": 1, "kv_heads": 12, "head_dim": 64, "rope_dims": 64,
             "extend": False, "conv": 4},
+    "SWD": {"mixer": "attention", "window": 256, "dilation": 4, "kv_heads": 6, "head_dim": 64, "rope_dims": 64,
+            "extend": False, "conv": 4},
     "CSA": {"mixer": "csa", "head_dim": 128, "compress": 4, "overlap": True, "top_k": 512, "window": 128,
             "index_heads": 8, "index_dim": 64, "rope_dims": 32, "extend": True, "conv": 4},
     "HCA": {"mixer": "hca", "head_dim": 128, "compress": 128, "overlap": False, "window": 128, "rope_dims": 32,
             "extend": True, "conv": 4},
-    "MQA": {"mixer": "attention", "window": 131072, "dilation": 4, "kv_heads": 1, "head_dim": 64, "rope_dims": 32,
+    "MQA": {"mixer": "attention", "window": 131072, "dilation": 4, "kv_heads": 4, "head_dim": 64, "rope_dims": 32,
             "extend": True, "conv": 4},
 }
-DEFAULT_PATTERN = ("KDA", "SWA", "KDA", "HCA", "KDA", "SWA", "KDA", "CSA", "KDA", "MQA")
+DEFAULT_PATTERN = ("KDA", "SWD", "KDA", "HCA", "KDA", "SWA", "KDA", "CSA", "KDA", "MQA")
 # Kinds whose K/V (or compressed entries + indexer keys) the 2nd, 4th, ... block reads from the block before it.
 SHARED_KINDS = ("MQA", "CSA")
 # One multiplier per n-gram hash head. The heads must differ in their multiplier, not just a seed:

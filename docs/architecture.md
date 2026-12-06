@@ -11,7 +11,7 @@ changing the defaults.
 
 ## Layout of the stack
 
-A block is `block_pattern = (KDA, SWA, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA)` and the model is `num_blocks` = 10
+A block is `block_pattern = (KDA, SWD, KDA, HCA, KDA, SWA, KDA, CSA, KDA, MQA)` and the model is `num_blocks` = 10
 blocks, 100 layers (`num_hidden_layers` is derived). Every layer is
 
     x += mixer(mixer_norm(x))
@@ -22,14 +22,15 @@ with RMSNorm and an fp32 residual stream (`fp32_residual`). The mixer is the kin
 | Kind | Mixer | Window / compression | Heads (q / kv x dim) | RoPE dims | YaRN | Conv |
 |---|---|---|---|---|---|---|
 | `KDA` | `kda` | state, no window | 24 x 128 (state 128 x 128) | none | - | 4 |
+| `SWD` | `attention` | window 256, dilation 4: reach 1,021 tokens, every 4th one | 24 / 6 x 64 | 64 (all) | no | 4 |
 | `SWA` | `attention` | window 1,024, dilation 1: every one of the last 1,024 tokens | 24 / 12 x 64 | 64 (all) | no | 4 |
 | `CSA` | `csa` | 4:1 with overlap, top 512 entries + 128 tokens | 24 x 128 / 1 shared entry of 128 | 32 | yes | 4 |
 | `HCA` | `hca` | 128:1, all entries + 128 tokens | 24 x 128 / 1 shared entry of 128 | 32 | yes | 4 |
-| `MQA` | `attention` | window 131,072, dilation 4: reach 512k (the context) | 24 / 1 x 64 | 32 | yes | 4 |
+| `MQA` | `attention` | window 131,072, dilation 4: reach 512k (the context) | 24 / 4 x 64 | 32 | yes | 4 |
 
 **KV sharing** (`kv_share`, reader → owner): blocks 2, 4, ..., 10 read the MQA K/V and the CSA entries + index keys of
 the block before them (layers 17 ← 7, 19 ← 9, 37 ← 27, ...). A reader has its own queries (and indexer queries and
-weights), sinks, output projection and FFN, but no K/V side and no cache. HCA and SWA are not shared.
+weights), sinks, output projection and FFN, but no K/V side and no cache. HCA, SWA and SWD are not shared.
 
 **Engram** injections sit in front of layers 0, 20 and 60 (`engram_layers`; 0 = on top of the embedding).
 
@@ -85,7 +86,7 @@ scale per (head, key row) chosen so the row's largest entry is 2^14, or `float32
 Over 65,536 decoded tokens with half-lives from 16 to 1M, fp16 storage gives 7.5e-4 relative RMS output error
 (`tests/test_kda.py`); it makes the 50 states 39 MiB instead of 79 MiB.
 
-## SWA and MQA
+## SWA, SWD and MQA
 
 `attention.py`, `Attention`. Q reads one depthwise causal conv of the normed input, K/V read another (owners only);
 QK-norm (`QKNorm`, per head over head_dim, one gain per channel); a learned sink logit per head (`sdpa.py`: an extra
@@ -175,14 +176,14 @@ id; KDA's state restarts there; RoPE positions restart at 0. Without a cache or 
 
 ## Cache
 
-`cache.py`, `Budgie2Cache`. Per layer, the conv states (Q / KDA input, FFN, K/V); SWA / MQA owners their last
+`cache.py`, `Budgie2Cache`. Per layer, the conv states (Q / KDA input, FFN, K/V); SWA / SWD / MQA owners their last
 `(window - 1) * dilation` K/V; CSA / HCA owners every entry (and index key), the last `window - 1` tokens and the
 per-token features of the unfinished block (plus the last complete one, for the overlap); KDA layers their state
 (`kda_state`). Plus the last 3 ids (Engram) and each sequence's position in its document (KDA). It cannot be cropped.
 Decoding is eager apart from the KDA state update (`kda_decode.py`); Budgie 1's CUDA-graph decoder was not ported.
 
-At 512k tokens (the context) one sequence needs 0.97 GiB: per token past the SWA windows MQA 1,280 B (5 owners x (64 + 64) x 2 B),
-CSA 480 B (5 owners x (128 + 64) x 2 B / 4), HCA 20 B (10 x 128 x 2 B / 128) = 1,780 B, plus the SWA rings (~63 MB)
+At 512k tokens (the context) one sequence needs 2.83 GiB: per token past the SWA windows MQA 5,120 B (5 owners x 4 KV heads x (64 + 64) x 2 B),
+CSA 480 B (5 owners x (128 + 64) x 2 B / 4), HCA 20 B (10 x 128 x 2 B / 128) = 5,620 B, plus the SWA / SWD rings (~47 MB)
 and ~42 MiB of fixed state.
 
 ## Configuration reference

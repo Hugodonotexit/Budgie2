@@ -22,14 +22,15 @@ lossless).
 | Decision | Chosen | Why / alternatives |
 |---|---|---|
 | Width, depth | 1280, 10 blocks x 10 layers | narrower and deeper than 1536 x 8 blocks at about the same size; 10 layers per block fit the 5:2:1:1:1 recipe |
-| Layer mix | 5 KDA : 2 SWA : 1 CSA : 1 HCA : 1 MQA per block | half the layers linear-time; one layer per long-range mechanism per block |
+| Layer mix | 5 KDA : 1 SWA : 1 SWD : 1 CSA : 1 HCA : 1 MQA per block | half the layers linear-time; one layer per long-range mechanism per block |
 | FFN | [1600] x 3 after every layer | the same 1.25x per hidden layer as Budgie 1; parameter-equivalent to a ~2.8x plain FFN, inside the usual 2.75-4x range |
 | KDA | 24 heads x 128, gate rank 64 | Budgie 1's KDA math; 128-dim heads and 128-token chunks are what the fused kernels need |
 | KDA half-lives | one grid over all 50 KDA layers, 16 tokens to 1M | as a main mixer (not a branch beside local attention) KDA needs short memory too; Budgie 1's branch started at 1k |
 | SWA | window 1,024, undilated, 12 KV heads, full RoPE | the exact local mechanism next to KDA. Was window 256 at dilation 4 (same 1k reach) until 2026-12-05: a query never saw the 3 tokens before it as separate keys, only blended by the K/V conv. Undilated costs the same cache (a decoder keeps every token in reach either way) and ~2% more FLOPs |
+| SWD (2026-12-06) | the block's first local layer: window 256 at dilation 4 (same 1k reach), 6 KV heads | one coarse, cheap local layer and one exact one (SWA, right before CSA / MQA) per block. Same ring cache as undilated (a decoder keeps every token in reach either way); a quarter of the attention keys and half the K/V projection of SWA. The dilated layer got the fewer KV heads because it sees coarse context anyway; exact local work (copying, syntax) needs SWA's full set |
 | Sparse + compressed | DeepSeek-V4's CSA (4:1, top 512) and HCA (128:1) | chosen over an NSA-style compressed + selected layer (Budgie 1's `sparse_global`) because V4's shared K = V entry and learned indexer cut both cache and selection cost |
-| Context | 512k (`max_position_embeddings` 524,288) | 2026-12-05: cut from 1M, which is rarely needed; the 1M design cost 1.84 GiB of cache per sequence, 512k costs 0.97 |
-| Long exact layer | MQA, window 131,072 at dilation 4 (reach 512k, the whole context), 1 KV head | replaced the MLA first proposed: 256 B per token, a quarter of an MLA latent's cache, and exact recall of single tokens at long range; the window was 262,144 (reach 1M) until the context was cut |
+| Context | 512k (`max_position_embeddings` 524,288) | 2026-12-05: cut from 1M, which is rarely needed; the 1M design cost 1.84 GiB of cache per sequence, 512k cost 0.97 (2.83 with MQA's 4 KV heads) |
+| Long exact layer | MQA, window 131,072 at dilation 4 (reach 512k, the whole context), 4 KV heads of 64 | replaced the MLA first proposed (exact recall of single tokens at long range); the window was 262,144 (reach 1M) until the context was cut. 1 KV head (256 B per token) until 2026-12-06: one 64-dim value per token, shared by all 24 query heads, was too thin for exact long-range recall. KV heads cost cache and a small K/V projection, not attention FLOPs (those follow the 24 query heads); an MQA checkpoint could also become GQA by copying its KV head |
 | Positions | partial RoPE (32 dims) on CSA / HCA / MQA, YaRN x8 from 64k to 512k on those only | NoPE long layers would make YaRN a no-op; SWA's full RoPE never needs stretching |
 | KV sharing | blocks 2, 4, ... read the MQA K/V and CSA entries of the block before | halves the long-range cache; Budgie 1's mechanism |
 | KDA arithmetic | fp16 matmul operands, fp32 log decay / solve / state / accumulators (on by default on GPU) | 16-bit decay factors round to 1 for long half-lives; the rest in fp16 costs ~5e-4 (CPU emulation) and runs on tensor cores |
@@ -53,9 +54,9 @@ Computed by `tools/count_params.py` (not measured on a GPU):
 
 | | Budgie 1 (stage 4 layout) | Budgie 2 |
 |---|---|---|
-| parameters | 0.97 B | 2.23 B (2.20 B with Budgie 1's 42k vocabulary) |
-| cache per token at long range | 8 KiB | 1.74 KiB (1,780 B) |
-| cache, one sequence, 32k / 128k / 512k | 1.37 / 2.94 / ~6 GiB (interpolated) | 0.15 / 0.32 / 0.97 GiB |
+| parameters | 0.97 B | 2.23 B (2.226 B; 2.20 B with Budgie 1's 42k vocabulary) |
+| cache per token at long range | 8 KiB | 5.49 KiB (5,620 B; 1,780 B with a 1-KV-head MQA) |
+| cache, one sequence, 32k / 128k / 512k | 1.37 / 2.94 / ~6 GiB (interpolated) | 0.26 / 0.77 / 2.83 GiB |
 | training FLOPs per token vs Budgie 1, 4k / 32k / 128k | 1 | ~2.6x / ~1.8x / ~1.2x (2.58x / 1.78x / 1.17x before SWA went undilated, which added ~2%) |
 
 At short context Budgie 2 costs ~2.6x per token, all of it the bigger model (FFN and KDA matmuls), not attention; the

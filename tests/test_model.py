@@ -223,7 +223,7 @@ def test_save_and_reload(tmp_path):
 def test_default_config():
     cfg = Budgie2Config()
     assert cfg.num_hidden_layers == 100 and cfg.hidden_size == 1280 and cfg.num_attention_heads == 24
-    assert cfg.block_pattern == ["KDA", "SWA", "KDA", "HCA", "KDA", "SWA", "KDA", "CSA", "KDA", "MQA"]
+    assert cfg.block_pattern == ["KDA", "SWD", "KDA", "HCA", "KDA", "SWA", "KDA", "CSA", "KDA", "MQA"]
     assert len(cfg.kda_layers()) == 50 and cfg.kda_heads == 24 and cfg.kda_head_dim == 128
     assert cfg.kv_share == {b * 10 + p: (b - 1) * 10 + p for b in (1, 3, 5, 7, 9) for p in (7, 9)}
     assert cfg.rope_tables() == [(32, True), (64, False)]

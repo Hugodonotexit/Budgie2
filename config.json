@@ -13,7 +13,7 @@
   },
   "block_pattern": [
     "KDA",
-    "SWA",
+    "SWD",
     "KDA",
     "HCA",
     "KDA",
@@ -108,7 +108,7 @@
       "dilation": 4,
       "extend": true,
       "head_dim": 64,
-      "kv_heads": 1,
+      "kv_heads": 4,
       "mixer": "attention",
       "rope_dims": 32,
       "window": 131072
@@ -122,6 +122,16 @@
       "mixer": "attention",
       "rope_dims": 64,
       "window": 1024
+    },
+    "SWD": {
+      "conv": 4,
+      "dilation": 4,
+      "extend": false,
+      "head_dim": 64,
+      "kv_heads": 6,
+      "mixer": "attention",
+      "rope_dims": 64,
+      "window": 256
     }
   },
   "model_type": "budgie2",
