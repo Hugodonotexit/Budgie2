@@ -4,6 +4,10 @@
 
 ### Added
 
+- `embed_init.py`: the adaptive embedding tables (and so the tied head) start from Qwen3.5-2B's token embeddings: a
+  sqrt-frequency-weighted uncentered PCA 2048 -> 1280, each tail cluster's best rank-w subspace as its projection,
+  scaled to the random init's RMS; `tools/init_embeddings.py` (cache + report), `tools/embed_init_ab.py` (CPU A/B),
+  `tests/test_embed_init.py`, [docs/embedding-init.md](docs/embedding-init.md).
 - `tools/build_tokenizer.py`, `vocab_map.py`: Qwen3.5's tokenizer trimmed to English + byte level, and the id maps for
   distilling a Qwen3.5 teacher (dropped tokens' probability goes to the first token of Budgie's spelling of them;
   exact renormalized mapping, dense or top-k). `tools/vocab_order.py`: frequency order from a sample of Budgie 1's

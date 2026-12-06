@@ -152,6 +152,8 @@ split chosen 2026-12-06; was 20,480 / 49,152 / 98,304 = 93.9 / 4.8 / 1.2 / 0.02%
 file itself, so a checkpoint does not depend on it).
 **Head** (`head.py`): an adaptive softmax tied to those tables (48.1M together), logits soft-capped at 50, returning
 log-probabilities.
+A new model's tables start from Qwen3.5-2B's token embeddings (`embed_init.py`, called by the trainer after
+`set_vocab_order`; see [embedding-init.md](embedding-init.md)).
 
 **Engram** (`engram.py`): for each order n in (2, 3, 4) the n-gram ending at each token is hashed by 8 hash functions
 (polynomial hashes mod 2^31 - 1 with distinct multipliers, then the murmur3 finalizer), head k into its slice of that
