@@ -212,3 +212,84 @@ class AdaptiveSoftmaxHead(nn.Module):
         for i, logits in enumerate(tails, start=1):
             parts.append(torch.log_softmax(self._cap(logits), -1) + lp_head[:, self.cuts[1] + i - 1 : self.cuts[1] + i])
         return torch.cat(parts, -1).index_select(-1, table.rank_of).reshape(*shape, -1)
+
+    # ---- distillation (kd/): a teacher's next-token distribution as top-k tokens plus one "rest" bucket ----
+
+    def _cap_wide(self, x):
+        """_cap in fp32, or float64 for a float64 model (the KD tests compare against a float64 reference)."""
+        x = x.to(torch.promote_types(x.dtype, torch.float32))
+        return self.softcap * torch.tanh(x / self.softcap) if self.softcap else x
+
+    def _rank_log_probs(self, h, rank, rows_ok, table):
+        """Student log-probabilities [n, k] of the tokens of frequency ranks `rank` [n, k], from hidden states h [n, d],
+        with gradients: the token's cluster log-probability plus, in a tail cluster, its log-probability inside the
+        cluster, soft-capped as in the NLL. A tail cluster's logits are built only for the rows (rows_ok [n] True)
+        that have one of their k tokens in it; most rows' top-k tokens all sit in the first, frequent cluster."""
+        cuts = self.cuts
+        head = h @ table.tok[0].weight.t()
+        if self.cluster_vectors is not None:
+            head = torch.cat([head, h @ self.cluster_vectors.t()], -1)
+        head = self._cap_wide(head)
+        cluster, head_idx = self._clusters(rank)
+        lp = head.gather(1, head_idx) - torch.logsumexp(head, -1, keepdim=True)
+        for i in range(1, len(table.tok)):
+            hit = cluster == i
+            rows = torch.nonzero((hit & rows_ok[:, None]).any(1)).squeeze(1)
+            if rows.numel() == 0:
+                continue
+            logits = self._cap_wide((h.index_select(0, rows) @ table.proj[i - 1].weight) @ table.tok[i].weight.t())
+            local = (rank.index_select(0, rows) - cuts[i]).clamp(0, cuts[i + 1] - cuts[i] - 1)
+            inside = logits.gather(1, local) - torch.logsumexp(logits, -1, keepdim=True)
+            lp = lp.index_add(0, rows, torch.where(hit.index_select(0, rows), inside, torch.zeros_like(inside)))
+        return lp
+
+    def _kd_sum(self, h, rank, logp, logp_rest, valid, table):
+        """Summed distillation cross-entropy of a chunk of rows (see kd_loss) and its number of valid rows."""
+        lp = self._rank_log_probs(h, rank, valid, table)
+        logp, logp_rest = logp.to(lp.dtype), logp_rest.to(lp.dtype)
+        # Invalid rows may hold anything; give them zero teacher mass so nothing non-finite reaches the gradient.
+        p = torch.where(valid[:, None], logp.exp(), torch.zeros_like(logp))
+        p_rest = torch.where(valid, logp_rest.exp(), torch.zeros_like(logp_rest))
+        # The student's mass on the k tokens; tokens the teacher gives probability 0 (-inf, only when k exceeds its
+        # support) are left out of the set, so a token repeated at -inf is not counted twice.
+        keep = torch.isfinite(logp) | ~valid[:, None]
+        top = torch.logsumexp(torch.where(keep, lp, torch.full_like(lp, float("-inf"))), 1).clamp(max=-1e-6)
+        rest = torch.where(top > -0.6931471805599453, torch.log(-torch.expm1(top)), torch.log1p(-torch.exp(top)))  # log(1 - e^top)
+        ce = -(p * lp).sum(1) - p_rest * rest
+        return torch.where(valid, ce, torch.zeros_like(ce)).sum(), valid.sum()
+
+    def kd_loss(self, h, table: AdaptiveInput, topk_ids, topk_logp, logp_rest, valid):
+        """Distillation loss: the mean over valid rows of the forward cross-entropy H(teacher, student) on the teacher's
+        k most likely tokens plus one bucket for everything else,
+
+            -sum_k p_t(k) log p_s(k) - p_t(rest) log(1 - sum_k p_s(k)),
+
+        which is KL(teacher || student) between the two (k + 1)-way distributions plus the teacher's entropy (a
+        constant; teacher_entropy gives it, for logging the KL). With k = the vocabulary it is the full cross-entropy.
+
+        h [N, d] hidden states; topk_ids [N, k] Budgie token ids (distinct within a row), topk_logp [N, k] and
+        logp_rest [N] the teacher's log-probabilities of them and of the rest (-inf: no rest), valid [N] bool. fp32
+        math, in chunks of LOSS_CHUNK rows recomputed in backward, like loss()."""
+        rank = table.rank_of[topk_ids.to(h.device).long().clamp(0, table.rank_of.numel() - 1)]
+        args = [x.to(h.device) for x in (rank, topk_logp, logp_rest, valid.bool())]
+        total, count = h.new_zeros((), dtype=torch.float32), args[3].new_zeros((), dtype=torch.long)
+        fn = lambda *a: self._kd_sum(*a, table)
+        for start in range(0, h.shape[0], LOSS_CHUNK):
+            chunk = [h[start:start + LOSS_CHUNK]] + [x[start:start + LOSS_CHUNK] for x in args]
+            if torch.is_grad_enabled() and h.requires_grad:
+                ce, n = checkpoint(fn, *chunk, use_reentrant=False)
+            else:
+                ce, n = fn(*chunk)
+            total, count = total + ce, count + n
+        return total / count.clamp_min(1)
+
+    @staticmethod
+    @torch.no_grad()
+    def teacher_entropy(topk_logp, logp_rest, valid):
+        """Mean entropy over valid rows of the teacher's (k + 1)-way distribution: kd_loss minus this is the KL."""
+        wide = torch.promote_types(topk_logp.dtype, torch.float32)
+        logp, rest = topk_logp.to(wide), logp_rest.to(wide)
+        plogp = lambda x: torch.where(torch.isfinite(x), x.exp() * x, torch.zeros_like(x))
+        ent = -(plogp(logp).sum(-1) + plogp(rest))
+        valid = valid.bool()
+        return torch.where(valid, ent, torch.zeros_like(ent)).sum() / valid.sum().clamp_min(1)

@@ -298,12 +298,25 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
         spatial_shapes=None,
         document_starts=None,
         loss_reduction: str = "mean",
+        kd_targets=None,
+        kd_alpha: float = 0.0,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         """loss_reduction (with labels): "mean" = mean next-token NLL over the unignored tokens (training);
-        "sequence" = each row's summed NLL, shape [batch], with gradients (preference training, train_dpo.py)."""
+        "sequence" = each row's summed NLL, shape [batch], with gradients (preference training, train_dpo.py).
+
+        kd_targets (with labels, "mean" only): a teacher's soft targets as kd/teacher.py returns them, a dict of
+        "ids" [B, T, k], "logp" [B, T, k], "logp_rest" [B, T], "valid" [B, T], where position t is the teacher's
+        distribution of token t + 1. With kd_alpha > 0 the loss is (1 - kd_alpha) * NLL + kd_alpha * KD
+        (head.kd_loss, over valid positions whose label is not ignored); self.lm_loss keeps the NLL, self.kd_loss the
+        KD cross-entropy, self.kd_kl the KL to the teacher's top-k + rest distribution and, when kd_targets has
+        "target_logp", self.kd_teacher_nll the teacher's own next-token loss on those positions, for logging.
+        kd_alpha = 0 (the default) is the plain loss."""
         if loss_reduction not in ("mean", "sequence"):
             raise ValueError(f"loss_reduction must be 'mean' or 'sequence', not {loss_reduction!r}")
+        distill = kd_targets is not None and kd_alpha > 0
+        if distill and (labels is None or loss_reduction != "mean"):
+            raise ValueError("kd_targets need labels and loss_reduction='mean'")
         if labels is not None and self.config.has_vision:
             v = self.config.vision_config               # the image span is input, never something to predict
             ids = torch.tensor([v[k] for k in IMAGE_ID_KEYS], device=labels.device)
@@ -323,9 +336,13 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
         )
         hidden, table = out.last_hidden_state, self.model.embed.adaptive
         if labels is not None:
-            loss = (self.head.sequence_nll(hidden, labels, table) if loss_reduction == "sequence"
-                    else self.head.loss(hidden, labels, table))
-            self.lm_loss = loss.detach()
+            self.kd_loss = self.kd_kl = self.kd_teacher_nll = None
+            if distill:
+                loss = self._distill_loss(hidden, labels, table, kd_targets, float(kd_alpha))
+            else:
+                loss = (self.head.sequence_nll(hidden, labels, table) if loss_reduction == "sequence"
+                        else self.head.loss(hidden, labels, table))
+                self.lm_loss = loss.detach()
             aux = self.model.indexer_loss
             if aux is not None and loss_reduction == "mean" and self.config.indexer_loss_weight:
                 # The indexer loss trains the CSA indexers only (their inputs and targets are detached), so adding it
@@ -334,6 +351,28 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
             return CausalLMOutputWithPast(loss=loss, logits=None, past_key_values=out.past_key_values)
         keep = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         return CausalLMOutputWithPast(logits=self.head.log_probs(hidden[:, keep, :], table), past_key_values=out.past_key_values)
+
+    def _distill_loss(self, hidden, labels, table, kd, alpha):
+        """(1 - alpha) * next-token NLL + alpha * distillation loss (see forward). The NLL is always computed, since it
+        is what gets logged and compared with the teacher; at alpha >= 1 without gradients."""
+        if alpha >= 1:
+            with torch.no_grad():
+                nll = self.head.loss(hidden, labels, table)
+        else:
+            nll = self.head.loss(hidden, labels, table)
+        d, dev = hidden.shape[-1], hidden.device
+        ids, logp, rest = (kd[key][:, :-1].to(dev) for key in ("ids", "logp", "logp_rest"))
+        valid = kd["valid"][:, :-1].to(dev).bool() & (labels[:, 1:].to(dev) >= 0)
+        k = ids.shape[-1]
+        kd_ce = self.head.kd_loss(hidden[:, :-1].reshape(-1, d), table, ids.reshape(-1, k), logp.reshape(-1, k),
+                                  rest.reshape(-1), valid.reshape(-1))
+        self.lm_loss, self.kd_loss = nll.detach(), kd_ce.detach()
+        self.kd_kl = self.kd_loss - self.head.teacher_entropy(logp, rest, valid)
+        if "target_logp" in kd:                 # the teacher's own next-token loss on the distilled positions
+            t = kd["target_logp"][:, :-1].to(dev).float()
+            ok = valid & torch.isfinite(t)
+            self.kd_teacher_nll = -(t.masked_fill(~ok, 0.0).sum() / ok.sum().clamp_min(1))
+        return (1 - alpha) * nll + alpha * kd_ce if alpha < 1 else kd_ce
 
 
 AutoConfig.register(Budgie2Config.model_type, Budgie2Config, exist_ok=True)
