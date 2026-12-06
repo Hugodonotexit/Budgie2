@@ -95,6 +95,7 @@ def real(args):
     dist.barrier()
     ov = {"data_dir": data_dir, "output_dir": out, "stage.phases": [[args.steps, args.seq]],
           "stage.tokens_per_step": args.rows * args.seq * rt.world, "stage.batch_ramp": [], "stage.mix": [[0.0, {"web": 1.0}]],
+          "stage.pool_dir": None,
           "stage.growth": [[0, args.blocks]], "stage.drop_path": [[0, args.drop]] if args.drop else [],
           "stage.csa_dense_steps": args.dense_steps, "eval_interval": 0, "save_interval": 10 ** 9, "log_interval": 1,
           "depth_settings": {f"{args.blocks}x{args.seq}": {"micro_tokens": args.micro * args.seq, "checkpoint": args.ckpt,

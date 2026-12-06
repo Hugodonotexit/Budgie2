@@ -5,7 +5,8 @@ the environment except through `load_config`, which applies, in order:
 
     BUDGIE2_STAGE            the stage's name in STAGES
     BUDGIE2_OUTPUT_DIR       where checkpoints, train.log and metrics.jsonl go (default /home/hugo/ai/budgie2-stage<name>)
-    BUDGIE2_DATA_DIR         the data root holding manifest.json (default /home/hugo/dolma_data/budgie2)
+    BUDGIE2_DATA_DIR         the data root holding manifest.json and eval_set.npy (default /home/hugo/dolma_data/budgie2/budgie_mix, where
+                             the data component writes them; its stage pools are in .../budgie2/stages/<stage>)
     BUDGIE2_COMPILE          1 / 0: torch.compile the decoder layers (overrides TrainConfig.compile)
     BUDGIE2_TRAIN_OVERRIDES  a JSON object (or the path of a JSON file) of TrainConfig fields; "stage.<field>" keys set
                              fields of the stage, "stage.kd.<field>" of its KD block
@@ -190,6 +191,7 @@ STAGES = {
                growth=((0, 4), (8_000, 7), (14_000, 10)), growth_init="stack_zero", growth_freeze_steps=0,
                growth_warmup_steps=200, drop_path=((0, 0.1), (4_000, 0.0)),
                mix=((0.0, _S1_MIX), (1.0, _S1_MIX)), lr=wsd(4e-4, 1000, _S1_STEPS, decay_fraction=0.15),
+               pool_dir="/home/hugo/dolma_data/budgie2/stages/1",    # read-once block pool (data/stages.py): its mix, not `mix`
                csa_dense_steps=1000, kd=KDConfig(enabled=False, alpha_points=((0, 1.0), (10_000, 0.0)))),
     # A few steps on whatever the data root holds; for trying a launch end to end (mix replaced by the override).
     "smoke": Stage(name="smoke", phases=(Phase(20, 4096),), tokens_per_step=_S1_TOKENS,
@@ -237,7 +239,7 @@ DEPTH_SETTINGS = {
 class TrainConfig:
     stage: Stage = field(default_factory=lambda: STAGES["1"])
     output_dir: str = ""                                  # "" = /home/hugo/ai/budgie2-stage<stage name>
-    data_dir: str = "/home/hugo/dolma_data/budgie2"       # manifest.json of the Budgie 2 corpus
+    data_dir: str = "/home/hugo/dolma_data/budgie2/budgie_mix"   # manifest.json + eval_set.npy of the Budgie 2 corpus
     eval_set: str = ""                                    # "" = <data_dir>/eval_set.npy ([windows, length] token ids)
     model_config: dict = field(default_factory=dict)      # Budgie2Config fields of the FULL model (default architecture);
                                                           # the growth table builds shallower versions of it

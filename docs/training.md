@@ -272,11 +272,12 @@ interface without a teacher (tests, dry runs).
   is asked a step ahead from the prefetch thread, the student's per-step time is the budget. Alpha is 0 for the whole of
   phase C, where the tokens are most expensive for the student and the teacher's signal is the least needed.
 * **CSA dense** for the first 1,000 steps: the indexer trains before it selects (indexer warm-up).
-* **Mix**: Budgie 1's English categories (`_S1_MIX`); a proposal, to be edited with the corpus (category names must be
-  those of the data root's manifest).
+* **Mix**: stage 1 reads the data component's read-once block pool (`pool_dir`, data/stages.py: its mix and order; the
+  trainer takes the first 683k of its blocks, a prefix is mix-representative); `_S1_MIX` is used only without a pool
+  (`stage.pool_dir` null: random windows of the manifest's categories, whose names must match).
 
 To start: `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3`, then `torchrun --nproc_per_node=3 train/train.py`
-with the data root at `BUDGIE2_DATA_DIR` (default /home/hugo/dolma_data/budgie2) and, for distillation,
+with the data root at `BUDGIE2_DATA_DIR` (default /home/hugo/dolma_data/budgie2/budgie_mix; stage 1 reads the pool in /home/hugo/dolma_data/budgie2/stages/1) and, for distillation,
 `BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["host:port", ...]}'`. A shorter or longer run
 scales the table: change `_S1_STEPS`, the `Phase` lengths and the growth steps together (every shape keeps the measured
 `DEPTH_SETTINGS`).

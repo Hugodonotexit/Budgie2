@@ -20,20 +20,20 @@ A window runs across document boundaries (packing): the KDA state restarts at ev
 categories matching the stage's document_mask the row's document starts are passed to the model (documents.py), which
 then computes every packed document as if it were alone.
 
-STAGE POOLS (a stage's pool_dir: the data component's read-once pools, data/pools.py + data/reader.py, docs/data.md).
-A pool fixes every window of the stage in order (window g: pool_seq_len tokens of category rows[g], read once), so
-with a pool the stage's mix is the pool's and nothing is drawn at random. The trainer reads the pool as one stream of
-tokens, the windows laid end to end, and cuts it into rows of the current length:
+STAGE POOLS (a stage's pool_dir: the data component's read-once block pools, data/pools.py + data/reader.py,
+docs/data.md). A pool fixes the category of every `block`-token block of the stage in order (block = the stage's
+longest window, 4,096 for stage 1), so with a pool the stage's mix is the pool's and nothing is drawn at random. The
+trainer reads the pool as one stream of tokens, the blocks laid end to end:
 
     step s reads stream tokens [T(s), T(s) + tokens_at(s)), T(s) = the tokens of all earlier steps of the stage;
-    rank r of W takes the r-th contiguous share; a row is n consecutive tokens of it.
+    that is blocks T(s) / block ...; rank r of W takes the r-th contiguous share, cut into rows of the current length
+    by the reader (StagePool.read), so a row of 1,024 tokens is a quarter of a block of one category.
 
-A row shorter than the pool's windows (the 1,024 / 2,048 phases of a 4,096-token pool) is a piece of one window, so a
-category's windows are read exactly as the pool planned, just cut finer; a row longer than them (a long phase over a
-shorter pool) joins whole windows and marks every joint as a document start (document masking keeps the joined windows
-apart). The lengths must divide each other. T(s) is a function of the stage table alone (the batch ramp), so rows are
-identical whatever the number of ranks, and a resume needs no saved cursor; the checkpoint keeps (step, T) anyway, and
-a resumed run counts on from there (so a batch ramp retuned mid-run does not re-read or skip data).
+The row length must divide the block and the tokens of a step must be whole blocks (stage 1: 49,152 / 98,304 /
+147,456 = 12 / 24 / 36 blocks). T(s) is a function of the stage table alone (the batch ramp), so rows are identical
+whatever the number of ranks, and a resume needs no saved cursor; the checkpoint keeps (step, T) anyway, and a resumed
+run counts on from there (so a batch ramp retuned mid-run does not re-read or skip data). The loss mask is the pool's
+(SFT-style categories), document starts are marked for the categories matching the stage's document_mask.
 """
 
 import json
@@ -105,7 +105,7 @@ class TokenSampler:
         if self.pool is not None:
             self.pool_names = [n.split(":", 1)[-1] for n in self.pool.names]     # "fim:code_fim" masks as code_fim
             self.pool_doc_mask = np.array([bool(hit and hit.search(c)) for c in self.pool_names])
-            log(f"data: stage pool {pool_dir}: {len(self.pool)} windows of {self.pool.seq_len} tokens over "
+            log(f"data: stage pool {pool_dir}: {len(self.pool)} blocks of {self.pool.block} tokens over "
                 f"{len(self.pool.names)} categories, read in order (the stage's mix is the pool's)")
 
     # ------------------------------------------------------------------ files
@@ -150,32 +150,17 @@ class TokenSampler:
     def _pool_rows(self, step, rows, seq_len):
         """This rank's rows of `step` from the stage pool: (ids [rows, n] int64, loss mask or None, document starts
         [rows, n] bool, category index of each row)."""
-        L = self.pool.seq_len
-        if L % seq_len and seq_len % L:
-            raise ValueError(f"rows of {seq_len} tokens cannot be cut from a pool of {L}-token windows")
-        first = self.pool_tokens(step) + self.rank * rows * seq_len
-        ids = np.empty((rows, seq_len), np.int64)
-        mask = np.ones((rows, seq_len), np.uint8)
-        starts = np.zeros((rows, seq_len), bool)
-        cats = np.empty(rows, np.int64)
-        for i in range(rows):
-            a = first + i * seq_len
-            for g in range(a // L, (a + seq_len - 1) // L + 1):
-                if g >= len(self.pool):
-                    raise IndexError(f"the stage pool holds {len(self.pool)} windows; step {step} needs window {g} "
-                                     f"(the stage reads more tokens than the pool was built for)")
-                w_ids, w_mask, j = self.pool.window(g)
-                lo, hi = max(a, g * L), min(a + seq_len, (g + 1) * L)
-                ids[i, lo - a:hi - a] = w_ids[lo - g * L:hi - g * L]
-                if w_mask is not None:
-                    mask[i, lo - a:hi - a] = w_mask[lo - g * L:hi - g * L]
-                if lo > a:
-                    starts[i, lo - a] = True                       # a joint between windows: a document start
-                if lo == a:
-                    cats[i] = j
-            if self.pool_doc_mask[cats[i]] or starts[i].any():
-                starts[i] |= ids[i] == self.bos
-                starts[i, 0] = True
+        B = self.pool.block
+        first, tokens = self.pool_tokens(step), rows * seq_len * self.world
+        if B % seq_len or first % B or tokens % B:
+            raise ValueError(f"step {step}: rows of {seq_len} tokens, {tokens} tokens from stream position {first}: the "
+                             f"pool's {B}-token blocks must be read whole (the length divides the block, the step is "
+                             f"whole blocks)")
+        ids, mask, cats = self.pool.read(first // B, tokens // B, seq_len, self.rank, self.world)
+        ids, starts = ids.astype(np.int64), np.zeros(ids.shape, bool)
+        for i in np.flatnonzero(self.pool_doc_mask[cats]):
+            starts[i] = ids[i] == self.bos
+            starts[i, 0] = True
         return ids, (mask if (mask == 0).any() else None), starts, cats
 
     def _read(self, pieces):
@@ -210,8 +195,9 @@ class TokenSampler:
 
 
 def open_pool(pool_dir):
-    """The data component's StagePool (budgie2.data.reader) of `pool_dir`. Anything with len(), .seq_len, .names and
-    .window(g) -> (ids, mask or None, category index) works (the tests use a small stand-in)."""
+    """The data component's StagePool (budgie2.data.reader) of `pool_dir`. Anything with len(), .block, .names and
+    .read(first_block, n_blocks, seq_len, rank, world) -> (ids, mask, category index) works (the tests use a small
+    stand-in)."""
     try:
         from ..data.reader import StagePool
     except ImportError as e:

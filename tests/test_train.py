@@ -207,23 +207,37 @@ def test_sampler_length_switch_and_holdout(shards):
 
 
 class FakePool:
-    """A stand-in for the data component's StagePool: window g = tokens g * L ... (g + 1) * L - 1 of a counting stream
-    (so every token says where it came from), category rows[g], every third window of category 1 with a loss mask."""
+    """A stand-in for the data component's block StagePool (data/reader.py): block g = tokens g * B ... (g + 1) * B - 1
+    of a counting stream (so every token says where it came from), category rows[g]; every block of category 1 has a
+    loss mask (alternating 0 / 1 by block). read() cuts the blocks into windows and gives rank r its contiguous share,
+    as the real reader does."""
 
-    def __init__(self, L=64, windows=40):
-        self.seq_len, self.names = L, ["web", "fim:sft"]
-        self.rows = np.arange(windows) % 3 == 2
+    def __init__(self, block=128, blocks=40):
+        self.block, self.names = block, ["web", "fim:sft"]
+        self.rows = np.arange(blocks) % 3 == 2
 
     def __len__(self):
         return len(self.rows)
 
-    def window(self, g):
-        ids = np.arange(g * self.seq_len, (g + 1) * self.seq_len) % 250 + 3
-        return ids, (np.ones(self.seq_len, np.uint8) * (g % 2) if self.rows[g] else None), int(self.rows[g])
+    def read(self, first_block, n_blocks, seq_len, rank=0, world=1):
+        per = self.block // seq_len
+        rows = n_blocks * per // world
+        ids = np.empty((rows, seq_len), np.uint32)
+        mask = np.ones((rows, seq_len), np.uint8)
+        cats = np.empty(rows, np.int64)
+        for k in range(rows):
+            r = rank * rows + k
+            g, sub = first_block + r // per, r % per
+            lo = g * self.block + sub * seq_len
+            ids[k] = np.arange(lo, lo + seq_len) % 250 + 3
+            cats[k] = int(self.rows[g])
+            if self.rows[g]:
+                mask[k] = g % 2
+        return ids, mask, cats
 
 
 def test_stage_pool_rows_follow_the_stream(shards):
-    """Rows of 32, 64 and 128 tokens from a pool of 64-token windows read the pool's stream in order, split over ranks
+    """Rows of 32, 64 and 128 tokens from a pool of 128-token blocks read the pool's stream in order, split over ranks
     without gaps or overlaps; the position comes from the step alone, and a resume anchor continues it."""
     shape = lambda step: (4, 32) if step < 2 else (2, 64) if step < 4 else (1, 128)
     world, got = 2, {}
@@ -236,15 +250,18 @@ def test_stage_pool_rows_follow_the_stream(shards):
             stream.append(got[r][i].ids.reshape(-1))
     stream = np.concatenate(stream)
     assert np.array_equal(stream, np.arange(len(stream)) % 250 + 3)
-    long = got[0][4]                                                    # 128 tokens = two windows joined
-    assert long.document_starts[0, 64] and long.document_starts[0, 0]
     sft_rows = [(b, i) for r in got for b in got[r] for i in range(len(b.categories)) if b.categories[i] == 1]
     assert sft_rows and all(b.document_starts[i, 0] for b, i in sft_rows)          # document masking by category
+    assert any((b.labels[i] == data.IGNORE).any() for b, i in sft_rows)            # the pool's loss mask is applied
+    web = [(b, i) for r in got for b in got[r] for i in range(len(b.categories)) if b.categories[i] == 0]
+    assert web and not any(b.document_starts[i].any() for b, i in web)
     s = _sampler(shards, shape=shape, world=world, pool_dir=FakePool())
     state = s.state_dict(3)
     s2 = _sampler(shards, shape=shape, world=world, pool_dir=FakePool())
     s2.load_state_dict(state)
     assert np.array_equal(s2.batch(5).ids, got[0][5].ids)
+    with pytest.raises(ValueError, match="whole"):                      # a step must read whole blocks
+        _sampler(shards, shape=lambda step: (3, 32), world=world, pool_dir=FakePool()).batch(0)
 
 
 # ---------------------------------------------------------------------------------------------------- growth
