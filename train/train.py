@@ -687,8 +687,12 @@ class Trainer:
             loss, parts = forward_loss(model, ids, labels, starts, alpha, targets)
             (loss * (self.scaler.scale / n_micro)).backward()
             for k, v in parts.items():
-                sums[k] = sums.get(k, 0.0) + v / n_micro
+                w = parts["kd_cover"] if k in ("kd", "kd_kl") else 1.0       # KD means are over the scored positions
+                sums[k] = sums.get(k, 0.0) + v * w / n_micro
             del loss
+        if sums.get("kd_cover", 0.0) > 0:
+            for k in ("kd", "kd_kl"):
+                sums[k] /= sums["kd_cover"]
         sync = torch.cuda.synchronize if rt.device.type == "cuda" else (lambda: None)
         sync()
         t1 = time.time()
