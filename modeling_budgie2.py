@@ -276,13 +276,18 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
         cfg = self.config
         if self.model.vision is not None:
             raise ValueError("this model already has a vision tower")
+        before = cfg.vision_config
         cfg.vision_config = check_vision_config(vision_config or DEFAULT_VISION_CONFIG, cfg.vocab_size,
                                                 (cfg.pad_token_id, cfg.bos_token_id, cfg.eos_token_id))
-        ref = next(self.parameters())
-        vision = Budgie2Vision(cfg)
-        vision.apply(self._init_weights)
-        if tower_weights is not None:
-            load_tower_weights(vision.tower, tower_weights)
+        try:
+            ref = next(self.parameters())
+            vision = Budgie2Vision(cfg)
+            vision.apply(self._init_weights)
+            if tower_weights is not None:
+                load_tower_weights(vision.tower, tower_weights)
+        except BaseException:
+            cfg.vision_config = before      # a refused weights file must not leave a config that promises a tower
+            raise
         self.model.vision = vision.to(ref.device, ref.dtype)
         return self.model.vision
 

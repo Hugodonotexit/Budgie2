@@ -57,6 +57,17 @@ def test_add_vision_loads_the_tower_and_leaves_the_projector_new(tmp_path):
     assert not torch.equal(vision.tower.layers[0].attn.q_proj.weight, fresh.model.vision.tower.layers[0].attn.q_proj.weight)
 
 
+def test_a_refused_weights_file_leaves_the_model_without_vision(tmp_path):
+    t = TINY_VISION["tower"]
+    path = tmp_path / "tower.safetensors"
+    save_tower_weights(random_tower({**t, "window": 2, "compress": 2}).state_dict(), path, {**t, "window": 2, "compress": 2})
+    model = tiny_model()
+    with pytest.raises(ValueError, match="different config"):
+        model.add_vision(TINY_VISION, tower_weights=path)
+    assert model.model.vision is None and model.config.vision_config is None   # nothing half-added
+    model.add_vision(TINY_VISION)                                              # and it can still be added
+
+
 def test_fp16_file_loads_exactly_into_fp32_and_keeps_its_metadata(tmp_path):
     src = random_tower(TINY_VISION["tower"])
     half = {k: v.half() for k, v in src.state_dict().items()}
