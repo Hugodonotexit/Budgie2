@@ -145,9 +145,9 @@ class TeacherServer:
     def close(self, timeout=60.0):
         """Stops serving: no new connections, every client dropped, the worker thread joined (up to `timeout` s)."""
         self.stopping.set()
-        try:                                  # wake the accept() that serve_forever is blocked in
-            Client(self.address, authkey=self.authkey).close()
-        except (OSError, EOFError, AuthenticationError):
+        try:                                  # wake the accept() that serve_forever is blocked in: a bare connection,
+            socket.create_connection(self.address, timeout=2.0).close()    # no handshake (that would wait for an accept
+        except OSError:                   # loop that may already have seen `stopping` and left)
             pass
         self.listener.close()
         with self.lock:
