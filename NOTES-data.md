@@ -67,7 +67,7 @@ Output size: 4.02 bytes per new token (fineweb_edu trial: 5.86 GB for 1.459B tok
 Extrapolation (all of it: budgie_mix 131.2B + image_samples 6.5B text + pref 0.56B + eval_long ~38M = ~138B Budgie 1
 tokens): CPU cost ~0.18-0.42M tokens per process-second -> **~1.2-2.7 h with 80 processes** for the whole conversion if
 the machine is otherwise idle (the lower bound measured under heavy contention), **~0.55 TB** output
-(3.5 TB free on /home). Stage 1's tier 0 (22.8B tokens, 274 files) alone: **~15-30 min**, ~90 GB. The longest single
+(3.5 TB free on /home). Stage 1's tier 0 (22.8B tokens, 274 files) alone: **~30-40 min** (CPU work ~25 min on 80 processes; the 300-370M-token books / wiki files are the tail), ~90 GB. The longest single
 files (Budgie 1 shards of up to ~250M tokens, e.g. sft_pt, finephrase) take 10-35 min each on one process and set the
 tail of each tier.
 
@@ -105,6 +105,6 @@ gives 36M tokens/s on one rank (1,024-token windows), far above what training co
 
 ## Full CPU suite (final, 2026-12-06)
 
-`OMP_NUM_THREADS=4 CUDA_VISIBLE_DEVICES="" python -m pytest -q tests` in this worktree: **192 passed, 31 skipped**
+`OMP_NUM_THREADS=4 CUDA_VISIBLE_DEVICES="" python -m pytest -q tests` in this worktree: **192 passed, 31 skipped** (193 / 31 with the reviewer's added reader-mask test)
 (220 s; main's 170 + the 22 data tests). Note: with six agents running pytest at once, a run with default thread
 counts oversubscribed the 88 cores (load ~170) and did not finish in 40 min; limit the threads when the machine is shared.

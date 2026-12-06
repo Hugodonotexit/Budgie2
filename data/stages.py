@@ -30,7 +30,7 @@ import bisect
 import numpy as np
 
 # The stage-1 mix (weights sum to 1). Tokens = weight x 10B; the comment is what the sources hold (Budgie 1 tokens,
-# budgie_mix/manifest.json; Budgie 2 holds ~1.3% more, data/retokenize.py stats).
+# budgie_mix/manifest.json; Budgie 2 holds ~1.3% fewer, data/retokenize.py stats).
 _S1_MIX = {
     "finephrase": 0.22,      # 22.9B  FineWeb-Edu pages rephrased (FinePhrase): Budgie 1's main stage 1-3 source
     "fineweb_edu": 0.16,     # 15.9B  FineWeb-Edu

@@ -291,6 +291,14 @@ def test_holdout_start_maps_the_boundary(conv, tok1):
     (new, _, _), = conv.convert([(ids, None)], chat=False)
     assert decode2(new[1:off]) == prefix or len(decode2(new[1:off])) <= len(prefix)
     assert len(decode2(new[1:off + 1])) > len(prefix) - 1
+    # exactly the first new token that starts at or after the boundary's characters, for every boundary of the document
+    text = decode2(new[1:])
+    starts = np.asarray([a for a, _ in conv.enc.encode([text])[0].offsets])
+    assert np.array_equal(new[1:], np.asarray(conv.enc.encode([text])[0].ids))
+    for k in range(2, len(ids) - 1, 7):
+        cut = len(b"".join(B1.byte_table()[i] for i in ids[1:k].tolist()).decode())
+        assert conv.new_offset(ids, k) == 1 + int(np.searchsorted(starts, cut, side="left"))
+        assert conv.new_offset(ids, k) >= 1 + (starts < cut).sum()
 
 
 def write_samples(base, samples):
@@ -590,3 +598,30 @@ def test_one_conversion_per_output_tree(tmp_path):
         retokenize.lock_out(tmp_path / "out")
     held.close()
     retokenize.lock_out(tmp_path / "out").close()
+
+
+def test_reader_returns_the_loss_mask_of_a_masked_category(tmp_path, tok1, b1_template, monkeypatch):
+    """A masked source's mask is served with the same offsets as its tokens, at every window length."""
+    monkeypatch.setitem(stages.STAGES, "m", {"block": 64, "seq_lens": [(0.0, 16), (64 * 20 / 1e9, 64)],
+                                             "points": [(0.0, {"sft": 1.0}), (64 * 40 / 1e9, {"sft": 1.0})]})
+    chats = [b1_chat(tok1, b1_template, [{"role": "user", "content": f"question number {i}"},
+                                         {"role": "assistant", "content": f"answer number {i}, with some more words"}])
+             for i in range(400)]
+    src = make_mix(tmp_path / "src", {"sft": [([c[0] for c in chats], [c[1] for c in chats])]})
+    convert_tree(src, tmp_path / "out")
+    info = pools.build("m", data=tmp_path / "out", root=tmp_path / "pools")
+    pool = reader.StagePool(tmp_path / "pools" / "m")
+    e = info["categories"]["sft"]
+    runs = np.load(tmp_path / "pools" / "m" / e["runs"])
+    ids = np.fromfile(e["files"][0], np.uint32)
+    mask = np.fromfile(e["masks"][0], np.uint8)
+    stream_ids = np.concatenate([ids[s:t] for _, s, t in runs])
+    stream_mask = np.concatenate([mask[s:t] for _, s, t in runs])
+    assert 0 < stream_mask.mean() < 1
+    for g in (0, 7, 23, 39):
+        for sub, L in ((0, 64), (2, 16), (3, 16)):
+            i, m, _ = pool.window(g, sub, L)
+            lo = g * 64 + sub * L
+            assert np.array_equal(i, stream_ids[lo:lo + L]) and np.array_equal(m, stream_mask[lo:lo + L])
+    _, m, _ = pool.read(0, 2, 16)
+    assert m.shape == (8, 16) and np.array_equal(m.reshape(-1), stream_mask[:128])

@@ -136,7 +136,8 @@ tokens in 8.2 min, 3.0M tokens/s), chats ~0.16-0.26M (sft_pt, sft_safety, sft_ag
 as many tokens as Budgie 1 (babylm 0.941, fineweb_edu 0.987, chats 0.97-1.02). Output is ~4.02 bytes per token (uint32
 plus docs.npy, masks where there are any), so the whole ~138B-token conversion (budgie_mix 131B, image and pref text
 6.9B) is **~0.55 TB** and takes **~1.2-2.7 h with 80 processes** on an otherwise idle machine; stage 1's tier 0
-(22.8B tokens) ~15-30 min and ~90 GB. The longest single files (~250M tokens) take 10-35 min on one process.
+(22.8B tokens) ~30-40 min and ~90 GB: the total CPU work is ~25 min on 80 processes, but the largest tier-0 files (books and
+wiki shards of 300-370M tokens) take 25-35 min each on one process and set the tail. Files are the unit of parallelism.
 
 ## Stage 1 (proposal, retune in `data/stages.py`)
 
@@ -169,8 +170,10 @@ sources. Left out: Budgie 1's easy-text curriculum (tinystories, simplestories, 
 does not need it), the bulk and lower-value web (megawika, cp_books, pes2o, arxiv: kept for longer windows), long
 documents (`*_long`, `*_1m`, code_repos), the `fresh_*` reserve, post-training data (`sft*`, `synth*`) and images.
 Assumptions to retune: the 10B length (the KD phase ends when student CE reaches the teacher's, which may be earlier or
-later), the ~2:1 web:rest balance, and the window schedule. Every category reads at most ~0.6 of its sources, so the
-same mix can be stretched to ~25B tokens before a source runs out (pools.py refuses then, `--allow-repeat` wraps).
+later), the ~2:1 web:rest balance, and the window schedule. Every category reads at most ~0.6 of its sources, and the
+smallest sources (finemath_hq, simplewiki: 0.58; fineweb_edu_hq: 0.43) run out first, so the same mix can be stretched only to
+about 16B tokens (1.6x) before a source runs out (pools.py refuses then, `--allow-repeat` wraps); beyond that, cut the
+small categories' shares.
 
 ## Pools and the reader
 
