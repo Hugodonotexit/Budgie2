@@ -315,7 +315,10 @@ if LIGER_ERROR is None:
         out = x.clone(memory_format=torch.contiguous_format)
         dummy = out.new_zeros(out.shape[0], out.shape[1], 1, out.shape[3])   # the kernel always rotates a key tensor too
         rotate = rope_backward if inverse else rope_forward
-        rotated = rotate(out.transpose(1, 2), dummy.transpose(1, 2), cos, sin)[0]
+        # Contiguous tables: the kernel steps over the batch as if cos were [B, T, D] in memory. rope_forward makes them
+        # contiguous itself, rope_backward does not, so a batch-expanded table (stride 0, compressed.py) made the
+        # gradient read past the table: NaN or garbage in every gradient (found on the V100, 2026-12-06).
+        rotated = rotate(out.transpose(1, 2), dummy.transpose(1, 2), cos.contiguous(), sin.contiguous())[0]
         return rotated.transpose(1, 2).contiguous()
 
     @_liger_rope.register_fake

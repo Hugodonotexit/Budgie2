@@ -23,6 +23,10 @@ if causal_conv1d_fn is None:
     logger.warning(f"causal-conv1d is not usable ({_CAUSAL_CONV1D_ERROR}); using the PyTorch fallback")
 
 
+# causal-conv1d's dtypes; a float64 model on a GPU (precision checks) takes the PyTorch path.
+_KERNEL_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
 def _kernel_layout(t):
     """The kernel takes channel-first or channel-last [B, D, L]; anything else is made contiguous."""
     return t if t.stride(2) == 1 or t.stride(1) == 1 else t.contiguous()
@@ -100,7 +104,7 @@ def document_conv(x, weight, sample_pos):
     (sample_pos [B, T], 1 at each document's first token): the causal-conv1d kernel with seq_idx when usable, else
     None."""
     width = weight.shape[1]
-    if causal_conv1d_fn is None or not x.is_cuda or not 2 <= width <= 4 or x.dtype != weight.dtype:
+    if causal_conv1d_fn is None or not x.is_cuda or not 2 <= width <= 4 or x.dtype != weight.dtype or x.dtype not in _KERNEL_DTYPES:
         return None
     seq_idx = (torch.cumsum((sample_pos == 1).to(torch.int32), dim=1, dtype=torch.int32) - 1).contiguous()
     xt = x.contiguous().transpose(1, 2)                # [B, D, T], channel-last
@@ -112,7 +116,7 @@ def causal_conv(x, weight):
     out[t] = sum_j weight[:, j] * x[t - (W - 1) + j], so weight[:, -1] multiplies the current token
     and positions before the start count as zero. Same convention as causal-conv1d."""
     width = weight.shape[1]
-    if causal_conv1d_fn is not None and x.is_cuda and 2 <= width <= 4 and x.dtype == weight.dtype:
+    if causal_conv1d_fn is not None and x.is_cuda and 2 <= width <= 4 and x.dtype == weight.dtype and x.dtype in _KERNEL_DTYPES:
         return _kernel_conv(x, weight)
     return F.conv1d(F.pad(x, (width - 1, 0)), weight[:, None, :], groups=x.shape[1])
 

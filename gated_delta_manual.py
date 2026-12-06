@@ -122,7 +122,7 @@ def _scan(M, N, S0, reverse):
     """states[:, c] = S before chunk c; S = M_c S + N_c (reverse: chunks backwards and M_c^T). Returns (states, S).
     BUDGIE2_BRANCH_SCAN=triton: one Triton kernel (state_scan.py) instead of n batched matmuls."""
     global SCAN_TRITON
-    if SCAN_TRITON and M.is_cuda:
+    if SCAN_TRITON and M.is_cuda and M.dtype == torch.float32:      # fp64 (precision checks) takes the loop below
         try:
             from . import state_scan
             return state_scan.state_scan(M, N, S0, reverse=reverse, transpose=reverse)
