@@ -231,13 +231,14 @@ class Budgie2Model(Budgie2PreTrainedModel):
                 shared[i] = kv
             elif owner is not None and self._kv_last_reader[owner] == i:
                 del shared[owner]                      # nothing reads it after this layer
-        kl, n = 0.0, 0
+        kl, n, aux_seen = 0.0, 0, False
         for layer in self.layers:
             aux = getattr(layer.mixer, "aux", None)
             if aux is not None:
-                kl, n = kl + aux[0], n + aux[1]
+                kl, n, aux_seen = kl + aux[0], n + aux[1], True
                 layer.mixer.aux = None
-        self.indexer_loss = kl / n if n else None
+        # n is a tensor (the count of queries that had a selection): dividing by max(n, 1) needs no read-back to the host
+        self.indexer_loss = kl / torch.as_tensor(n).clamp_min(1) if aux_seen else None
         if cache is not None:
             cache.seen += T
             if doc_pos is not None:
