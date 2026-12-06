@@ -434,6 +434,8 @@ class Trainer:
         self.sampler = data.TokenSampler(cfg.data_dir, st.mix, self.model.config.bos_token_id, self.rows_and_len,
                                          st.steps, rt.rank, rt.world, cfg.holdout_fraction, cfg.data_seed,
                                          self.stage_index, st.document_mask, st.pool_dir, log=self.log)
+        if self.sampler.pool is not None:
+            data.check_pool(self.sampler.pool, st, rt.world, self.log)
         if sampler_state is not None:
             self.sampler.load_state_dict(sampler_state)
         self.eval_windows, self.eval_sources = self._eval_set() if cfg.eval_interval or cfg.eval_at_start else (None, None)

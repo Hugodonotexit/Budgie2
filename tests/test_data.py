@@ -524,6 +524,13 @@ def test_pool_and_reader(tmp_path, tok1, tiny_stage):
     assert info["phases"] == [[0, 100, 16], [100, 200, 32], [200, 300, 64]] or info["phases"] == [(0, 100, 16), (100, 200, 32), (200, 300, 64)]
     pool = reader.StagePool(root / "t")
     assert len(pool) == 300 and [pool.seq_len_at(g) for g in (0, 99, 100, 299)] == [16, 16, 32, 64]
+    pool.set_phases([(0, 150, 32), (150, 300, 64)])                          # the trainer's schedule replaces the proposal
+    assert [pool.seq_len_at(g) for g in (0, 149, 150, 299)] == [32, 32, 64, 64]
+    for bad in ([], [(10, 300, 16)], [(0, 100, 16), (101, 300, 32)], [(0, 300, 48)]):
+        with pytest.raises(ValueError):
+            pool.set_phases(bad)
+    assert [pool.seq_len_at(g) for g in (0, 150)] == [32, 64]                 # a refused schedule changes nothing
+    pool.set_phases([(0, 100, 16), (100, 200, 32), (200, 300, 64)])
     man = json.loads((out / "budgie_mix" / "manifest.json").read_text())["categories"]
     hold = {f["path"]: f["holdout_start"] for c in man.values() for f in c["files"]}
     seen = {}

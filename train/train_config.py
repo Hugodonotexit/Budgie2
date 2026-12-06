@@ -127,6 +127,29 @@ class Stage:
         """Tokens per optimizer step at `step` (batch_ramp, else tokens_per_step)."""
         return int(step_table(self.batch_ramp, step)) if self.batch_ramp else self.tokens_per_step
 
+    def total_tokens(self):
+        """Tokens all ranks read in the whole stage (the sum of tokens_at over its steps)."""
+        return sum(self.tokens_at(s) for s in range(self.steps))
+
+    def pool_phases(self, block):
+        """The window-length schedule in a stage pool's units: [(first block, end block, seq_len)], one entry per phase,
+        derived from the step tables (phases and batch ramp), since the trainer reads the pool as one token stream of
+        `block`-token blocks and a phase of the stage ends where the tokens of its steps do. The pool's own pool.json
+        schedule (data/stages.py: billions of tokens) is a proposal made before the trainer's step tables existed and
+        need not agree; this one is what the trainer reads, so cache fills and the reader use it (data.check_pool).
+        Raises when a phase boundary falls inside a block."""
+        out, tokens, step = [], 0, 0
+        for ph in self.phases:
+            first = tokens
+            for s in range(step, step + ph.steps):
+                tokens += self.tokens_at(s)
+            step += ph.steps
+            if first % block or tokens % block:
+                raise ValueError(f"stage {self.name}: a phase of {ph.seq_len}-token rows ends at stream token {tokens:,}, "
+                                 f"not a multiple of the pool's {block}-token blocks")
+            out.append((first // block, tokens // block, ph.seq_len))
+        return out
+
     def blocks_at(self, step, default):
         """num_blocks at `step` from the growth table (`default`, the model config's, without one)."""
         return int(step_table(self.growth, step)) if self.growth else default

@@ -58,6 +58,20 @@ class StagePool:
     def __len__(self):
         return len(self.blocks)
 
+    def set_phases(self, phases):
+        """Replace the window-length schedule [(first block, end block, seq_len)] (what seq_len_at answers and what a
+        cache fill cuts by) with another that tiles the pool from block 0: the trainer's own, derived from its step
+        tables (train_config.Stage.pool_phases), when it differs from the pool.json proposal. The pool itself is the
+        same at every window length; only the length asked for by default changes. pool.json is not touched."""
+        phases = [tuple(int(x) for x in p) for p in phases]
+        if not phases or phases[0][0] != 0 or any(a[1] != b[0] for a, b in zip(phases, phases[1:])) \
+                or any(a >= b for a, b, _ in phases):
+            raise ValueError(f"window schedule {phases} does not tile the pool from block 0")
+        bad = [L for _, _, L in phases if self.block % L]
+        if bad:
+            raise ValueError(f"window lengths {bad} do not divide the {self.block}-token block")
+        self.phases = phases
+
     def seq_len_at(self, block):
         """The window length of the stage's schedule at a block (the last phase's past the end)."""
         i = bisect.bisect_right([a for a, _, _ in self.phases], block) - 1

@@ -6,7 +6,8 @@ in stage 1. Teacher servers can fill a cache whenever they are free, days ahead,
 row instead of a fraction.
 
 WRITING. A cache directory holds the targets of one stage pool (data/reader.py's StagePool), filled in the order the
-trainer reads it: block by block, each block cut into windows at the schedule's length there (pool.seq_len_at). The
+trainer reads it: block by block, each block cut into windows at the schedule's length there (pool.seq_len_at; with
+--stage N the trainer's own schedule for stage N, which is what the trainer asks for, not pool.json's proposal). The
 blocks are grouped into shards; a writer claims a shard (an flock on <shard>.lock, so several writer processes, each
 with its own teacher servers, fill disjoint shards at once), scores its windows through a TeacherPool (submit / result,
 `depth` requests in flight) and publishes the shard by renaming: <shard>.bin, <shard>.json, then <shard>.idx.npy last,
@@ -14,7 +15,7 @@ whose presence marks the shard complete. A writer that dies leaves a .tmp file a
 redoes that shard (resume = skip complete shards).
 
     python kd/cache.py fill --pool /home/hugo/dolma_data/budgie2/stages/1 --cache /data/kd-cache/stage1 \\
-        --teachers second:7341,localhost:7342 [--first-block 0 --last-block 20000]
+        --stage 1 --teachers second:7341,localhost:7342 [--first-block 0 --last-block 20000]
     python kd/cache.py status --cache /data/kd-cache/stage1
 
 READING. Rows are found by CONTENT: the index key of a window is a 64-bit BLAKE2b hash of its token ids (as uint32), so
@@ -497,6 +498,10 @@ def main(argv=None):
     p.add_argument("--last-block", type=int, default=None)
     p.add_argument("--blocks-per-shard", type=int, default=None, help="default: ~1M tokens per shard")
     p.add_argument("--rows-per-request", type=int, default=8)
+    p.add_argument("--stage", default=None, help="fill: cut the windows by this trainer stage's schedule (train_config.STAGES "
+                   "name, e.g. 1) instead of pool.json's proposal: the trainer asks for 1,024 / 2,048 / 4,096-token windows "
+                   "at the blocks its own step tables reach (Stage.pool_phases); without it a block cached at another length "
+                   "than the trainer asks for is never found. Always give it for a real run.")
     p.add_argument("--k", type=int, default=CACHE_K)
     p.add_argument("--depth", type=int, default=3, help="requests in flight per teacher server")
     a = p.parse_args(argv)
@@ -510,6 +515,10 @@ def main(argv=None):
     pool_json = pathlib.Path(a.pool) / "pool.json"
     source = {"pool": str(pathlib.Path(a.pool).resolve()),
               "pool_json_sha256": hashlib.sha256(pool_json.read_bytes()).hexdigest()}
+    if a.stage:
+        from ..train.train_config import STAGES
+        pool.set_phases(STAGES[a.stage].pool_phases(pool.block))
+        source["window_schedule"] = [list(p) for p in pool.phases]
     writer = CacheWriter(a.cache, a.k, source)
     with TeacherPool(_addresses(a.teachers), depth=a.depth, wait_for_teacher=float("inf")) as teachers:
         written = fill(writer, pool, teachers, a.first_block, a.last_block, a.blocks_per_shard, a.rows_per_request,

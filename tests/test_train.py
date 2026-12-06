@@ -323,6 +323,48 @@ def test_stage_pool_rows_follow_the_stream(shards):
         _sampler(shards, shape=lambda step: (3, 32), world=world, pool_dir=FakePool()).batch(0)
 
 
+def test_stage_one_pool_schedule_and_demand():
+    """The trainer's stage-1 plan in the units of the data component's pool (4,096-token blocks): 2.80B tokens = 684,000
+    blocks, the phases end at blocks 180,000 / 396,000 / 684,000 (the pool.json proposal of data/stages.py, 1,024 to 2B tokens,
+    is another schedule and is not used), every step reads whole blocks, and the KD ramp (alpha 0 at step 10,000) ends
+    inside the 2,048-token phase."""
+    st = STAGES["1"]
+    assert st.total_tokens() == 2_801_664_000 and st.total_tokens() % 4096 == 0
+    assert st.pool_phases(4096) == [(0, 180_000, 1024), (180_000, 396_000, 2048), (396_000, 684_000, 4096)]
+    assert st.pool_phases(1024)[0][1] == 720_000
+    with pytest.raises(ValueError, match="multiple"):
+        st.pool_phases(5000)
+
+
+class SchedulePool(FakePool):
+    """FakePool plus what check_pool needs of a real StagePool: a window schedule and category blocks."""
+
+    def __init__(self, block=128, blocks=40, phases=((0, 40, 32),)):
+        super().__init__(block, blocks)
+        self.phases, self.blocks = [tuple(p) for p in phases], np.arange(blocks) % 2
+
+    def set_phases(self, phases):
+        self.phases = [tuple(p) for p in phases]
+
+
+def test_check_pool_replaces_the_pool_schedule_and_refuses_a_stage_that_runs_past_it():
+    import dataclasses
+    from budgie2.train.train_config import Phase, Stage
+    st = Stage(name="t", phases=(Phase(3, 32), Phase(2, 64)), tokens_per_step=256, mix=((0.0, {"a": 1.0}),), lr=((0, 1e-3),),
+               batch_ramp=((0, 128), (2, 256)))
+    # steps 0-1 read 128 tokens, 2-4 read 256: the 3 steps at 32 read 128 + 128 + 256 = 4 blocks, the 2 at 64 read 512 = 4 more
+    assert st.total_tokens() == 128 * 2 + 256 * 3 and st.pool_phases(128) == [(0, 4, 32), (4, 8, 64)]
+    messages = []
+    pool = SchedulePool(blocks=40, phases=((0, 20, 16), (20, 40, 128)))
+    data.check_pool(pool, st, 2, messages.append)
+    assert pool.phases == [(0, 4, 32), (4, 8, 64)] and "pool.json proposes" in messages[0]
+    assert "blocks 0-8 of the pool's 40" in messages[0]
+    with pytest.raises(ValueError, match="past its pool"):
+        data.check_pool(SchedulePool(blocks=7), st, 2, messages.append)
+    with pytest.raises(ValueError, match="whole blocks|do not fit"):
+        data.check_pool(SchedulePool(), dataclasses.replace(st, tokens_per_step=100, batch_ramp=()), 2, messages.append)
+
+
 # ---------------------------------------------------------------------------------------------------- growth
 def test_growth_model_kwargs_follow_depth():
     base = dict(synthetic.TINY_MODEL, num_blocks=3, engram_layers=[0, 6, 23])

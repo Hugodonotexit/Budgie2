@@ -205,6 +205,49 @@ def open_pool(pool_dir):
     return StagePool(pool_dir)
 
 
+def check_pool(pool, stage, world, log=print):
+    """Startup checks of a stage pool against the stage's step tables (train_config.Stage); raises ValueError.
+
+    The trainer reads the pool as ONE token stream, the blocks laid end to end, T(step) = the tokens of all earlier steps,
+    so it needs only a prefix of it: stage 1 reads 2.80B tokens (684,000 blocks) of a pool built for the 10B-token
+    proposal of data/stages.py (2,441,406 blocks). The pool's blocks are laid out so that every prefix is mix-
+    representative (stages.block_categories), which is what makes that fine; the prefix must not run past the pool, every
+    step must read whole blocks, and every row length must divide the block. The window-length schedule of the pool
+    (pool.json, in billions of tokens of the 10B plan) is NOT the trainer's (phases in steps): the pool's schedule is
+    replaced by the trainer's own (Stage.pool_phases), so a cache fill (kd/cache.py --stage) cuts windows exactly as this
+    run will ask for them. Pools without a schedule (test stand-ins) are only checked for the first three."""
+    B, total = pool.block, stage.total_tokens()
+    need = total // B
+    if total % B or need > len(pool):
+        raise ValueError(f"stage {stage.name} reads {total:,} tokens ({total / B:,.1f} blocks of {B}); the pool has "
+                         f"{len(pool):,} blocks (a stage may not run past its pool, and its steps are whole blocks)")
+    for s in stage.change_points():
+        n, tokens = stage.seq_len_at(s), stage.tokens_at(s)
+        if B % n or tokens % B or (tokens // n) % world:
+            raise ValueError(f"stage {stage.name} step {s}: {tokens:,} tokens in rows of {n} do not fit {B}-token blocks "
+                             f"on {world} rank(s)")
+    if not hasattr(pool, "set_phases"):
+        return
+    mine = stage.pool_phases(B)
+    theirs = [tuple(p) for p in getattr(pool, "phases", [])]
+    pool.set_phases(mine)
+    names = getattr(pool, "names", None)
+    blocks = getattr(pool, "blocks", None)
+    share = ""
+    if blocks is not None and names is not None and need:
+        import numpy as np
+        a = np.bincount(blocks[:need], minlength=len(names)) / need
+        b = np.bincount(blocks, minlength=len(names)) / len(blocks)
+        worst = float(np.max(np.abs(a - b) / np.maximum(b, 1e-9)))
+        share = f"; category shares of the prefix within {100 * worst:.2f}% (relative) of the whole pool's"
+        if worst > 0.05 and need >= 50_000:
+            raise ValueError(f"the first {need:,} blocks of the pool are not mix-representative (a category's share "
+                             f"differs by {100 * worst:.1f}% from the pool's): the pool was not built for this stage")
+    log(f"data: the stage reads blocks 0-{need:,} of the pool's {len(pool):,} ({100 * need / len(pool):.1f}%, "
+        f"{total / 1e9:.3f}B tokens){share}; window schedule from the stage's steps {mine}"
+        + ("" if theirs == mine else f" (pool.json proposes {theirs}: not used)"))
+
+
 def load_eval_windows(path, n, seq_len):
     """The first n windows of an eval set ([windows, length] ids, .npy), cut to seq_len: int64 tensor [n, seq_len], and
     the source of each window (eval_set.sources.json beside it lists the sources; window i is source i % len), or None."""
