@@ -1,9 +1,11 @@
 """Convert Budgie 1's tokenized corpus into Budgie 2's: decode with Budgie 1's tokenizer, re-encode with Budgie 2's,
 document by document (docs/data.md). Budgie 1's data is only read; everything is written under --out.
 
-    python data/retokenize.py                                  # everything, 80 processes, into /home/hugo/dolma_data/budgie2
+    python data/retokenize.py --stage 1                        # first: what stage 1's pool needs (+ the eval sources)
+    python data/retokenize.py                                  # then everything, 80 processes, into /home/hugo/dolma_data/budgie2
     python data/retokenize.py --trees text --categories babylm --out /tmp/x     # a trial
-    python data/retokenize.py --finalize-only                  # rewrite the manifests / eval set from what is done
+    python data/retokenize.py --finalize-only                  # rewrite the manifests from what is done
+(run_retokenize.sh runs the first two in the background with logs.)
 
 Trees (the ones Budgie 1's trainer reads: config.DATA_DIR, EVAL_SET, LONG_DOC_BLOCKLIST, IMAGE_SAMPLES_DIR, PREF_DIR):
     text        every shard of budgie_mix/manifest.json (all in budgie_data/) -> <out>/budgie_data/<cat>/<file>.bin
@@ -11,18 +13,30 @@ Trees (the ones Budgie 1's trainer reads: config.DATA_DIR, EVAL_SET, LONG_DOC_BL
     eval_long   budgie_mix/eval_long/*.bin (+ .mask): the never-trained long eval files -> <out>/budgie_mix/eval_long/
     images      image_samples/<cat>/ sample shards (train and eval files) -> <out>/image_samples/<cat>/
     pref        pref/<cat>/ preference-pair sample shards -> <out>/pref/<cat>/
-Finalize (after the jobs; only categories whose every file is done):
+
+Order: files are converted in priority order, so training can start before the rest is done: (0) the files stage 1's
+pool needs (stages.first_files: evenly spaced files of every stage-1 source holding 2x its demand, and the eval
+sources), (1) the other files of those categories, (2) the other text categories, (3) eval_long, images, pref; largest
+first within each. --stage N converts only (0) of stage N and finalizes, so its pool can be built (pools.py).
+
+Finalize (after the jobs, over every file converted so far, whatever this run converted):
     <out>/budgie_mix/manifest.json      Budgie 1's schema (tokenizer_dir, vocab_size, dtype "uint32", categories with
                                         num_files, total_tokens, files [{path, num_tokens, mask, ...}] and Budgie 1's
                                         extra keys) plus per file `docs`, `holdout_start`, `old_path`, `old_tokens`
-                                        and per category `stats` (documents, old / new tokens, trained tokens, kinds)
-    <out>/budgie_mix/eval_set.npy       [64 x 11, 4096] uint32, re-cut from the new shards' held-out tails (+ .sources.json)
-    <out>/budgie_mix/long_blocklist.json  the same documents, new paths and offsets
-    <out>/image_samples/manifest.json, <out>/pref/manifest.json and their category manifests (dtype uint32)
+                                        and per category `complete` (false: only some files converted yet, and only
+                                        those are listed), `files_total` and `stats` (documents, old / new tokens,
+                                        trained tokens, kinds)
+    <out>/budgie_mix/eval_set.npy       [64 x 11, 4096] uint32, re-cut from the new shards' held-out tails, once all
+                                        11 sources have files (+ .sources.json, + .windows.json: where each window is);
+                                        never rewritten after that (delete it to re-cut)
+    <out>/budgie_mix/long_blocklist.json  the same documents, new paths and offsets, for the files converted so far
+                                        (`pending`: the Budgie 1 files not converted yet)
+    <out>/budgie_mix/eval_long/manifest.json, <out>/image_samples/manifest.json, <out>/pref/manifest.json and their
+                                        category manifests (dtype uint32; complete categories only)
     <out>/stats.json                    per category: documents, Budgie 1 tokens, Budgie 2 tokens, ratio, kinds
 
 Resumable: every output file is written as *.partial and renamed; a file is done when its <file>.done.json exists
-(written last, with its stats), and a rerun skips done files. Parallel over files (largest first).
+(written last, with its stats), and a rerun skips done files. Parallel over files.
 
 Held-out tails: Budgie 1 never trained on the last 1% of a shard (and cut its eval windows from there). Each new file
 records `holdout_start`, the new offset of that boundary: exact for plain documents (the first new token at or after
@@ -56,6 +70,7 @@ if __package__ in (None, ""):          # run as a script: the repository root is
 import numpy as np
 
 from . import budgie1 as B1
+from . import stages as S
 from .convert import Converter
 from .encoding import IMAGE_ID, TOKENIZER_DIR
 
@@ -238,32 +253,46 @@ def run_job(job):
 
 
 # ---------------------------------------------------------------------------------------------------- planning
-def plan(out, trees, categories=None, max_files=None, mix=MIX, image_root=IMAGE_SAMPLES, pref_root=PREF, src_root=B1.DOLMA):
-    """Every job of the chosen trees: {kind, tree, category, src, dst, (mask), size (Budgie 1 tokens, for ordering)}.
-    Text shards keep their path relative to src_root under out."""
+def priorities(stage, mix=MIX):
+    """({Budgie 1 file path: 0} for the files stage `stage`'s pool needs first, {category: 1} for the rest of those
+    categories): the conversion order of plan() (everything else is 2, the other trees 3)."""
+    man = json.loads((pathlib.Path(mix) / "manifest.json").read_text())
+    first = S.first_files(stage, man)
+    return {p: 0 for paths in first.values() for p in paths}, {c: 1 for c in first}
+
+
+def plan(out, trees, categories=None, max_files=None, mix=MIX, image_root=IMAGE_SAMPLES, pref_root=PREF, src_root=B1.DOLMA,
+         first=None, only_first=False):
+    """Every job of the chosen trees: {kind, tree, category, src, dst, (mask), size (Budgie 1 tokens), tier}, in
+    conversion order (tier, then largest first). Text shards keep their path relative to src_root under out.
+    first: priorities() of a stage (None: all text is tier 2); only_first: just its tier-0 files."""
     jobs = []
     keep = (lambda c: True) if not categories else (lambda c: c in categories)
+    files_first, cats_first = first or ({}, {})
     if "text" in trees:
         man = json.loads((pathlib.Path(mix) / "manifest.json").read_text())
         for cat, info in man["categories"].items():
             if keep(cat):
                 for f in info["files"][:max_files]:
+                    tier = 0 if f["path"] in files_first else cats_first.get(cat, 2)
+                    if only_first and tier:
+                        continue
                     j = {"kind": "stream", "tree": "text", "category": cat, "src": f["path"], "size": f["num_tokens"],
-                         "dst": str(dst_of(f["path"], out, src_root))}
+                         "dst": str(dst_of(f["path"], out, src_root)), "tier": tier}
                     if "mask" in f:
                         j["mask"] = f["mask"]
                     jobs.append(j)
-    if "eval_long" in trees:
+    if "eval_long" in trees and not only_first:
         d = pathlib.Path(mix) / "eval_long"
         for p in sorted(d.glob("*.bin")) if d.is_dir() else []:
             mask = p.with_suffix(".mask")
             j = {"kind": "stream", "tree": "eval_long", "category": p.stem, "src": str(p), "size": p.stat().st_size // 2,
-                 "dst": str(pathlib.Path(out) / "budgie_mix" / "eval_long" / p.name)}
+                 "dst": str(pathlib.Path(out) / "budgie_mix" / "eval_long" / p.name), "tier": 3}
             if mask.exists():
                 j["mask"] = str(mask)
             jobs.append(j)
     for tree, root in (("images", image_root), ("pref", pref_root)):
-        if tree not in trees or not (pathlib.Path(root) / "manifest.json").exists():
+        if tree not in trees or only_first or not (pathlib.Path(root) / "manifest.json").exists():
             continue
         man = json.loads((pathlib.Path(root) / "manifest.json").read_text())["categories"]
         for cat, m in man.items():
@@ -271,19 +300,25 @@ def plan(out, trees, categories=None, max_files=None, mix=MIX, image_root=IMAGE_
                 for split in ("files", "eval_files"):
                     for f in m.get(split, [])[:max_files]:
                         jobs.append({"kind": "samples", "tree": tree, "category": cat, "split": split, "src": f["path"],
-                                     "size": int(f["text_tokens"]), "dst": str(pathlib.Path(out) / tree / cat / pathlib.Path(f["path"]).name)})
-    return sorted(jobs, key=lambda j: -j["size"])
+                                     "size": int(f["text_tokens"]), "tier": 3,
+                                     "dst": str(pathlib.Path(out) / tree / cat / pathlib.Path(f["path"]).name)})
+    return sorted(jobs, key=lambda j: (j["tier"], -j["size"]))
+
+
+def done_results(jobs):
+    """{dst: stats} of the jobs whose done marker exists."""
+    out = {}
+    for j in jobs:
+        done = pathlib.Path(j["dst"] + ".done.json")
+        if done.exists():
+            out[j["dst"]] = json.loads(done.read_text())
+    return out
 
 
 def run(jobs, workers):
     """Run the jobs not done yet; logs progress. Returns {dst: stats} of every job."""
-    results, todo = {}, []
-    for j in jobs:
-        done = pathlib.Path(j["dst"] + ".done.json")
-        if done.exists():
-            results[j["dst"]] = json.loads(done.read_text())
-        else:
-            todo.append(j)
+    results = done_results(jobs)
+    todo = [j for j in jobs if j["dst"] not in results]
     total = sum(j["size"] for j in todo)
     log(f"{len(jobs)} files, {len(jobs) - len(todo)} already done; {len(todo)} to convert ({total / 1e9:.2f}B Budgie 1 tokens), "
         f"{workers} processes")
@@ -324,40 +359,43 @@ def _sum_stats(rows):
     return out
 
 
-def finalize(out, jobs, results, mix=MIX, vocab_size=None):
-    """Manifests, eval set, blocklist and stats.json for the complete categories."""
+def finalize(out, jobs, mix=MIX, vocab_size=None):
+    """Manifests, eval set, blocklist and stats.json from every job of `jobs` (the full plan) that is done."""
     out = pathlib.Path(out)
+    results = done_results(jobs)
     from .encoding import Encoder
     vocab_size = vocab_size or Encoder(TOKENIZER_DIR).vocab_size
     by_cat = {}
     for j in jobs:
         by_cat.setdefault((j["tree"], j["category"]), []).append(j)
+    started = {k for k, js in by_cat.items() if any(j["dst"] in results for j in js)}
     complete = {k for k, js in by_cat.items() if all(j["dst"] in results for j in js)}
     summary = {"created": datetime.now(timezone.utc).isoformat(), "tokenizer_dir": MANIFEST_TOKENIZER_DIR,
                "vocab_size": vocab_size, "dtype": "uint32", "categories": {},
                "incomplete": sorted(f"{t}/{c}" for t, c in set(by_cat) - complete)}
 
-    text = sorted(c for t, c in complete if t == "text")
+    text = sorted(c for t, c in started if t == "text")
     if text:
         old = json.loads((pathlib.Path(mix) / "manifest.json").read_text())
         cats = {}
         for cat in text:
-            src_files = {f["path"]: f for f in old["categories"][cat]["files"]}
             files, rows = [], []
             for j in sorted(by_cat["text", cat], key=lambda j: j["src"]):
+                if j["dst"] not in results:
+                    continue
                 st = results[j["dst"]]
                 entry = {"path": j["dst"], "num_tokens": st["num_tokens"]}
                 if "mask" in st:
                     entry["mask"] = st["mask"]
-                entry.update(docs=st["docs"], holdout_start=st["holdout_start"], old_path=j["src"],
-                             old_tokens=src_files[j["src"]]["num_tokens"])
+                entry.update(docs=st["docs"], holdout_start=st["holdout_start"], old_path=j["src"], old_tokens=st["old_tokens"])
                 files.append(entry)
                 rows.append(st)
-            info = {"num_files": len(files), "total_tokens": sum(f["num_tokens"] for f in files), "files": files}
+            info = {"num_files": len(files), "total_tokens": sum(f["num_tokens"] for f in files), "files": files,
+                    "complete": ("text", cat) in complete, "files_total": len(by_cat["text", cat])}
             info.update({k: old["categories"][cat][k] for k in CATEGORY_KEYS if k in old["categories"][cat]})
             info["stats"] = _sum_stats(rows)
             cats[cat] = info
-            summary["categories"][f"text/{cat}"] = info["stats"]
+            summary["categories"][f"text/{cat}"] = {**info["stats"], "complete": info["complete"]}
         manifest = {"tokenizer_dir": MANIFEST_TOKENIZER_DIR, "vocab_size": vocab_size, "dtype": "uint32",
                     "created": summary["created"], "built_from": str(pathlib.Path(mix) / "manifest.json"),
                     "converted_by": "data/retokenize.py", "holdout": "per file: holdout_start (Budgie 1's last 1%, mapped)",
@@ -367,22 +405,27 @@ def finalize(out, jobs, results, mix=MIX, vocab_size=None):
         _eval_set(out, manifest, mix)
         _blocklist(out, manifest, mix)
 
-    for t, c in sorted(complete):
-        if t == "eval_long":
-            summary["categories"][f"eval_long/{c}"] = _sum_stats([results[j["dst"]] for j in by_cat[t, c]])
+    long_cats = sorted(c for t, c in complete if t == "eval_long")
+    for c in long_cats:
+        summary["categories"][f"eval_long/{c}"] = _sum_stats([results[j["dst"]] for j in by_cat["eval_long", c]])
+    src_long = pathlib.Path(mix) / "eval_long" / "manifest.json"
+    if long_cats and len(long_cats) == len({c for t, c in by_cat if t == "eval_long"}) and src_long.exists():
+        _write_json(out / "budgie_mix" / "eval_long" / "manifest.json",
+                    {**json.loads(src_long.read_text()), "dtype": "uint32", "tokenizer_dir": MANIFEST_TOKENIZER_DIR})
     for tree in ("images", "pref"):
         cats = sorted(c for t, c in complete if t == tree)
         if not cats:
             continue
         top = {}
         for cat in cats:
-            js = by_cat[tree, cat]
+            js = sorted(by_cat[tree, cat], key=lambda j: j["dst"])
+
             def entry(j):
                 st = results[j["dst"]]
-                e = {"path": j["dst"], "samples": st["samples"], "text_tokens": st["text_tokens"], "image_tokens": st["image_tokens"]}
-                return e
-            files = [entry(j) for j in sorted(js, key=lambda j: j["dst"]) if j["split"] == "files"]
-            evals = [entry(j) for j in sorted(js, key=lambda j: j["dst"]) if j["split"] == "eval_files"]
+                return {"path": j["dst"], "samples": st["samples"], "text_tokens": st["text_tokens"],
+                        "image_tokens": st["image_tokens"]}
+            files = [entry(j) for j in js if j["split"] == "files"]
+            evals = [entry(j) for j in js if j["split"] == "eval_files"]
             m = {"category": cat, "files": files, "eval_files": evals, "samples": sum(f["samples"] for f in files),
                  "text_tokens": sum(f["text_tokens"] for f in files), "image_tokens": sum(f["image_tokens"] for f in files),
                  "dtype": "uint32", "tokenizer_dir": MANIFEST_TOKENIZER_DIR}
@@ -394,7 +437,7 @@ def finalize(out, jobs, results, mix=MIX, vocab_size=None):
         _write_json(out / tree / "manifest.json", {"categories": top, "dtype": "uint32", "tokenizer_dir": MANIFEST_TOKENIZER_DIR,
                                                    "vocab_size": vocab_size})
     _write_json(out / "stats.json", summary)
-    log(f"finalized {len(complete)} categories into {out}" + (f"; incomplete: {summary['incomplete']}" if summary["incomplete"] else ""))
+    log(f"finalized {len(started)} categories ({len(complete)} complete) into {out}")
     return summary
 
 
@@ -406,43 +449,53 @@ def _write_json(path, obj):
 
 
 def _eval_set(out, manifest, mix):
-    """eval_set.npy: Budgie 1's eval sources, EVAL_PER_SOURCE windows each from the new held-out tails, interleaved."""
+    """eval_set.npy: Budgie 1's eval sources, EVAL_PER_SOURCE windows each from the new held-out tails, interleaved
+    (window i is source i % 11, as Budgie 1's). Written once, as soon as every source has converted files; kept after
+    that, so evals stay comparable while more files are converted."""
+    dst = out / "budgie_mix" / "eval_set.npy"
     src = pathlib.Path(mix) / "eval_set.sources.json"
-    if not src.exists():
+    if dst.exists() or not src.exists():
         return
     sources = json.loads(src.read_text())
     if not all(s in manifest["categories"] for s in sources):
         return
     rng = np.random.default_rng(0)
-    per = {}
+    per, where = {}, []
     for s in sources:
         files = [f for f in manifest["categories"][s]["files"] if f["num_tokens"] - f["holdout_start"] > EVAL_WINDOW]
         if not files:
-            log(f"eval set: {s} has no held-out tail longer than {EVAL_WINDOW} tokens; no eval set written")
+            log(f"eval set: {s} has no held-out tail longer than {EVAL_WINDOW} tokens yet; no eval set written")
             return
         wins = []
         for i in range(EVAL_PER_SOURCE):
             f = files[i % len(files)]
             a = int(rng.integers(f["holdout_start"], f["num_tokens"] - EVAL_WINDOW + 1))
-            wins.append(np.array(np.memmap(f["path"], dtype=np.uint32, mode="r")[a:a + EVAL_WINDOW]))
+            wins.append((np.array(np.memmap(f["path"], dtype=np.uint32, mode="r")[a:a + EVAL_WINDOW]), f["path"], a))
         per[s] = wins
-    ev = np.stack([per[s][i] for i in range(EVAL_PER_SOURCE) for s in sources]).astype(np.uint32)
-    np.save(out / "budgie_mix" / "eval_set.npy", ev)
-    (out / "budgie_mix" / "eval_set.sources.json").write_text(json.dumps(sources))
+    order = [(s, i) for i in range(EVAL_PER_SOURCE) for s in sources]
+    ev = np.stack([per[s][i][0] for s, i in order]).astype(np.uint32)
+    _write_json(out / "budgie_mix" / "eval_set.sources.json", sources)
+    _write_json(out / "budgie_mix" / "eval_set.windows.json",
+                [{"source": s, "path": per[s][i][1], "start": per[s][i][2]} for s, i in order])
+    with open(str(dst) + ".partial", "wb") as f:
+        np.save(f, ev)
+    os.replace(str(dst) + ".partial", dst)
     log(f"eval set {ev.shape} from the held-out tails of {sources}")
 
 
 def _blocklist(out, manifest, mix):
-    """long_blocklist.json with each blocked document's new shard path and start offset (same document index)."""
+    """long_blocklist.json with each blocked document's new shard path and start offset (same document index), for
+    the files converted so far; `pending` lists Budgie 1's files that are not."""
     src = pathlib.Path(mix) / "long_blocklist.json"
     if not src.exists():
         return
     old = json.loads(src.read_text())
     new_of = {f["old_path"]: f for c in manifest["categories"].values() for f in c["files"]}
-    docs = {}
+    docs, pending = {}, []
     for path, starts in old["documents"].items():
         if path not in new_of:
-            return                                   # its category is not converted yet
+            pending.append(path)
+            continue
         old_starts = B1.document_bounds(np.memmap(path, dtype=np.uint16, mode="r"))[:, 0]
         new_starts = np.load(new_of[path]["path"] + ".docs.npy")[:, 0]
         idx = np.searchsorted(old_starts, starts)
@@ -450,7 +503,8 @@ def _blocklist(out, manifest, mix):
             raise ValueError(f"long blocklist: {path} does not match its documents")
         docs[new_of[path]["path"]] = new_starts[idx].tolist()
     _write_json(out / "budgie_mix" / "long_blocklist.json",
-                {**{k: v for k, v in old.items() if k != "documents"}, "documents": docs, "converted_from": str(src)})
+                {**{k: v for k, v in old.items() if k != "documents"}, "documents": docs, "pending": pending,
+                 "converted_from": str(src)})
 
 
 def main(argv=None):
@@ -458,6 +512,8 @@ def main(argv=None):
     ap.add_argument("--out", default=str(OUT))
     ap.add_argument("--trees", default="text,eval_long,images,pref")
     ap.add_argument("--categories", default=None, help="comma-separated category names (default: all)")
+    ap.add_argument("--stage", default=None, help="convert only the files this stage's pool needs first, then finalize")
+    ap.add_argument("--priority-stage", default="1", help="the stage whose files are converted first (order only)")
     ap.add_argument("--max-files", type=int, default=None, help="at most this many files per category (trials)")
     ap.add_argument("--workers", type=int, default=80)
     ap.add_argument("--finalize-only", action="store_true")
@@ -466,16 +522,14 @@ def main(argv=None):
     out = check_out(args.out)
     trees = set(args.trees.split(","))
     cats = set(args.categories.split(",")) if args.categories else None
-    jobs = plan(out, trees, cats, args.max_files)
+    first = priorities(args.stage or args.priority_stage)
+    jobs = plan(out, trees, cats, args.max_files, first=first, only_first=args.stage is not None)
     if not jobs:
         raise SystemExit("nothing to convert (check --trees / --categories)")
-    if args.finalize_only:
-        results = {j["dst"]: json.loads(pathlib.Path(j["dst"] + ".done.json").read_text())
-                   for j in jobs if pathlib.Path(j["dst"] + ".done.json").exists()}
-    else:
-        results = run(jobs, args.workers)
+    if not args.finalize_only:
+        run(jobs, args.workers)
     if not args.no_finalize:
-        finalize(out, jobs, results)
+        finalize(out, plan(out, {"text", "eval_long", "images", "pref"}, None, args.max_files))
 
 
 if __name__ == "__main__":

@@ -106,7 +106,7 @@ def convert_tree(src, out, workers=1, trees=("text",)):
     jobs = retokenize.plan(out, set(trees), mix=src / "budgie_mix", image_root=src / "image_samples",
                            pref_root=src / "pref", src_root=src)
     results = retokenize.run(jobs, workers)
-    retokenize.finalize(out, jobs, results, mix=src / "budgie_mix")
+    retokenize.finalize(out, jobs, mix=src / "budgie_mix")
     return jobs, results
 
 
@@ -387,28 +387,116 @@ def test_fim_window_uses_qwen_sentinels():
         assert len(d) == len(doc) + 3 and sorted(d[~np.isin(d, [fim.FIM_PREFIX, fim.FIM_MIDDLE, fim.FIM_SUFFIX])]) == list(doc)
 
 
-def test_stage_rows_follow_the_table():
-    rows = stages.row_categories("1")
+def test_stage_blocks_follow_the_table():
+    blocks = stages.block_categories("1")
     cats = stages.categories("1")
-    assert len(rows) == stages.num_rows("1") and rows.max() < len(cats)
-    assert np.array_equal(rows, stages.row_categories("1"))                  # deterministic
-    n, L = len(rows), stages.stage("1")["seq_len"]
-    # counts match the integral of the interpolated weights (sampled every 101 rows) to within 0.3%
+    assert len(blocks) == stages.num_blocks("1") and blocks.max() < len(cats)
+    assert np.array_equal(blocks, stages.block_categories("1"))              # deterministic
+    n, B = len(blocks), stages.stage("1")["block"]
+    # counts match the integral of the interpolated weights (sampled every 101 blocks) to within 0.3%
     exp = np.zeros(len(cats))
     for g in range(0, n, 101):
-        for c, w in stages.weights_at("1", (g + 0.5) * L / 1e9).items():
+        for c, w in stages.weights_at("1", (g + 0.5) * B / 1e9).items():
             exp[cats.index(c)] += w * 101
-    got = np.bincount(rows, minlength=len(cats))
+    got = np.bincount(blocks, minlength=len(cats))
     assert np.all(np.abs(got - exp) <= 0.003 * exp + 200)
-    first = rows[:1000]                                                      # the stage opens on stories only
-    assert set(cats[i] for i in np.unique(first)) == {"tinystories", "simplestories"}
+    for c in cats:                                                            # spread evenly, never clumped
+        at = np.flatnonzero(blocks == cats.index(c))
+        assert np.diff(at).max() <= 3 * n / len(at)
     assert stages.sources("1", "fim:code_fim") == ("code_fim",)
     assert "s2b_finephrase" in stages.sources("1", "finephrase")
+    ph = stages.phases("1")                                                   # 1,024 -> 2,048 -> 4,096, tiling the stage
+    assert [L for _, _, L in ph] == [1024, 2048, 4096] and ph[0][0] == 0 and ph[-1][1] == n
+    assert all(a[1] == b[0] for a, b in zip(ph, ph[1:]))
+    assert stages.seq_len_at("1", 0) == 1024 and stages.seq_len_at("1", ph[1][0]) == 2048
+    assert stages.seq_len_at("1", ph[1][0] - 1) == 1024 and stages.seq_len_at("1", n - 1) == 4096
+
+
+def test_first_files_cover_the_demand():
+    man = {"categories": {}}
+    B = stages.stage("1")["block"]
+    for c in {s for name in stages.categories("1") for s in stages.sources("1", name)} | set(stages.EVAL_SOURCES):
+        man["categories"][c] = {"total_tokens": 100 * 10**9,
+                                "files": [{"path": f"/x/{c}_{i:04d}.bin", "num_tokens": 10**9} for i in range(100)]}
+    man["categories"]["babylm"] = {"total_tokens": 10**8, "files": [{"path": "/x/babylm_0000.bin", "num_tokens": 10**8}]}
+    first = stages.first_files("1", man)
+    dem = stages.demand("1")
+    for c, k in dem.items():
+        srcs = stages.sources("1", c)
+        got = sum(len(first[s]) for s in srcs) * 10**9
+        assert got >= 2 * k * B                                              # 2x the stage's demand
+        assert got <= 2 * k * B + len(srcs) * 10**9 + 10**9                  # and not much more
+        for s in srcs:
+            idx = sorted(int(p[-8:-4]) for p in first[s])
+            assert idx[0] == 0 and (len(idx) == 1 or idx[-1] == 99)          # spread over the whole file list
+    assert first["babylm"] == ["/x/babylm_0000.bin"] and first["tinystories"] == [f"/x/tinystories_{i:04d}.bin" for i in range(100)][:len(first["tinystories"])]
+    files0, cats1 = {p: 0 for ps in first.values() for p in ps}, {c: 1 for c in first}
+    assert set(cats1) >= set(stages.EVAL_SOURCES) and len(files0) == sum(map(len, first.values()))
+
+
+def test_priority_order_and_partial_manifest(tmp_path, tok1, monkeypatch):
+    files = lambda c, n: [([b1_plain(tok1, f"{c} file {i} text {k}") for k in range(20)], None) for i in range(n)]
+    src = make_mix(tmp_path / "src", {"a": files("a", 4), "b": files("b", 2), "c": files("c", 1)})
+    man = json.loads((src / "budgie_mix" / "manifest.json").read_text())
+    a_files = [f["path"] for f in man["categories"]["a"]["files"]]
+    first = ({a_files[0]: 0, a_files[3]: 0}, {"a": 1})                         # as priorities() gives them
+    out = tmp_path / "out"
+    jobs = retokenize.plan(out, {"text"}, mix=src / "budgie_mix", src_root=src, first=first)
+    assert [j["tier"] for j in jobs] == [0, 0, 1, 1, 2, 2, 2]
+    assert {j["src"] for j in jobs[:2]} == {a_files[0], a_files[3]}
+    only = retokenize.plan(out, {"text"}, mix=src / "budgie_mix", src_root=src, first=first, only_first=True)
+    assert [j["src"] for j in only] == [j["src"] for j in jobs[:2]]
+    retokenize.run(only, 1)
+    retokenize.finalize(out, jobs, mix=src / "budgie_mix")
+    new = json.loads((out / "budgie_mix" / "manifest.json").read_text())
+    assert set(new["categories"]) == {"a"}                                    # only what is converted
+    a = new["categories"]["a"]
+    assert not a["complete"] and a["num_files"] == 2 and a["files_total"] == 4
+    assert sorted(f["old_path"] for f in a["files"]) == sorted([a_files[0], a_files[3]])
+    retokenize.run(jobs, 1)                                                   # the rest; the first two are skipped
+    retokenize.finalize(out, jobs, mix=src / "budgie_mix")
+    new = json.loads((out / "budgie_mix" / "manifest.json").read_text())
+    assert all(new["categories"][c]["complete"] for c in "abc") and new["categories"]["a"]["num_files"] == 4
+
+
+def test_eval_set_and_blocklist(tmp_path, tok1, monkeypatch):
+    """The eval set is cut from held-out tails once its sources are there, and kept; the blocklist maps converted files."""
+    monkeypatch.setattr(retokenize, "EVAL_WINDOW", 32)
+    monkeypatch.setattr(retokenize, "EVAL_PER_SOURCE", 8)
+    text = lambda c, i: " ".join(f"{c}{i}w{k}" for k in range(100))
+    files = lambda c: [([b1_plain(tok1, text(c, i)) for i in range(f * 100, f * 100 + 60)], None) for f in range(2)]
+    src = make_mix(tmp_path / "src", {"p": files("p"), "q": files("q")})
+    (src / "budgie_mix" / "eval_set.sources.json").write_text(json.dumps(["p", "q"]))
+    man = json.loads((src / "budgie_mix" / "manifest.json").read_text())
+    p0, q1 = man["categories"]["p"]["files"][0]["path"], man["categories"]["q"]["files"][1]["path"]
+    starts = B1.document_bounds(np.fromfile(p0, np.uint16))[[3, 7], 0].tolist()
+    (src / "budgie_mix" / "long_blocklist.json").write_text(json.dumps({"reason": "x", "documents": {p0: starts, q1: [0]}}))
+    out = tmp_path / "out"
+    jobs = retokenize.plan(out, {"text"}, mix=src / "budgie_mix", src_root=src)
+    retokenize.run([j for j in jobs if j["src"] != q1], 1)
+    retokenize.finalize(out, jobs, mix=src / "budgie_mix")
+    ev = np.load(out / "budgie_mix" / "eval_set.npy")
+    assert ev.shape == (2 * retokenize.EVAL_PER_SOURCE, retokenize.EVAL_WINDOW) and ev.dtype == np.uint32
+    where = json.loads((out / "budgie_mix" / "eval_set.windows.json").read_text())
+    new = json.loads((out / "budgie_mix" / "manifest.json").read_text())["categories"]
+    hold = {f["path"]: f["holdout_start"] for c in new.values() for f in c["files"]}
+    for k, w in enumerate(where):                                             # interleaved, from held-out tails only
+        assert w["source"] == ["p", "q"][k % 2] and w["start"] >= hold[w["path"]]
+        assert np.array_equal(ev[k], np.fromfile(w["path"], np.uint32)[w["start"]:w["start"] + ev.shape[1]])
+    bl = json.loads((out / "budgie_mix" / "long_blocklist.json").read_text())
+    assert bl["pending"] == [q1]
+    newp0 = next(f for f in new["p"]["files"] if f["old_path"] == p0)
+    assert bl["documents"][newp0["path"]] == np.load(newp0["path"] + ".docs.npy")[[3, 7], 0].tolist()
+    retokenize.run(jobs, 1)
+    retokenize.finalize(out, jobs, mix=src / "budgie_mix")
+    assert np.array_equal(np.load(out / "budgie_mix" / "eval_set.npy"), ev)  # kept while more files arrive
+    assert json.loads((out / "budgie_mix" / "long_blocklist.json").read_text())["pending"] == []
 
 
 @pytest.fixture
 def tiny_stage(monkeypatch):
-    stage = {"seq_len": 64, "points": [(0.0, {"a": 0.5, "fim:c": 0.5}), (64 * 300 / 1e9, {"a": 0.2, "b": 0.6, "fim:c": 0.2})],
+    stage = {"block": 64, "seq_lens": [(0.0, 16), (64 * 100 / 1e9, 32), (64 * 200 / 1e9, 64)],
+             "points": [(0.0, {"a": 0.5, "fim:c": 0.5}), (64 * 300 / 1e9, {"a": 0.2, "b": 0.6, "fim:c": 0.2})],
              "sources": {"a": ("a", "a2")}, "fim_spm_rate": 0.5}
     monkeypatch.setitem(stages.STAGES, "t", stage)
     monkeypatch.setitem(stages.STAGES, "u", {**stage, "points": [(0.0, {"a": 1.0}), (64 * 50 / 1e9, {"a": 1.0})]})
@@ -424,30 +512,37 @@ def test_pool_and_reader(tmp_path, tok1, tiny_stage):
     convert_tree(src, out, workers=2)
     root = tmp_path / "pools"
     info = pools.build("t", data=out, root=root)
-    assert info["windows"] == 300 and set(info["categories"]) == {"a", "b", "fim:c"}
+    assert info["blocks"] == 300 and set(info["categories"]) == {"a", "b", "fim:c"}
+    assert info["phases"] == [[0, 100, 16], [100, 200, 32], [200, 300, 64]] or info["phases"] == [(0, 100, 16), (100, 200, 32), (200, 300, 64)]
     pool = reader.StagePool(root / "t")
-    assert len(pool) == 300
+    assert len(pool) == 300 and [pool.seq_len_at(g) for g in (0, 99, 100, 299)] == [16, 16, 32, 64]
     man = json.loads((out / "budgie_mix" / "manifest.json").read_text())["categories"]
     hold = {f["path"]: f["holdout_start"] for c in man.values() for f in c["files"]}
     seen = {}
     for name in ("a", "b", "fim:c"):
         e = info["categories"][name]
         runs = np.load(root / "t" / e["runs"])
-        assert (runs[:, 2] - runs[:, 1]).sum() == e["windows"] * 64
+        assert (runs[:, 2] - runs[:, 1]).sum() == e["blocks"] * 64
         for fi, s, t in runs:
-            path = e["files"][fi]["path"]
+            path = e["files"][fi]
             assert t <= hold[path]
             arr = np.fromfile(path, np.uint32)
             assert arr[s] == DOC_START                                     # every run starts at a document start
             seen.setdefault(path, []).append((s, t))
-    for path, rs in seen.items():                                          # no token in two windows
+    for path, rs in seen.items():                                          # no token in two blocks
         rs.sort()
         assert all(b <= c for (_, b), (c, _) in zip(rs, rs[1:]))
-    # batches: the same windows whatever the split over ranks
-    whole = pool.batch(3, 12)[0]
-    parts = np.concatenate([pool.batch(3, 12, rank=r, world=3)[0] for r in range(3)])
-    assert np.array_equal(whole, parts)
-    ids, mask, cat = pool.batch(0, 300)
+    # any window length reads the same tokens of a block; any split over ranks gives the same windows
+    plain = next(g for g in range(300) if pool.names[pool.blocks[g]] != "fim:c")
+    whole = pool.read(plain, 1, 64)[0]
+    assert np.array_equal(pool.read(plain, 1, 16)[0].reshape(1, 64), whole)
+    assert np.array_equal(pool.read(plain, 1, 32)[0].reshape(1, 64), whole)
+    together = pool.read(3, 6, 16)
+    parts = [pool.read(3, 6, 16, rank=r, world=3) for r in range(3)]
+    for k in range(3):
+        assert np.array_equal(np.concatenate([p[k] for p in parts]), together[k])
+    assert pool.read(150, 2)[0].shape == (4, 32)                             # default: the schedule's length there
+    ids, mask, cat = pool.read(0, 300, 64)
     assert ids.dtype == np.uint32 and mask.all()
     for k in range(300):
         name = pool.names[cat[k]]
@@ -457,20 +552,22 @@ def test_pool_and_reader(tmp_path, tok1, tiny_stage):
         else:
             assert not np.isin(ids[k], [fim.FIM_PREFIX]).any()
         assert decode2(text_ids[2:-2]).replace(" ", "").replace(name.split(":")[-1], "") != ""
-    assert np.array_equal(pool.window(17)[0], reader.StagePool(root / "t").window(17)[0])   # FIM is reproducible
+    fim_block = next(g for g in range(300) if pool.names[pool.blocks[g]] == "fim:c")
+    assert np.array_equal(pool.window(fim_block, 1, 32)[0], reader.StagePool(root / "t").window(fim_block, 1, 32)[0])
     # a second stage's pool never takes what the first holds
     info_u = pools.build("u", data=out, root=root)
-    taken = {(e["files"][fi]["path"], s, t) for name, e in info["categories"].items()
+    taken = {(e["files"][fi], s, t) for name, e in info["categories"].items()
              for fi, s, t in np.load(root / "t" / e["runs"])}
     for fi, s, t in np.load(root / "u" / info_u["categories"]["a"]["runs"]):
-        path = info_u["categories"]["a"]["files"][fi]["path"]
+        path = info_u["categories"]["a"]["files"][fi]
         assert not any(p == path and s < b and a < t for p, a, b in taken)
     with pytest.raises(SystemExit):
         pools.build("t", data=out, root=root)                              # exists: needs --rebuild
 
 
 def test_pool_refuses_too_little_data(tmp_path, tok1, monkeypatch):
-    monkeypatch.setitem(stages.STAGES, "big", {"seq_len": 64, "points": [(0.0, {"a": 1.0}), (64 * 10_000 / 1e9, {"a": 1.0})]})
+    monkeypatch.setitem(stages.STAGES, "big", {"block": 64, "seq_lens": [(0.0, 64)],
+                                               "points": [(0.0, {"a": 1.0}), (64 * 10_000 / 1e9, {"a": 1.0})]})
     src = make_mix(tmp_path / "src", {"a": [([b1_plain(tok1, "a few words") for _ in range(50)], None)]})
     convert_tree(src, tmp_path / "out")
     with pytest.raises(SystemExit):

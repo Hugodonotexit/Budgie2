@@ -1,26 +1,27 @@
-"""Read-once window pools of a stage over Budgie 2's converted data (docs/data.md). A simpler Budgie 2 version of Budgie 1's
+"""Read-once block pools of a stage over Budgie 2's converted data (docs/data.md). A simpler Budgie 2 version of Budgie 1's
 stage_pools/build_pools.py: the token files are not moved, a pool is an index into them.
 
     python data/pools.py --stage 1                       # -> /home/hugo/dolma_data/budgie2/stages/1/
     python data/pools.py --stage 1 --dry                 # report demand and supply only
     python data/pools.py --stage 1 --rebuild             # replace an existing pool of that stage
 
-A pool holds, for each category of the stage (stages.py), EXACTLY the windows the stage reads, from documents no other
+A pool holds, for each category of the stage (stages.py), EXACTLY the tokens the stage reads, from documents no other
 pool holds, never twice:
-    rows.npy            uint8 [windows]: the category of every window of the stage, in order (stages.row_categories).
-                        Global window g of the run is rows[g]; a trainer with R rows per step reads windows
-                        step * R ... step * R + R - 1, split over its ranks any way it likes (reader.py).
+    blocks.npy          uint8 [blocks]: the category of every block of the stage, in order (stages.block_categories).
+                        A block is `block` tokens (the stage's longest window); a window of length L is a slice of one
+                        block, so the pool serves every window length of the stage's schedule (reader.py)
     <category>.runs.npy int64 [k, 3]: (file, start, end) token ranges of whole documents, ~CHUNK tokens of consecutive
-                        documents per run, shuffled; the category's i-th window is tokens [i * L, (i + 1) * L) of its
-                        runs laid end to end (the last run is cut where the demand ends).
-    pool.json           version, stage, seq_len, windows, the categories (index order) with their files (path,
-                        num_tokens: the reader refuses data that changed), demand, supply and repeat factor.
-Since the category of every window is fixed by the table (no random draws), a pool does not depend on the number of
-GPUs or the batch size, and a resumed run finds its place from the step alone.
+                        documents per run, shuffled; the category's i-th block is tokens [i * block, (i + 1) * block) of
+                        its runs laid end to end (the last run is cut where the demand ends)
+    pool.json           version, stage, block, seq_lens and phases, blocks, the categories (index order) with their files
+                        (paths, token counts and masks: the reader refuses data that changed), demand, supply, repeat
+Since the category of every block is fixed by the table (no random draws), a pool does not depend on the number of GPUs,
+the batch size or the window length, and a resumed run finds its place from the number of blocks it has read.
 
 Excluded: held-out tails (everything from a file's holdout_start, retokenize.py), documents of every other pool under
 the same root (each stage reads data no other stage reads), and the long-context blocklist's documents. A category whose
-sources hold fewer tokens than it needs is an error unless --allow-repeat (then its windows wrap around: seen twice).
+sources hold fewer tokens than it needs is an error unless --allow-repeat (then its blocks wrap around: seen twice).
+Categories that are only partly converted (retokenize.py --stage) are used as far as they are converted.
 """
 
 import argparse
@@ -68,22 +69,21 @@ def overlaps(docs, seen):
     return (k > 0) & (ends[np.maximum(k - 1, 0)] > docs[:, 0])
 
 
-def free_chunks(docs, free, rng):
-    """Runs of consecutive free documents (rows [file, start, end]) cut into ~CHUNK-token chunks of whole documents,
+def free_chunks(docs, rng):
+    """Runs of consecutive documents (rows [file, start, end]) cut into ~CHUNK-token chunks of whole documents,
     shuffled. (Budgie 1's build_pools.free_chunks.)"""
-    sel = docs[free]
-    if not len(sel):
+    if not len(docs):
         return np.zeros((0, 3), np.int64)
-    brk = np.concatenate([[True], (sel[1:, 0] != sel[:-1, 0]) | (sel[1:, 1] != sel[:-1, 2])])
+    brk = np.concatenate([[True], (docs[1:, 0] != docs[:-1, 0]) | (docs[1:, 1] != docs[:-1, 2])])
     run = np.cumsum(brk) - 1
-    tok = sel[:, 2] - sel[:, 1]
+    tok = docs[:, 2] - docs[:, 1]
     cum = np.cumsum(tok)
     run_base = (cum - tok)[brk][run]
     chunk_id = run * (1 << 24) + (cum - tok - run_base) // CHUNK
     starts = np.concatenate([[True], chunk_id[1:] != chunk_id[:-1]])
     first = np.flatnonzero(starts)
-    last = np.append(first[1:], len(sel)) - 1
-    chunks = np.column_stack([sel[first, 0], sel[first, 1], sel[last, 2]]).astype(np.int64)
+    last = np.append(first[1:], len(docs)) - 1
+    chunks = np.column_stack([docs[first, 0], docs[first, 1], docs[last, 2]]).astype(np.int64)
     return chunks[rng.permutation(len(chunks))]
 
 
@@ -114,16 +114,19 @@ def other_pools(root, stage):
             continue
         pool = json.loads((d / "pool.json").read_text())
         for c, e in pool["categories"].items():
-            runs = np.load(d / e["runs"])
-            for fi, a, b in runs:
-                out.setdefault(e["files"][int(fi)]["path"], []).append((int(a), int(b)))
+            for fi, a, b in np.load(d / e["runs"]):
+                out.setdefault(e["files"][int(fi)], []).append((int(a), int(b)))
     return {k: np.asarray(v, np.int64) for k, v in out.items()}
 
 
 def blocklist(data):
-    """{file path: document starts} no window may come from (budgie_mix/long_blocklist.json, if converted)."""
+    """{file path: document starts} no window may come from (budgie_mix/long_blocklist.json), and the Budgie 1 files
+    the blocklist names that are not converted yet."""
     p = pathlib.Path(data) / "budgie_mix" / "long_blocklist.json"
-    return {k: np.asarray(v, np.int64) for k, v in json.loads(p.read_text())["documents"].items()} if p.exists() else {}
+    if not p.exists():
+        return {}, None
+    j = json.loads(p.read_text())
+    return {k: np.asarray(v, np.int64) for k, v in j["documents"].items()}, set(j.get("pending", []))
 
 
 def build(stage, data=DATA, root=ROOT, seed=SEED, allow_repeat=False, dry=False, rebuild=False):
@@ -135,13 +138,16 @@ def build(stage, data=DATA, root=ROOT, seed=SEED, allow_repeat=False, dry=False,
         raise SystemExit(f"{out} already has a pool (--rebuild replaces it; a run that started on it then breaks)")
     man = json.loads((data / "budgie_mix" / "manifest.json").read_text())
     cats_man = man["categories"]
-    st, L = S.stage(stage), S.stage(stage)["seq_len"]
+    st, B = S.stage(stage), S.stage(stage)["block"]
     names = S.categories(stage)
-    rows = S.row_categories(stage)
-    need = {c: int(k) for c, k in zip(names, np.bincount(rows, minlength=len(names)))}
+    blocks = S.block_categories(stage)
+    need = {c: int(k) for c, k in zip(names, np.bincount(blocks, minlength=len(names)))}
     missing = sorted({s for c in names for s in S.sources(stage, c) if s not in cats_man})
     if missing:
         raise SystemExit(f"stage {stage}: source categories not in {data}/budgie_mix/manifest.json: {missing}")
+    partial = sorted({s for c in names for s in S.sources(stage, c) if not cats_man[s].get("complete", True)})
+    if partial:
+        log(f"stage {stage}: partly converted sources (only their converted files are used): {partial}")
     # consumers that read the same sources share one shuffled chunk list (code_fim and fim:code_fim)
     groups = {}
     for c in names:
@@ -149,8 +155,13 @@ def build(stage, data=DATA, root=ROOT, seed=SEED, allow_repeat=False, dry=False,
     used = [s for g in groups for s in g]
     if len(used) != len(set(used)):
         raise SystemExit(f"stage {stage}: a source category is in two different source lists: {groups}")
-    seen, blocked = other_pools(root, stage), blocklist(data)
-    pool = {"version": VERSION, "stage": stage, "seq_len": L, "windows": int(len(rows)), "tokens": int(len(rows)) * L,
+    seen = other_pools(root, stage)
+    blocked, pending = blocklist(data)
+    if pending is None:
+        log("no long_blocklist.json in the converted tree: no documents blocked (finalize after converting books / "
+            "cp_books / code_repos files writes it)")
+    pool = {"version": VERSION, "stage": stage, "block": B, "seq_lens": st["seq_lens"],
+            "phases": S.phases(stage), "blocks": int(len(blocks)), "tokens": int(len(blocks)) * B,
             "seed": seed, "data": str(data / "budgie_mix" / "manifest.json"), "fim_spm_rate": st.get("fim_spm_rate", 0.5),
             "names": names, "categories": {}}
     runs_of = {}
@@ -158,6 +169,8 @@ def build(stage, data=DATA, root=ROOT, seed=SEED, allow_repeat=False, dry=False,
         files = [f for s in srcs for f in cats_man[s]["files"]]
         if any("mask" in f for f in files) and any(c.startswith("fim:") for c in consumers):
             raise SystemExit(f"{consumers}: FIM of a masked source")
+        if pending and any(f.get("old_path") in pending for f in files):
+            raise SystemExit(f"{consumers}: the long blocklist is not mapped for some of their files yet (finalize)")
         docs = []
         for fi, f in enumerate(files):
             d = np.load(f["path"] + ".docs.npy")
@@ -167,37 +180,38 @@ def build(stage, data=DATA, root=ROOT, seed=SEED, allow_repeat=False, dry=False,
                 keep &= ~np.isin(d[:, 0], blocked[f["path"]])
             docs.append(np.column_stack([np.full(int(keep.sum()), fi), d[keep]]))
         docs = np.concatenate(docs).astype(np.int64) if docs else np.zeros((0, 3), np.int64)
-        rng = np.random.default_rng([seed, g])
-        chunks = free_chunks(docs, np.ones(len(docs), bool), rng)
+        chunks = free_chunks(docs, np.random.default_rng([seed, g]))
         supply = int((chunks[:, 2] - chunks[:, 1]).sum()) if len(chunks) else 0
-        want = {c: need[c] * L for c in consumers}
+        want = {c: need[c] * B for c in consumers}
         scale = min(1.0, supply / max(1, sum(want.values())))
         if scale < 1.0 and not allow_repeat:
             raise SystemExit(f"stage {stage}: {consumers} need {sum(want.values()) / 1e9:.3f}B tokens, their sources {srcs} "
                              f"hold {supply / 1e9:.3f}B outside held-out tails and other pools (--allow-repeat wraps)")
         at = [0, 0]
         for c in sorted(consumers):
-            tokens = want[c] if scale >= 1.0 else max(L, int(want[c] * scale) // L * L)
+            tokens = want[c] if scale >= 1.0 else max(B, int(want[c] * scale) // B * B)
             runs_of[c] = take(chunks, at, tokens)
             got = int((runs_of[c][:, 2] - runs_of[c][:, 1]).sum()) if len(runs_of[c]) else 0
-            if got < L:
-                raise SystemExit(f"{c}: less than one {L}-token window available")
+            if got < B:
+                raise SystemExit(f"{c}: less than one {B}-token block available")
             pool["categories"][c] = {
-                "index": names.index(c), "sources": list(srcs), "runs": file_name(c), "windows": need[c],
-                "tokens": got, "supply": supply, "repeat": round(need[c] * L / got, 4),
-                "files": [{"path": f["path"], "num_tokens": f["num_tokens"], **({"mask": f["mask"]} if "mask" in f else {})}
-                          for f in files]}
-            log(f"  {c:16s} {need[c]:>10,} windows {need[c] * L / 1e9:7.3f}B of {supply / 1e9:7.3f}B free in {list(srcs)}"
-                + (f"  REPEAT x{need[c] * L / got:.2f}" if got < need[c] * L else ""))
+                "index": names.index(c), "sources": list(srcs), "runs": file_name(c), "blocks": need[c],
+                "tokens": got, "supply": supply, "repeat": round(need[c] * B / got, 4),
+                "files": [f["path"] for f in files], "file_tokens": [f["num_tokens"] for f in files],
+                "masks": [f.get("mask") for f in files]}
+            log(f"  {c:16s} {need[c]:>10,} blocks {need[c] * B / 1e9:7.3f}B of {supply / 1e9:7.3f}B free in {list(srcs)}"
+                + (f"  REPEAT x{need[c] * B / got:.2f}" if got < need[c] * B else ""))
     if dry:
         return pool
     out.mkdir(parents=True, exist_ok=True)
-    np.save(out / "rows.npy", rows)
+    for old in out.glob("*.npy"):                        # a rebuild: nothing of the old pool may stay behind
+        old.unlink()
+    np.save(out / "blocks.npy", blocks)
     for c, r in runs_of.items():
         np.save(out / file_name(c), r)
     (out / "pool.json.partial").write_text(json.dumps(pool, indent=1) + "\n")
     os.replace(out / "pool.json.partial", out / "pool.json")
-    log(f"stage {stage}: {len(rows):,} windows of {L} ({len(rows) * L / 1e9:.3f}B tokens) -> {out}")
+    log(f"stage {stage}: {len(blocks):,} blocks of {B} ({len(blocks) * B / 1e9:.3f}B tokens) -> {out}")
     return pool
 
 
