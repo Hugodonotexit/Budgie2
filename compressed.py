@@ -135,8 +135,9 @@ class CompressedAttention(nn.Module):
 
     def _view(self, f, cos, sin, past, state):
         """The keys this call's queries see, (E [B, N, D], E_end [N], IK [B, N, Di] or None, tok [B, Tw, D], tok_pos
-        [Tw]): every entry so far (rotated), and the window tokens (rotated; enough of them for this call's first
-        query). f: this call's features from position `past`; cos/sin: this call's rotary tables. `state`: the
+        [Tw], tok_start): every entry so far (rotated), and the window tokens (rotated; enough of them for this call's
+        first query). tok_start is the position of tok[0] as a Python int when tok_pos is known to be the consecutive
+        positions from it (no cache), else None: then _attend finds its window slices on the device and waits for it. f: this call's features from position `past`; cos/sin: this call's rotary tables. `state`: the
         cache's dict for this layer (None without a cache), updated in place."""
         B, T, _ = f.shape
         m, dev = self.m, f.device
@@ -155,7 +156,7 @@ class CompressedAttention(nn.Module):
         E = self._rotate(self._normed(E).to(f.dtype), cos[:, rel], sin[:, rel])
         IK = pool_blocks(*idx, self.idx_pool_bias, m)[:, done:].to(f.dtype) if self.indexed else None
         if state is None:
-            return E, ends, IK, tok, tok_pos
+            return E, ends, IK, tok, tok_pos, past
         if "E" in state:
             E, ends = torch.cat([state["E"], E], 1), torch.cat([state["E_end"], ends])
             IK = torch.cat([state["IK"], IK], 1) if self.indexed else None
@@ -166,25 +167,30 @@ class CompressedAttention(nn.Module):
         state.update(E=E, E_end=ends, IK=IK, tok=tok[:, tok.shape[1] - min(keep, tok.shape[1]):],
                      tok_pos=tok_pos[tok_pos.shape[0] - min(keep, tok_pos.shape[0]):],
                      tail=span[:, cut:], tail_start=start + cut)
-        return E, ends, IK, tok, tok_pos
+        return E, ends, IK, tok, tok_pos, None
 
     # ------------------------------------------------------------------ queries
-    def _attend(self, q, iq, iw, view, q_pos):
+    def _attend(self, q, iq, iw, view, q_pos, q_start):
         """q [B, H, Tq, D] (normed, rotated), iq [B, Tq, Hi, Di] / iw [B, Tq, Hi] (CSA) at positions q_pos [Tq].
-        Returns (out [B, H, Tq, D] before the inverse rotation, KL sum, queries counted)."""
-        E, E_end, IK, tok, tok_pos = view
+        q_start: q_pos[0] as a Python int. Returns (out [B, H, Tq, D] before the inverse rotation, KL sum, queries counted)."""
+        E, E_end, IK, tok, tok_pos, tok_start = view
         B, H, Tq, D = q.shape
         N, w = E.shape[1], self.window
         want_aux = self.indexed and torch.is_grad_enabled() and self.training
-        kl_sum, kl_n = q.new_zeros((), dtype=torch.promote_types(q.dtype, torch.float32)), 0
+        kl_sum, kl_n = q.new_zeros((), dtype=torch.promote_types(q.dtype, torch.float32)), 0       # kl_n: int, or a tensor with aux
         outs = []
         hi = torch.promote_types(q.dtype, torch.float32)
         Ef, tokf = E.to(hi), tok.to(hi)
         for s in range(0, Tq, QUERY_CHUNK):
             e = min(s + QUERY_CHUNK, Tq)
             qp = q_pos[s:e]
-            w_lo = int(torch.searchsorted(tok_pos, qp[0] - w + 1))
-            w_hi = int(torch.searchsorted(tok_pos, qp[-1], right=True))
+            if tok_start is not None:       # consecutive positions known on the host: no device read-back (CUDA graphs)
+                first, last = q_start + s, q_start + e - 1
+                w_lo = min(max(first - w + 1 - tok_start, 0), tok.shape[1])
+                w_hi = min(max(last - tok_start + 1, 0), tok.shape[1])
+            else:
+                w_lo = int(torch.searchsorted(tok_pos, qp[0] - w + 1))
+                w_hi = int(torch.searchsorted(tok_pos, qp[-1], right=True))
             win_ok = (qp[:, None] - tok_pos[None, w_lo:w_hi] < w) & (tok_pos[None, w_lo:w_hi] <= qp[:, None])   # [Tc, Tw]
             vis = (E_end[None, :] <= qp[:, None])                                                       # [Tc, N]
             sel = vis[None].expand(B, -1, -1)
@@ -216,7 +222,7 @@ class CompressedAttention(nn.Module):
                 logp = torch.log_softmax(I.masked_fill(~sel, NEG), -1)
                 kl = torch.where(sel, target * (torch.log(target.clamp_min(1e-30)) - logp), torch.zeros_like(target)).sum(-1)
                 kl_sum = kl_sum + (kl * has).sum()
-                kl_n += int(has.sum())
+                kl_n = kl_n + has.sum()                  # a tensor: counting on the host would stop the stream
         return torch.cat(outs, 2).to(q.dtype), kl_sum, kl_n
 
     def _queries(self, x, rope, cache, token_mask, sample_pos):
@@ -247,13 +253,14 @@ class CompressedAttention(nn.Module):
             out, kl, n = self._attend_fused(qh, iq, iw, view)
         else:
             compressed_kernels.PATHS["reference"] = compressed_kernels.PATHS.get("reference", 0) + 1
-            out, kl, n = self._attend(qh, iq, iw, view, torch.arange(past, past + T, device=q.device))
+            out, kl, n = self._attend(qh, iq, iw, view, torch.arange(past, past + T, device=q.device), past)
         if cos.shape[-1]:
             out = RotaryEmbedding.unapply_partial(out, cos, sin)
         # Not inside a backward pass: there this is a gradient-checkpoint recompute, whose KL was counted by the forward
         # and must still be computed (the recompute replays the forward's ops in order) but not kept, or its graph
         # would hold every query chunk's scores until the next forward (~2 GiB at 4k tokens on the full model).
-        if n and torch._C._current_graph_task_id() == -1:
+        # n is a tensor when the indexer loss was computed (kdagpu: counting on the host would stop the stream)
+        if (isinstance(n, torch.Tensor) or n) and torch._C._current_graph_task_id() == -1:
             s, c = self.aux if self.aux is not None else (0.0, 0)
             self.aux = (s + kl, c + n)
         return out.transpose(1, 2).reshape(B, T, -1)
@@ -268,7 +275,7 @@ class CompressedAttention(nn.Module):
 
     def _attend_fused(self, qh, iq, iw, view):
         """_attend through the kernels; same returns."""
-        E, _, IK, tok, _ = view
+        E, _, IK, tok, *_ = view
         want_aux = self.indexed and torch.is_grad_enabled() and self.training
         scale_i = (self.index_dim * self.index_heads) ** -0.5 if self.indexed else None
         out, kl, n = compressed_kernels.attend(qh.transpose(1, 2), iq, iw, E, IK, tok, self.sinks, self.m, self.window,

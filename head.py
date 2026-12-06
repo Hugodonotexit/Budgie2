@@ -61,7 +61,7 @@ class AdaptiveSoftmaxHead(nn.Module):
         head, tails = self._logits(h, table)
         head = self._cap(head)
         if tails:
-            cluster = torch.bucketize(tgt, torch.tensor(cuts[1:-1], device=tgt.device), right=True)
+            cluster = torch.bucketize(tgt, self._bounds(tgt.device), right=True)
             head_idx = torch.where(cluster == 0, tgt, cuts[1] + cluster - 1)
         else:
             cluster, head_idx = torch.zeros_like(tgt), tgt

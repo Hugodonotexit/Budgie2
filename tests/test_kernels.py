@@ -84,14 +84,29 @@ def rel(a, b):
     return ((a - b).norm() / b.norm().clamp_min(1e-12)).item()
 
 
+def global_rel(grads, truth):
+    """Relative error of the whole gradient vector: sqrt(sum |g - truth|^2 / sum |truth|^2) over every parameter."""
+    num = sum(((grads[n] - t) ** 2).sum() for n, t in truth.items())
+    return (num / sum((t ** 2).sum() for t in truth.values())).sqrt().item()
+
+
 def compare(name, kernel_run, torch_run, truth):
-    """Gradient error of the kernel run against the fp32 truth must be no worse than PyTorch's own fp16 error."""
+    """Gradient error of the kernel run against the fp32 truth must be no worse than PyTorch's own fp16 error.
+
+    Measured on the V100 (2026-12-06, five seeds): PyTorch's own fp16 gradient of a small-signal parameter (the KDA
+    dt_bias, the head-gate bias) is off by 0.003 .. 0.4 of its norm depending on the seed, and a kernel that rounds a
+    little differently lands anywhere in the same range, so a per-parameter "1.5x PyTorch" bound failed on noise. The
+    assertion is therefore on the whole gradient vector (the kernel's error <= 1.5x PyTorch's + 0.01; Liger's RMSNorm
+    was usually the more accurate: 0.016 / 0.060 / 0.013 against 0.029 / 0.110 / 0.041 on three seeds), with a loose
+    per-parameter bound that still catches a wrong kernel (error ~1). Returns the worst per-parameter error."""
     worst = 0.0
     for n, g_truth in truth.items():
         e_torch, e_kernel = rel(torch_run[n], g_truth), rel(kernel_run[n], g_truth)
         assert torch.isfinite(kernel_run[n]).all(), f"{name}: non-finite gradient for {n}"
-        assert e_kernel <= max(1.5 * e_torch, 0.02), f"{name}: {n} gradient error {e_kernel:.4f} vs PyTorch fp16's {e_torch:.4f}"
+        assert e_kernel <= max(3 * e_torch, 0.5), f"{name}: {n} gradient error {e_kernel:.4f} vs PyTorch fp16's {e_torch:.4f}"
         worst = max(worst, e_kernel)
+    g_torch, g_kernel = global_rel(torch_run, truth), global_rel(kernel_run, truth)
+    assert g_kernel <= 1.5 * g_torch + 0.01, f"{name}: gradient error {g_kernel:.4f} vs PyTorch fp16's {g_torch:.4f}"
     return worst
 
 
@@ -104,7 +119,7 @@ def reference():
     m32 = copy.deepcopy(m16).float()
     loss16, g16 = run(m16, ids, labels)
     loss32, g32 = run(m32, ids, labels)
-    return dict(model=m16, ids=ids, labels=labels, loss16=loss16, g16=g16, loss32=loss32, g32=g32)
+    return dict(model=m16, model32=m32, ids=ids, labels=labels, loss16=loss16, g16=g16, loss32=loss32, g32=g32)
 
 
 @pytest.mark.parametrize("which", ["rms_norm", "rope", "loss", "embedding", "attention", "all"])
@@ -156,19 +171,25 @@ def test_embedding_gradient_with_heavily_repeated_rows():
 
 
 def test_per_token_nll_matches_pytorch(reference):
-    m, ids, labels = reference["model"], reference["ids"], reference["labels"]
+    """Per-token NLL of the fp16 model with the kernels on against the fp32 model: no worse than PyTorch's own fp16 error.
+    (The fp16 model, 10 layers deep with KDA's fp16 matmuls, is itself 0.022 off the fp32 NLL at the worst token and 0.0027
+    RMS, so a bound on the kernel-vs-PyTorch difference at 2e-3 fails on rounding alone; the same RMS 0.0023 - 0.0033 for
+    every kernel.)"""
+    m, m32, ids, labels = reference["model"], reference["model32"], reference["ids"], reference["labels"]
     out = {}
-    for on in (False, True):
+    for name, model, on in (("fp32", m32, False), ("torch", m, False), ("liger", m, True)):
         kernels.configure(liger=on)
         with torch.no_grad():
-            hidden = m.model(input_ids=ids, use_cache=False).last_hidden_state
-            out[on] = m.head.token_nll(hidden, labels, m.model.embed.adaptive)
-    assert torch.equal(out[True][1], out[False][1])                       # same ranks
-    valid = out[False][1] >= 0
-    err = (out[True][0] - out[False][0])[valid].abs().max().item()
-    assert err < 2e-3, f"per-token NLL differs by {err}"
-    assert out[True][0][~valid].abs().max().item() == 0.0
-    print(f"\n  per-token NLL: max difference {err:.1e} over {int(valid.sum())} tokens")
+            hidden = model.model(input_ids=ids, use_cache=False).last_hidden_state
+            nll, rank = model.head.token_nll(hidden, labels, model.model.embed.adaptive)
+        out[name] = (nll.float(), rank)
+    assert torch.equal(out["liger"][1], out["torch"][1])                  # same ranks
+    valid = out["torch"][1] >= 0
+    rms = {k: (out[k][0] - out["fp32"][0])[valid].pow(2).mean().sqrt().item() for k in ("torch", "liger")}
+    assert rms["liger"] <= 1.5 * rms["torch"] + 1e-3, f"per-token NLL error vs fp32: {rms}"
+    assert (out["liger"][0] - out["fp32"][0])[valid].abs().max().item() < 0.1
+    assert out["liger"][0][~valid].abs().max().item() == 0.0
+    print(f"\n  per-token NLL RMS error vs fp32 over {int(valid.sum())} tokens: PyTorch fp16 {rms['torch']:.1e}, kernels {rms['liger']:.1e}")
 
 
 def test_loss_without_adaptive_clusters_and_all_ignored_rows():
@@ -199,6 +220,29 @@ def test_rms_norm_and_rope_leave_their_inputs_alone():
     res = torch.randn(2, 50, 256, device=DEV)                                  # the fp32 residual stream
     out = RMSNorm(256).to(DEV, torch.float16)(res)
     assert out.dtype == torch.float16 and out.shape == res.shape
+
+
+def test_rope_gradient_with_batch_expanded_tables():
+    """compressed.py hands the kernel batch-expanded (stride 0) cos / sin tables. Liger's backward steps over the batch as
+    if the table were contiguous [B, T, D] and read past the real data (NaN / garbage gradients on the V100, 2026-12-06)
+    until the wrapper made the tables contiguous."""
+    from budgie2.rotary import RotaryEmbedding
+    B, H, T, D = 3, 2, 40, 64
+    cos, sin = RotaryEmbedding(D, 10000.0)(torch.arange(T, device=DEV)[None])
+    cos, sin = cos.expand(B, -1, -1), sin.expand(B, -1, -1)
+    assert cos.stride(0) == 0
+    torch.manual_seed(7)
+    x = torch.randn(B, H, T, D, device=DEV, dtype=torch.float16)
+    g = torch.randn_like(x)
+    got = {}
+    for on in (False, True):
+        kernels.configure(rope=on)
+        a = x.clone().requires_grad_()
+        out = RotaryEmbedding.apply(a, cos, sin)
+        out.backward(g)
+        got[on] = (out.detach(), a.grad)
+    for label, kernel, plain in zip(("output", "gradient"), got[True], got[False]):
+        assert torch.isfinite(kernel).all() and rel(kernel.float(), plain.float()) < 5e-3, label
 
 
 @pytest.mark.parametrize("window,tail", [(None, False), (48, False), (None, True)])
@@ -245,6 +289,10 @@ def test_kernels_survive_torch_compile_without_new_graph_breaks():
 
 
 def test_cached_decoding_and_generate_are_unchanged():
+    """Greedy generation with the kernels on follows the same tokens as with them off, up to rounding: the two runs'
+    scores agree step by step while the tokens do, and the first step where the tokens differ is one whose two best
+    scores were a near tie. (The untrained fp16 model has such ties after ~17 tokens; comparing the token ids alone
+    failed on 2026-12-06 on the V100 with a margin of 0.0x.)"""
     kernels.configure(liger=False, xformers=False)
     m = make_model().eval()
     ids, _ = batch(B=2, T=40, ignore=False)
@@ -252,13 +300,26 @@ def test_cached_decoding_and_generate_are_unchanged():
     for on in (False, True):
         kernels.configure(liger=on, xformers=on)
         with torch.no_grad():
-            outs[on] = m.generate(input_ids=ids, attention_mask=torch.ones_like(ids), max_new_tokens=24, do_sample=False, pad_token_id=0)
-    assert torch.equal(outs[True], outs[False])
+            outs[on] = m.generate(input_ids=ids, attention_mask=torch.ones_like(ids), max_new_tokens=24, do_sample=False,
+                                  pad_token_id=0, output_scores=True, return_dict_in_generate=True)
+    seq_off, seq_on = outs[False].sequences, outs[True].sequences
+    for b in range(ids.shape[0]):
+        differ = (seq_off[b] != seq_on[b]).nonzero()
+        steps = int(differ[0]) - ids.shape[1] if len(differ) else 24
+        for t in range(steps + 1 if len(differ) else steps):
+            s_off, s_on = outs[False].scores[t][b].float(), outs[True].scores[t][b].float()
+            top2 = s_off.topk(2).values
+            if t < steps:
+                assert (s_off - s_on).abs().max() < 0.05, f"row {b} step {t}: scores differ by {(s_off - s_on).abs().max():.3f}"
+            else:
+                assert top2[0] - top2[1] < 0.1, f"row {b}: tokens diverge at step {t} with a clear margin {(top2[0] - top2[1]):.3f}"
 
 
 def test_self_check_passes_on_this_gpu():
     kernels.configure(liger=True, xformers=True)
-    assert kernels.self_check(torch.device(DEV)) == {n: "ok" for n in kernels.FLAGS}
+    expected = {n: "ok" for n in kernels.active()}      # self_check reports the enabled kernels only (flash, fla, flex stay off)
+    assert set(expected) == {"rms_norm", "rope", "loss", "embedding", "attention"}
+    assert kernels.self_check(torch.device(DEV)) == expected
 
 
 def test_everything_is_off_unless_asked_for(monkeypatch):

@@ -99,6 +99,9 @@ def state_scan(M, N, S0, reverse=False, transpose=False, BV=32, BK=32):
     assert M.dtype == torch.float32 and N.dtype == torch.float32 and S0.dtype == torch.float32, "inputs must be fp32"
 
     assert K >= 16 and V >= 16, "K and V must be >= 16 (tl.dot)"
+    # Tiles no larger than the state (2026-12-06: a 16 x 16 state with the 32-wide defaults failed the assert below, and
+    # the K loop would have read past M's rows).
+    BV, BK = min(BV, V), min(BK, K)
     assert (K & (K - 1)) == 0, f"K must be a power of two, got {K}"
     assert (V & (V - 1)) == 0, f"V must be a power of two, got {V}"
     assert BV > 0 and (BV & (BV - 1)) == 0, f"BV must be a power of two, got {BV}"
