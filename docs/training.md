@@ -96,7 +96,7 @@ for the EMA weights.
   document masking. Host activation offload was slower than recomputing at every setting measured (577-1,858 ms against 666
   for recompute-all at 4 blocks x 1,024, one row) and is not used (`docs/gpu-validation.md`).
 
-### Measured on the three V100s (2026-12-06)
+### Earlier measurement on the three V100s (2026-12-06; before the Triton CSA / HCA kernels, the KDA fast paths and the recompute planner: the table above supersedes it for the stage-1 shapes, 2.5k tokens/s at 10 x 4,096 became 3.15k)
 
 Real model (default `Budgie2Config` cut to n blocks), the trainer's own loop (`train/gpu_smoke.py real`), fp16 weights,
 Muon + AdamW, ZeRO-1 over 3 ranks, Liger loss, 49,152 tokens per step (rows x length x 3 ranks), NVLink P2P, other jobs
@@ -291,8 +291,8 @@ interface without a teacher (tests, dry runs).
 
 (evaluation, checkpoints and the first step of each shape add a few percent). Reasoning:
 
-* **Most steps where steps are cheap.** A token costs 3.4x as much at 10 blocks and 4,096 tokens as at 4 blocks and 1,024
-  (2.5k against 8.4k tokens/s), so the first quarter of the tokens is trained at the cheap shape: 26% of the tokens for 12%
+* **Most steps where steps are cheap.** A token costs 2.7x as much at 10 blocks and 4,096 tokens as at 4 blocks and 1,024
+  (3.15k against 8.5k tokens/s), so the first quarter of the tokens is trained at the cheap shape: 26% of the tokens for 14%
   of the time. Depth grows at 8,000 and 14,000, when the loss curve of the shallower model has flattened (the model learns
   syntax and local statistics at 4 blocks; long-range mixers matter from 2,048 tokens up). Growth keeps the stable LR
   phase: the LR is not restarted, only re-warmed over 200 steps (`growth_warmup_steps`), and the new blocks start as
@@ -313,7 +313,7 @@ interface without a teacher (tests, dry runs).
   at every eval, so if a later stage follows, it starts from the EMA (`train/average.py export_ema`) and the decay can be
   cut shorter.
 * **Distillation**: alpha 1 -> 0 linearly by step 10,000 (the middle of phase B), or earlier through the stop rule (student
-  held-out CE <= the teacher's). The teacher must produce 8.4k tokens/s during phase A (the student's rate), 4.6k in B; it
+  held-out CE <= the teacher's). The teacher must produce 8.5k tokens/s during phase A (the student's rate), 4.6k in B; it
   is asked a step ahead from the prefetch thread, the student's per-step time is the budget. Alpha is 0 for the whole of
   phase C, where the tokens are most expensive for the student and the teacher's signal is the least needed.
 * **CSA dense** for the first 1,000 steps: the indexer trains before it selects (indexer warm-up).
