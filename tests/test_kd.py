@@ -139,7 +139,7 @@ def test_kd_loss_chunks_do_not_change_it(monkeypatch):
     valid = torch.rand(50, generator=torch.Generator().manual_seed(13)) > 0.3
     whole = kd(model, h, ids, logp, rest, valid)
     g_whole, = torch.autograd.grad(whole, h)
-    monkeypatch.setattr(head_module, "LOSS_CHUNK", 7)
+    monkeypatch.setattr(head_module, "KD_CHUNK", 7)
     chunked = kd(model, h, ids, logp, rest, valid)
     g_chunked, = torch.autograd.grad(chunked, h)
     assert torch.allclose(whole, chunked, rtol=1e-12) and torch.allclose(g_whole, g_chunked, rtol=1e-10, atol=1e-14)

@@ -9,6 +9,11 @@ from .configuration_budgie2 import Budgie2Config
 from .embeddings import AdaptiveInput
 
 LOSS_CHUNK = 2048  # tokens whose vocabulary logits exist at the same time when computing the loss
+KD_CHUNK = 512     # rows of the distillation loss at a time: a row with a top-k token in the last cluster needs [rows, 87,127]
+                   # logits in fp32 plus the soft-cap's saved tensors. Measured on the CPU in fp32 (peak RSS, 4,096 rows
+                   # through kd_loss + backward): 4.5 GB over the baseline at 2,048 rows per chunk, 1.5 GB at 512, same loss and
+                   # gradients (tests/test_kd.py). The first backward after the 4 -> 7 growth with KD on ran out of memory at
+                   # 13.1 GiB allocated in this loss's recompute (real stage-1 run, 2026-12-07, 4 rows of 2,048 per micro-batch).
 
 
 class AdaptiveSoftmaxHead(nn.Module):
@@ -269,13 +274,13 @@ class AdaptiveSoftmaxHead(nn.Module):
 
         h [N, d] hidden states; topk_ids [N, k] Budgie token ids (distinct within a row), topk_logp [N, k] and
         logp_rest [N] the teacher's log-probabilities of them and of the rest (-inf: no rest), valid [N] bool. fp32
-        math, in chunks of LOSS_CHUNK rows recomputed in backward, like loss()."""
+        math, in chunks of KD_CHUNK rows recomputed in backward."""
         rank = table.rank_of[topk_ids.to(h.device).long().clamp(0, table.rank_of.numel() - 1)]
         args = [x.to(h.device) for x in (rank, topk_logp, logp_rest, valid.bool())]
         total, count = h.new_zeros((), dtype=torch.float32), args[3].new_zeros((), dtype=torch.long)
         fn = lambda *a: self._kd_sum(*a, table)
-        for start in range(0, h.shape[0], LOSS_CHUNK):
-            chunk = [h[start:start + LOSS_CHUNK]] + [x[start:start + LOSS_CHUNK] for x in args]
+        for start in range(0, h.shape[0], KD_CHUNK):
+            chunk = [h[start:start + KD_CHUNK]] + [x[start:start + KD_CHUNK] for x in args]
             if torch.is_grad_enabled() and h.requires_grad:
                 ce, n = checkpoint(fn, *chunk, use_reentrant=False)
             else:
