@@ -102,3 +102,9 @@ gives 36M tokens/s on one rank (1,024-token windows), far above what training co
   as Budgie 1's) appears after tier 0 is converted.
 * **Vision / DPO (later stages)**: sample shards under `image_samples/` and `pref/` keep image_samples.py's format with
   uint32 tokens; the packer expands image segments with Budgie 2's ids and may use `<base>.endloss.npy`.
+
+## Full CPU suite (final, 2026-12-06)
+
+`OMP_NUM_THREADS=4 CUDA_VISIBLE_DEVICES="" python -m pytest -q tests` in this worktree: **192 passed, 31 skipped**
+(220 s; main's 170 + the 22 data tests). Note: with six agents running pytest at once, a run with default thread
+counts oversubscribed the 88 cores (load ~170) and did not finish in 40 min; limit the threads when the machine is shared.
