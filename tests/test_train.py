@@ -642,6 +642,44 @@ def test_resume_equals_uninterrupted_run(shards, tmp_path, optimizer, monkeypatc
     torch.testing.assert_close(avg[k], (a2[k].double() + a3[k].double()).div(2).to(a2[k].dtype))
 
 
+def test_resume_from_a_stage_pool_continues_the_stream(shards, tmp_path, monkeypatch):
+    """The same equality as above for a stage that reads a block pool: a batch ramp (128 -> 256 tokens per step), a length
+    change and a growth between the checkpoint and the end. The resumed run must read the very next blocks (the stream
+    position is saved in the checkpoint and continues the ramp), so its weights, EMA and the rows it saw are the
+    uninterrupted run's."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(data, "open_pool", lambda path: FakePool(128, 40))
+    seen = []
+    real = data.TokenSampler.batch
+
+    def spy(self, step):
+        b = real(self, step)
+        seen.append((step, b.ids.copy()))
+        return b
+    monkeypatch.setattr(data.TokenSampler, "batch", spy)
+    kw = dict(steps=3, seq_len=32, save_interval=1, ema_decay=0.9, ema_interval=1, optimizer="normuon",
+              model_config=dict(synthetic.TINY_MODEL, num_blocks=2),
+              **{"stage.phases": [[1, 32], [2, 64]], "stage.tokens_per_step": 256, "stage.batch_ramp": [[0, 128], [1, 256]],
+                 "stage.growth": [[0, 1], [1, 2]], "stage.growth_warmup_steps": 2, "stage.pool_dir": "fake-pool",
+                 "stage.document_mask": "^sft"})
+    full = _run(shards, str(tmp_path / "full"), **kw)
+    full_seen, seen[:] = dict(seen), []
+    first = checkpoint_dirs(str(tmp_path / "full"))[0]
+    state = torch.load(os.path.join(first, "rank0.pt"), weights_only=False)["sampler"]
+    assert state == {"step": 1, "pool_tokens": 128}                      # one 128-token step read so far
+    os.makedirs(tmp_path / "res")
+    shutil.copytree(first, tmp_path / "res" / os.path.basename(first))
+    res = _run(shards, str(tmp_path / "res"), **kw)
+    assert sorted(step for step, _ in seen if step >= 1) == [1, 2]       # resumed at step 1 (the prefetch asks no further)
+    for step, ids in seen:
+        assert np.array_equal(ids, full_seen[step]), step
+    for (n, a), (_, b) in zip(full.model.state_dict().items(), res.model.state_dict().items()):
+        assert torch.equal(a, b), n
+    for n, v in full.ema.avg.items():
+        assert torch.equal(v, res.ema.avg[n]), n
+    assert full.scaler.state_dict() == res.scaler.state_dict()
+
+
 def _eval_set_worker(rank, world, port, data_dir, out_dir, result):
     """Both ranks call Trainer._eval_set on an output directory without an eval set; rank 1 arrives late, after rank 0 has
     already written the file (the race that used to leave rank 0 alone in a barrier)."""
