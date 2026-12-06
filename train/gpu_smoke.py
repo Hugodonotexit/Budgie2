@@ -84,10 +84,13 @@ def tiny(args):
 def real(args):
     from ..configuration_budgie2 import Budgie2Config
     vocab = Budgie2Config().vocab_size
-    rt, data_dir = _setup(args.workdir, "real", {"web": (2, 20_000_000, False)}, vocab=vocab, bos=Budgie2Config().bos_token_id,
-                          high=vocab, mean_len=3000)
+    if args.data:                              # a real data root (one category "web"): no synthetic shards
+        rt, data_dir = train.init_runtime(load_config("smoke")), args.data
+    else:
+        rt, data_dir = _setup(args.workdir, "real", {"web": (2, 20_000_000, False)}, vocab=vocab,
+                              bos=Budgie2Config().bos_token_id, high=vocab, mean_len=3000)
     out = os.path.join(args.workdir, f"real-{args.tag}")
-    if rt.rank == 0:
+    if rt.rank == 0 and not args.resume:
         shutil.rmtree(out, ignore_errors=True)
     dist.barrier()
     ov = {"data_dir": data_dir, "output_dir": out, "stage.phases": [[args.steps, args.seq]],
@@ -114,6 +117,8 @@ if __name__ == "__main__":
     ap.add_argument("--drop", type=float, default=0.0, help="stochastic depth p_max")
     ap.add_argument("--dense-steps", type=int, default=1, help="first steps with every CSA layer dense")
     ap.add_argument("--tag", default="default", help="output subdirectory name of a real run")
+    ap.add_argument("--resume", action="store_true", help="keep the run directory: continue from its newest checkpoint")
+    ap.add_argument("--data", default="", help="data root with a category 'web' to train on instead of synthetic shards")
     ap.add_argument("--overrides", default="{}")
     args = ap.parse_args()
     {"tiny": tiny, "real": real}[args.mode](args)

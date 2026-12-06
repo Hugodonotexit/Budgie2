@@ -44,7 +44,6 @@ if __name__ == "__main__" and not __package__:
     sys.exit(0)
 
 import dataclasses
-import functools
 import json
 import math
 import os
@@ -82,12 +81,15 @@ class Runtime:
 def init_runtime(cfg):
     """Rank, world and device from torchrun's environment (one process without it); the process group for world > 1
     (NCCL on GPUs, gloo on the CPU). NCCL_P2P_DISABLE and NCCL_PROTO from cfg unless already set in the environment
-    (P2P over NVLink on by default; NCCL_P2P_DISABLE=1 is the fallback should NVLink errors come back)."""
+    (P2P over NVLink on by default; NCCL_P2P_DISABLE=1 is the fallback should NVLink errors come back), and
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True when cfg.expandable_segments."""
     rank, world = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     os.environ.setdefault("NCCL_P2P_DISABLE", "1" if cfg.nccl_p2p_disable else "0")
     if cfg.nccl_proto:
         os.environ.setdefault("NCCL_PROTO", cfg.nccl_proto)
+    if cfg.expandable_segments:        # before the first CUDA allocation: less fragmentation (measured: needed at 10 x 4096)
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if torch.cuda.is_available():
         device = torch.device("cuda", local_rank)
         torch.cuda.set_device(device)
@@ -175,13 +177,27 @@ def checkpointed_layers(n_layers, fraction):
     return [i for i in range(n_layers) if math.floor((i + 1) * f + 1e-9) > math.floor(i * f + 1e-9)]
 
 
-def set_checkpointing(model, fraction):
-    """Activation checkpointing (non-reentrant) on checkpointed_layers(fraction) only; returns their indices."""
+def _checkpoint(fn, *args, **kwargs):
+    return checkpoint(fn, *args, use_reentrant=False, **kwargs)
+
+
+def set_checkpointing(model, fraction, compile=False, compile_mode=None):
+    """Activation checkpointing (non-reentrant) on checkpointed_layers(fraction) only; returns their indices.
+
+    compile: torch.compile the layers. A layer compiled on its own and then checkpointed fails in backward (the recompute
+    does not replay the compiled forward: torch.utils.checkpoint.CheckpointError), so a checkpointed layer is compiled
+    together with its checkpoint (one compiled wrapper around checkpoint(layer), shared by the layers), the others on
+    their own."""
     on = set(checkpointed_layers(len(model.model.layers), fraction))
-    fn = functools.partial(checkpoint, use_reentrant=False)
+    fn = torch.compile(_checkpoint, mode=compile_mode, dynamic=False) if compile else _checkpoint
     for i, layer in enumerate(model.model.layers):
         layer._gradient_checkpointing_func = fn
         layer.gradient_checkpointing = i in on
+        if compile:
+            if i in on:
+                layer._compiled_call_impl = None
+            elif layer._compiled_call_impl is None:
+                layer.compile(mode=compile_mode, dynamic=False)
     return sorted(on)
 
 
@@ -385,7 +401,7 @@ class Trainer:
 
     # ------------------------------------------------------------------ model installation
     def _install(self, model, owners=None, previous=None):
-        """Make `model` the run's model: train mode, compile, gradient buffers, optimizer (owners fixed by `owners`,
+        """Make `model` the run's model: train mode, gradient buffers, optimizer (owners fixed by `owners`,
         state adopted from the `previous` optimizer), gradient reducer, stochastic-depth hooks, Engram offload. Called
         at start-up and after every growth; the per-step settings (checkpointing, freeze, drop mask) follow in
         prepare()."""
@@ -398,9 +414,6 @@ class Trainer:
             dist.all_gather_object(sums, weight_checksum(model))
             if len(set(sums)) != 1:
                 raise RuntimeError(f"ranks hold different weights: {sums}")
-        if cfg.compile:
-            for layer in model.model.layers:
-                layer.compile(mode=cfg.compile_mode, dynamic=False)
         prev_engram = getattr(self, "engram", None)
         self.engram = EngramOffload(model, cfg, rt.device) if getattr(model.config, "engram_offload", False) else None
         if prev_engram is not None:
@@ -494,7 +507,7 @@ class Trainer:
         if self.shape != (blocks, seq_len):
             _, frac, off = cfg.depth_setting(blocks, seq_len)
             n_layers = len(self.model.model.layers)
-            ckpt = set_checkpointing(self.model, frac)
+            ckpt = set_checkpointing(self.model, frac, cfg.compile, cfg.compile_mode)
             if self.offload is not None:
                 self.offload.remove()
             offloaded = hooks.offload_layers(n_layers, ckpt, off)

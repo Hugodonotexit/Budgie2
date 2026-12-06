@@ -172,23 +172,25 @@ _S1_MIX = {"finephrase": 0.30, "fineweb_edu": 0.25, "web_hq": 0.10, "books": 0.0
            "cc_math": 0.03, "code_l2": 0.04, "code_l3": 0.05, "pes2o": 0.03, "arxiv": 0.02, "textbooks": 0.02}
 
 # Stage 1, the recommended schedule (docs/training.md has the reasoning and the measurements it is sized from):
-#   steps       0 - 6,000    4 blocks (0.95B), 1,024 tokens per row, batch 48k -> 98k tokens, drop path 0.1 -> 0
-#   steps   6,000 - 14,000   7 blocks (1.59B), 2,048 tokens per row, 147k tokens per step
-#   steps  14,000 - 30,000  10 blocks (2.23B), 4,096 tokens per row, 147k tokens per step
-# 4.25B tokens in all. Distillation (alpha 1 -> 0 by step 10,000, or earlier by the stop rule) from the start; CSA
-# dense for the first 1,000 steps (the indexer warm-up); LR 4e-4 (Budgie 1's RMS-matched Muon LR), re-warmed over
-# 200 steps after each growth, decayed to 10% over the last 20%.
-_S1_STEPS = 30_000
-_S1_PHASES = (Phase(6_000, 1024), Phase(8_000, 2048), Phase(16_000, 4096))
+#   steps       0 -  8,000   4 blocks (0.99B), 1,024 tokens per row, batch 49k -> 98k tokens, drop path 0.1 -> 0 by 4,000
+#   steps   8,000 - 14,000   7 blocks (1.59B), 2,048 tokens per row, 147k tokens per step
+#   steps  14,000 - 22,000  10 blocks (2.23B), 4,096 tokens per row, 147k tokens per step
+# 2.8B tokens in all, about 9 days at the measured 8.4k / 4.6k / 2.5k tokens/s of the three phases. New blocks start as
+# function-preserving copies (stack_zero, measured better than plain stacking), the LR is re-warmed over 200 steps
+# after each growth. Distillation (alpha 1 -> 0 by step 10,000, or earlier by the stop rule) from the start; CSA dense
+# for the first 1,000 steps (the indexer warm-up); LR 4e-4 (Budgie 1's RMS-matched Muon LR), constant, decayed to 10%
+# over the last 15% (the EMA covers the rest).
+_S1_STEPS = 22_000
+_S1_PHASES = (Phase(8_000, 1024), Phase(6_000, 2048), Phase(8_000, 4096))
 _S1_TOKENS = 36 * 4096          # 147,456: 12 rows of 4096 per GPU on 3 GPUs
 
 STAGES = {
     "1": Stage(name="1", phases=_S1_PHASES, tokens_per_step=_S1_TOKENS,
-               batch_ramp=((0, 48 * 1024), (1_000, 96 * 1024), (6_000, _S1_TOKENS)),
-               growth=((0, 4), (6_000, 7), (14_000, 10)), growth_init="stack", growth_freeze_steps=0,
+               batch_ramp=((0, 48 * 1024), (1_000, 96 * 1024), (8_000, _S1_TOKENS)),
+               growth=((0, 4), (8_000, 7), (14_000, 10)), growth_init="stack_zero", growth_freeze_steps=0,
                growth_warmup_steps=200, drop_path=((0, 0.1), (4_000, 0.0)),
-               mix=((0.0, _S1_MIX), (1.0, _S1_MIX)), lr=wsd(4e-4, 1000, _S1_STEPS), csa_dense_steps=1000,
-               kd=KDConfig(enabled=False, alpha_points=((0, 1.0), (10_000, 0.0)))),
+               mix=((0.0, _S1_MIX), (1.0, _S1_MIX)), lr=wsd(4e-4, 1000, _S1_STEPS, decay_fraction=0.15),
+               csa_dense_steps=1000, kd=KDConfig(enabled=False, alpha_points=((0, 1.0), (10_000, 0.0)))),
     # A few steps on whatever the data root holds; for trying a launch end to end (mix replaced by the override).
     "smoke": Stage(name="smoke", phases=(Phase(20, 4096),), tokens_per_step=_S1_TOKENS,
                    mix=((0.0, {"finephrase": 1.0}),), lr=((0, 1e-4),)),
@@ -225,9 +227,9 @@ MUON_MIN_DIM = 32
 # recomputed in backward (0 none, 1 all; spread evenly over the stack)}. A missing key falls back to the
 # TrainConfig.micro_tokens / checkpoint_fraction defaults.
 DEPTH_SETTINGS = {
-    "4x1024": {"micro_tokens": 16384, "checkpoint": 0.0},
-    "7x2048": {"micro_tokens": 8192, "checkpoint": 0.5},
-    "10x4096": {"micro_tokens": 4096, "checkpoint": 1.0},
+    "4x1024": {"micro_tokens": 16384, "checkpoint": 1.0},     # 11.8 GiB peak, 5.9 s per 49k-token step
+    "7x2048": {"micro_tokens": 8192, "checkpoint": 1.0},      # 12.9 GiB peak, 10.7 s per 49k-token step
+    "10x4096": {"micro_tokens": 4096, "checkpoint": 1.0},     # 13.9 GiB peak, 19.5 s per 49k-token step
 }
 
 
@@ -262,6 +264,8 @@ class TrainConfig:
                                          # 8.5 s/step there); True = NCCL_P2P_DISABLE=1, the documented fallback
     nccl_proto: str = "Simple"           # NCCL_PROTO (Budgie 1's final run_v100x3.sh); "" = NCCL's choice
     allreduce_bucket_elements: int = 25_000_000
+    expandable_segments: bool = True     # PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (unless set): 10 blocks x 4096
+                                         # fits in 15.7 GiB with it and runs out of memory from fragmentation without
 
     # optimizer (optim.py, muon.py)
     adam_betas: tuple = (0.9, 0.95)

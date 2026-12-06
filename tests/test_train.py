@@ -379,3 +379,20 @@ def test_eval_and_kd_stop_rule(shards, tmp_path):
     assert tr.kd_state["stopped"] and tr.kd_state["stopped_at"] == 1
     lines = [json.loads(x) for x in open(tmp_path / "o" / "metrics.jsonl")]
     assert any(r["kind"] == "eval" for r in lines) and any(r["kind"] == "train" for r in lines)
+
+
+def test_compiled_checkpointed_layers_match_eager():
+    """compile=True with activation checkpointing (set_checkpointing wraps checkpoint(layer) in one compiled function; a
+    layer compiled on its own and then checkpointed raised CheckpointError in backward on the V100) gives the eager
+    gradients: one layer checkpointed, the others not."""
+    ids = torch.from_numpy(synthetic.documents(np.random.default_rng(0), 2 * 32, 300, 1).reshape(2, 32))
+    grads = []
+    for compiled in (False, True):
+        model, _ = tiny(blocks=1)
+        train.set_checkpointing(model, 0.5, compiled)
+        loss, _ = train.forward_loss(model, ids, ids, None, 0.0)
+        loss.backward()
+        grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+    assert grads[0].keys() == grads[1].keys()
+    for n in grads[0]:
+        torch.testing.assert_close(grads[1][n], grads[0][n], rtol=1e-3, atol=1e-5, msg=n)
