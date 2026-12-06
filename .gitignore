@@ -39,3 +39,6 @@ wandb/
 .idea/
 *.swp
 .DS_Store
+
+# embed_init.py caches the Qwen-derived embedding table here (tools/init_embeddings.py)
+cache/
