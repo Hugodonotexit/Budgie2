@@ -520,10 +520,12 @@ def _run(data_dir, out, **kw):
 
 
 @pytest.mark.parametrize("optimizer", ["muon", "normuon"])
-def test_resume_equals_uninterrupted_run(shards, tmp_path, optimizer):
+def test_resume_equals_uninterrupted_run(shards, tmp_path, optimizer, monkeypatch):
     """3 steps in one go vs 1 step, checkpoint, resume, 2 more: identical weights, EMA and loss scale. The run crosses
     a length change and a growth (at step 1: the resumed run grows after loading), with stochastic depth, the stub
-    teacher, document masking and the EMA on."""
+    teacher, document masking and the EMA on. Runs on the CPU even where a GPU exists: bit equality needs deterministic
+    kernels, and the GPU backward of the CSA / HCA / KDA layers uses atomics (run-to-run noise ~1e-4)."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     kw = dict(steps=3, seq_len=32, mix=[[0.0, {"web": 0.6, "sft": 0.4}]], save_interval=1, ema_decay=0.9, ema_interval=1,
               optimizer=optimizer,
               model_config=dict(synthetic.TINY_MODEL, num_blocks=2),

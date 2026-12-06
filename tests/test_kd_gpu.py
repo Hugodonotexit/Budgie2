@@ -96,18 +96,24 @@ def test_mapped_head_equals_the_dense_mapping(teacher, batch):
         dense = teacher.maps.topk_student(logits, 64, nxt)
         target = dense[3]
     same_ids = (fast[0] == dense[0].int()).float().mean()
-    # fast[1] is stored in fp16: half an ulp is 2^-11 of the value (0.0156 / 2 for log-probabilities of 16..32 nats, which
-    # the tails of the vocabulary reach), plus the fp16 logits the two paths round differently (different matmul
-    # kernels per GPU model): compare relative to max(|logp|, 1) with 1e-3 (~2 ulp), not an absolute 1e-3.
-    dlogp = ((fast[1].float() - dense[1]).abs() / dense[1].abs().clamp_min(1.0)).max()
+    # The two paths multiply the same fp16 hidden states by the same fp16 LM-head rows in different kernels (the server's
+    # permuted, chunked head against the full head indexed afterwards), so a logit can differ by one fp16 ulp at its
+    # magnitude; Qwen's logits reach ~30 (ulp 2^-6 = 0.0156 for 16-32), and a log-probability moves by about that much
+    # (measured worst slot: 0.014, a log-prob of -2.4). The bound is 2 ulp of the largest logit, over the slots whose ids
+    # agree (where two near-tied tokens swap rank the slot holds different tokens: 0.2-0.3% of slots).
+    agree = fast[0] == dense[0].int()
+    top = logits.abs().max().float()
+    ulp = 2.0 ** (torch.floor(torch.log2(top)) - 10)
+    dlogp = (fast[1].float() - dense[1]).abs()[agree].max() / (2 * ulp)          # in units of the bound
+    print(f"\nlargest |logit| {top.item():.1f}, fp16 ulp there {ulp.item():.4f}, worst |logp diff| {dlogp.item() * 2 * ulp.item():.4f}")
     # The rest is 1 - (top-k mass), ill-conditioned in log space when tiny: compare probabilities.
-    drest = (fast[2].exp() - dense[2].exp()).abs().max()
+    drest = (fast[2].exp() - dense[2].exp()).abs().max() / (2 * ulp * dense[2].exp().max())     # in units of 2 ulp x the largest p_rest
     print(f"\nfast vs dense mapping: ids equal {same_ids:.2%}, max |logp diff| {dlogp:.2e}, max |p_rest diff| {drest:.2e}")
     finite = torch.isfinite(target)
     dtarget = (fast[3] - target)[finite].abs().max()
-    print(f"target log-prob: max |diff| {dtarget:.2e}; teacher CE on the batch "
+    print(f"drest (units of its bound) {drest.item():.3f}; target log-prob: max |diff| {dtarget:.2e}; teacher CE on the batch "
           f"{-teacher(batch)['target_logp'].nan_to_num(0).sum() / teacher(batch)['valid'].sum():.3f} nats")
-    assert same_ids > 0.97 and dlogp < 1e-3 and drest < 1e-4 and dtarget < 1e-3
+    assert same_ids > 0.97 and dlogp < 1.0 and drest < 1.0 and dtarget < 2 * ulp
     assert torch.equal(torch.isfinite(fast[3]), finite)
 
 
