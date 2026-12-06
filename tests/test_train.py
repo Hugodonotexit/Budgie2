@@ -736,3 +736,25 @@ def test_compiled_checkpointed_layers_match_eager():
     assert grads[0].keys() == grads[1].keys()
     for n in grads[0]:
         torch.testing.assert_close(grads[1][n], grads[0][n], rtol=1e-3, atol=1e-5, msg=n)
+
+
+def test_expandable_segments_set_after_cuda_init(monkeypatch):
+    """The PYTORCH_CUDA_ALLOC_CONF variable is read when CUDA initialises, which importing torchao already did by the time
+    init_runtime runs (found in a real run: the allocator was not expandable and 1.9 GiB sat reserved but unusable until
+    the 7 x 2,048 step ran out of memory), so init_runtime also hands the setting to the allocator."""
+    calls = []
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda d: None)
+    monkeypatch.setattr(torch.cuda.memory, "_set_allocator_settings", lambda s: calls.append(s))
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    train.init_runtime(load_config())
+    assert calls == ["expandable_segments:True"] and os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    calls.clear()
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:512")      # the user's own setting wins
+    train.init_runtime(load_config())
+    assert calls == [] and os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:512"
+    calls.clear()
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF")
+    train.init_runtime(load_config(overrides={"expandable_segments": False}))
+    assert calls == []

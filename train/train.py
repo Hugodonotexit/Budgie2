@@ -90,11 +90,17 @@ def init_runtime(cfg):
     os.environ.setdefault("NCCL_P2P_DISABLE", "1" if cfg.nccl_p2p_disable else "0")
     if cfg.nccl_proto:
         os.environ.setdefault("NCCL_PROTO", cfg.nccl_proto)
-    if cfg.expandable_segments:        # before the first CUDA allocation: less fragmentation (measured: needed at 10 x 4096)
-        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    want_expandable = cfg.expandable_segments and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+    if want_expandable:                # less fragmentation (measured: needed at 10 x 4096)
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     if torch.cuda.is_available():
         device = torch.device("cuda", local_rank)
         torch.cuda.set_device(device)
+        if want_expandable:
+            # The environment variable alone is too late: importing torchao (through transformers) initialises CUDA, and with
+            # it the allocator, before this function runs (a real stage-1 run reserved 1.9 GiB it never used and ran out of
+            # memory at 7 x 2,048 with 13.1 GiB allocated). The allocator accepts the setting until the first allocation.
+            torch.cuda.memory._set_allocator_settings("expandable_segments:True")
     else:
         device = torch.device("cpu")
     if world > 1 and not dist.is_initialized():
