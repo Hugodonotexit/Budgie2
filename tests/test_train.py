@@ -114,6 +114,55 @@ def _cfg(tmp, **kw):
     return load_config("smoke", synthetic.tiny_overrides(str(tmp), str(tmp), **kw))
 
 
+def test_normuon_direction_norm_and_row_normalisation():
+    """NorMuon's update has the orthogonalized update's norm (so one LR serves both), and with beta2 = 0 (v = this
+    step's mean_cols(O^2)) every row of it has the same RMS: the neuron-wise normalisation."""
+    torch.manual_seed(0)
+    c = torch.randn(3, 24, 40) * torch.rand(3, 24, 1) * 5          # rows of very different sizes
+    O = muon.newton_schulz(c, 5, torch.float32)
+    assert (O.pow(2).mean(-1).sqrt().amax(-1) / O.pow(2).mean(-1).sqrt().amin(-1)).min() > 1.1      # Muon's rows are uneven
+    v = torch.zeros(3, 24)
+    Oh = muon.normuon_direction(O, v, beta2=0.0, eps=0.0)
+    torch.testing.assert_close(Oh.norm(dim=(-2, -1)), O.norm(dim=(-2, -1)))
+    rms = Oh.pow(2).mean(-1).sqrt()
+    torch.testing.assert_close(rms, rms[..., :1].expand_as(rms))
+    torch.testing.assert_close(v, O.pow(2).mean(-1))                # updated in place
+    # with the default beta2 the second moment averages over steps and the norm still matches
+    v = torch.zeros(3, 24)
+    for k in range(3):
+        O2 = muon.newton_schulz(c + torch.randn_like(c), 5, torch.float32)
+        Oh = muon.normuon_direction(O2, v, 0.95, 1e-8)
+        torch.testing.assert_close(Oh.norm(dim=(-2, -1)), O2.norm(dim=(-2, -1)))
+
+
+def test_normuon_optimizer_step_has_muons_norm(monkeypatch):
+    """Through the trainer's optimizer: the same gradients give NorMuon and Muon updates of the same Frobenius norm per
+    matrix (no weight decay), different directions, and a per-row state."""
+    monkeypatch.setitem(__import__("budgie2.train.train_config", fromlist=["GROUPS"]).GROUPS["muon"], "weight_decay", 0.0)
+    deltas = {}
+    for name in ("muon", "normuon"):
+        model, _ = tiny(seed=3)
+        cfg = load_config("smoke", {"model_config": synthetic.TINY_MODEL, "optimizer": name})
+        opt = optim.Optimizer(model, cfg)
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+        ids = torch.from_numpy(synthetic.documents(np.random.default_rng(1), 2 * 48, 300, 1).reshape(2, 48))
+        loss, _ = train.forward_loss(model, ids, ids, None, 0.0)
+        loss.backward()
+        opt.step(1e-2, 1.0, {n for n, p in model.named_parameters() if p.grad is not None})
+        deltas[name] = {n: (p.detach() - before[n]) for n, p in model.named_parameters()}
+        if name == "normuon":
+            rows = {n: st["nv"]["v"].shape for n, st in opt.state.items() if "nv" in st}
+            assert rows and all(shape == (dict(model.named_parameters())[n].shape[0],) for n, shape in rows.items())
+        else:
+            assert not any("nv" in st for st in opt.state.values())
+    matrices = [n for n, _, g in optim.route(model) if g == "muon"]
+    assert matrices
+    for n in matrices:
+        a, b = deltas["muon"][n].norm(), deltas["normuon"][n].norm()
+        assert a > 0 and abs(a - b) / a < 1e-4, n
+        assert not torch.allclose(deltas["muon"][n], deltas["normuon"][n])
+
+
 def test_one_step_lowers_the_loss(tmp_path):
     cfg = _cfg(tmp_path)
     model, _ = tiny()
@@ -131,12 +180,12 @@ def test_one_step_lowers_the_loss(tmp_path):
     assert losses[1] < losses[0] and losses[2] < losses[1]
 
 
-def _sharded_worker(rank, world, port, out):
+def _sharded_worker(rank, world, port, out, optimizer):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.set_num_threads(1)
     dist.init_process_group("gloo", rank=rank, world_size=world)
     try:
-        cfg = load_config("smoke", {"model_config": synthetic.TINY_MODEL})
+        cfg = load_config("smoke", {"model_config": synthetic.TINY_MODEL, "optimizer": optimizer})
         results, owned = [], 0
         for w, shard in ((world, True), (1, False)):
             cfg.shard_optimizer = shard
@@ -158,7 +207,8 @@ def _sharded_worker(rank, world, port, out):
         dist.destroy_process_group()
 
 
-def test_sharded_step_equals_unsharded(tmp_path):
+@pytest.mark.parametrize("optimizer", ["muon", "normuon"])
+def test_sharded_step_equals_unsharded(tmp_path, optimizer):
     """ZeRO-1 over 2 gloo ranks: each rank steps its own parameters and broadcasts them; the weights equal those of
     one process stepping everything, bit for bit (the stochastic rounding is seeded per parameter, not per rank)."""
     if torch.cuda.is_initialized():
@@ -166,13 +216,13 @@ def test_sharded_step_equals_unsharded(tmp_path):
         # children: run the test again in a fresh interpreter that cannot see a GPU (the ranks are gloo / CPU anyway).
         import subprocess, sys
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                            f"{__file__}::test_sharded_step_equals_unsharded"],
+                            f"{__file__}::test_sharded_step_equals_unsharded[{optimizer}]"],
                            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, capture_output=True, text=True)
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         return
     out = str(tmp_path / "r.pt")
     # fork: the children inherit the `budgie2` package that conftest.py loaded (spawn would have to import it anew)
-    mp.start_processes(_sharded_worker, args=(2, 29000 + os.getpid() % 1000, out), nprocs=2, start_method="fork")
+    mp.start_processes(_sharded_worker, args=(2, 29000 + os.getpid() % 1000 + (optimizer == 'normuon'), out, optimizer), nprocs=2, start_method="fork")
     r = torch.load(out)
     assert r["same"] and 0 < r["owned"] < len(optim.route(tiny()[0]))
 
@@ -469,11 +519,13 @@ def _run(data_dir, out, **kw):
     return train.main("smoke", ov)
 
 
-def test_resume_equals_uninterrupted_run(shards, tmp_path):
+@pytest.mark.parametrize("optimizer", ["muon", "normuon"])
+def test_resume_equals_uninterrupted_run(shards, tmp_path, optimizer):
     """3 steps in one go vs 1 step, checkpoint, resume, 2 more: identical weights, EMA and loss scale. The run crosses
     a length change and a growth (at step 1: the resumed run grows after loading), with stochastic depth, the stub
     teacher, document masking and the EMA on."""
     kw = dict(steps=3, seq_len=32, mix=[[0.0, {"web": 0.6, "sft": 0.4}]], save_interval=1, ema_decay=0.9, ema_interval=1,
+              optimizer=optimizer,
               model_config=dict(synthetic.TINY_MODEL, num_blocks=2),
               **{"stage.phases": [[1, 32], [2, 64]], "stage.tokens_per_step": 256, "stage.growth": [[0, 1], [1, 2]],
                  "stage.drop_path": [[0, 0.5], [3, 0.0]], "stage.kd.enabled": True, "stage.kd.client": "stub",
@@ -491,6 +543,14 @@ def test_resume_equals_uninterrupted_run(shards, tmp_path):
     for n, v in full.ema.avg.items():
         assert torch.equal(v, res.ema.avg[n]), n
     assert full.scaler.state_dict() == res.scaler.state_dict()
+    for n, st in full.opt.state.items():                      # every moment, NorMuon's per-row second moments included
+        for k, buf in st.items():
+            if isinstance(buf, dict):
+                for kk, vv in buf.items():
+                    assert torch.equal(vv, res.opt.state[n][k][kk]), (n, k)
+    if optimizer == "normuon":
+        nv = [st["nv"]["v"] for st in full.opt.state.values() if "nv" in st]
+        assert nv and all(v.abs().sum() > 0 for v in nv)      # the second moments exist, were stepped, and were resumed
     log = open(tmp_path / "full" / "train.log").read()
     assert "GROWTH 1 -> 2" in log and "distillation" in log
     # checkpoint averaging and the EMA export load as models

@@ -154,9 +154,24 @@ What the table says:
 
 ## Optimizer
 
-Plain **Muon** (Keller Jordan's: Nesterov momentum 0.95, five quintic Newton-Schulz iterations on the Frobenius-
-normalised momentum, decoupled weight decay) for the 2-D hidden matrices; **AdamW** (betas 0.9 / 0.95, eps 1e-8) for
-everything else. Groups by parameter name (`PARAM_RULES`, first match wins):
+**NorMuon** (the default, `optimizer = "normuon"`; plain **Muon**, `optimizer = "muon"`, is kept) for the 2-D hidden matrices,
+**AdamW** (betas 0.9 / 0.95, eps 1e-8) for everything else. Muon is Keller Jordan's: Nesterov momentum 0.95, five quintic
+Newton-Schulz iterations on the Frobenius-normalised momentum, decoupled weight decay. NorMuon (Li, Liu, Liang, Chen, Zhao
+2025, arXiv 2510.05491, Algorithm 1) adds, after the orthogonalisation, a neuron-wise second moment of the update,
+`v <- beta2 v + (1 - beta2) mean_cols(O * O)` (one fp32 vector of `rows` entries per matrix, `beta2 = 0.95`, eps 1e-8),
+divides each row of O by `sqrt(v) + eps` and rescales the result to the Frobenius norm of O, so the update has Muon's size
+(one LR for both, the 0.2 RMS rule below applies to both) but no output neuron's update dominates. It runs inside the same
+batched step (same-shape matrices together), under ZeRO-1 with the owner of a matrix holding its `v` (state key `nv`; saved
+in the rank files of a checkpoint and resumed exactly, tests/test_train.py), grows with the model (new matrices start with
+zero `v`, old ones keep theirs through `adopt`), and costs 3.2% (4 blocks) / 3.7% (10 blocks) more optimizer time than Muon
+on a V100 (1,563 vs 1,514 ms and 4,036 vs 3,894 ms for all matrices on one GPU: ~0.3% of a step) and a few MB of state.
+A checkpoint of one optimizer loads into the other (missing `nv` starts at zero, an unused one is dropped).
+
+**Why it is the default.** NorMuon is the user's choice (2026-12-06), taken on the paper's evidence, not proven by our own
+test: a small A/B (a 51M-parameter model, 2 blocks, a 1,000-step plan stopped at step 300) gave held-out loss 5.2553 for
+Muon and 5.2434 for NorMuon at step 300, a gap of 0.012 from one seed, which cannot be told from noise; the real Tauon
+(erj2231/ai-projects) was far behind at step 200 (6.138 against 5.64 for NorMuon). Switch with
+`BUDGIE2_TRAIN_OVERRIDES='{"optimizer": "muon"}'`. Groups by parameter name (`PARAM_RULES`, first match wins):
 
 | group | what | optimizer | weight decay |
 |---|---|---|---|

@@ -286,6 +286,11 @@ class TrainConfig:
     # optimizer (optim.py, muon.py)
     adam_betas: tuple = (0.9, 0.95)
     adam_eps: float = 1e-8
+    optimizer: str = "normuon"           # the 2-D hidden matrices' optimizer: "normuon" (Muon + a per-neuron second-moment
+                                         # normalization of the orthogonalized update, muon.normuon_direction; the default
+                                         # by the user's decision 2026-12-06, on the paper's evidence) or "muon"
+    normuon_beta2: float = 0.95          # NorMuon's second-moment decay
+    normuon_eps: float = 1e-8
     muon_momentum: float = 0.95          # Nesterov
     muon_ns_steps: int = 5
     muon_ns_dtype: str = "float16"       # Newton-Schulz on tensor cores (the V100 has no bf16); "float32" possible

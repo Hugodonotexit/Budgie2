@@ -4,6 +4,11 @@
 
 ### Added
 
+- **NorMuon as the trainer's default matrix optimizer** (`TrainConfig.optimizer = "normuon"`, `"muon"` kept;
+  `train/muon.py normuon_direction`): Muon's orthogonalised update with a per-neuron second-moment normalisation, rescaled to
+  Muon's norm. The user's decision (2026-12-06) on the paper's evidence (arXiv 2510.05491); our small A/B (51M parameters,
+  step 300, one seed) was Muon 5.2553 vs NorMuon 5.2434, not separable from noise. Per-row state is checkpointed and
+  resumes exactly; +3-4% optimizer time.
 - `train/` (trainer): Muon + AdamW on fp16 weights with stochastic rounding, ZeRO-1, one gradient all-reduce per step,
   stage table (length phases, batch ramp, depth growth by stacking with function-preserving `stack_zero`, stochastic depth,
   LR points, KD block), weight EMA in host memory, async checkpoints with exact resume, evaluation, SIGTERM-safe stop;

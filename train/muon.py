@@ -1,4 +1,5 @@
-"""Plain Muon (Keller Jordan, 2024): the update of a 2-D weight is the orthogonalized Nesterov momentum of its gradient.
+"""Muon (Keller Jordan, 2024) and NorMuon: the update of a 2-D weight is the orthogonalized Nesterov momentum of its gradient
+(NorMuon: with a per-neuron second-moment normalization on top, `normuon_direction`).
 
     m <- beta m + (1 - beta) g                         one momentum buffer per matrix (beta 0.95)
     c  = beta m + (1 - beta) g                         Nesterov
@@ -38,6 +39,23 @@ def newton_schulz(c, steps=5, dtype=torch.float16, eps=1e-7):
         A = X @ X.mT
         X = a * X + (b * A + k * (A @ A)) @ X
     return (X.mT if tall else X).float()
+
+
+def normuon_direction(O, v, beta2=0.95, eps=1e-8):
+    """NorMuon (Li, Liu, Liang, Chen, Zhao 2025, arXiv 2510.05491, Algorithm 1) on the orthogonalized updates O
+    [..., rows, cols] (newton_schulz output, fp32): a per-neuron (row) second moment of the update
+
+        v <- beta2 v + (1 - beta2) mean_cols(O * O)            v [..., rows], updated in place, starts at zero
+        O_hat = O / (sqrt(v) + eps)
+
+    makes every output neuron's update the same size over time (the rows of an orthogonalized update are not equally
+    long), and O_hat is then rescaled to the Frobenius norm of O, so the update has Muon's size and one learning rate
+    serves both (the paper rescales to the Moonlight norm 0.2 sqrt(rows cols) instead, which is what muon_scale "rms" asks
+    of Muon here as well). Applied after the orthogonalization, the paper's default. No bias correction: the rescale
+    removes the first steps' small v. Returns O_hat, same shape."""
+    v.mul_(beta2).add_((O * O).mean(dim=-1), alpha=1 - beta2)
+    Oh = O / (v.sqrt().unsqueeze(-1) + eps)
+    return Oh * (O.norm(dim=(-2, -1), keepdim=True) / (Oh.norm(dim=(-2, -1), keepdim=True) + 1e-30))
 
 
 def update_scale(shape, mode, rms_scale):

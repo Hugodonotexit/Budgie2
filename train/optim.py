@@ -1,4 +1,4 @@
-"""The optimizer: plain Muon for hidden matrices, AdamW for the rest, stepping fp16 weights without bias; ZeRO-1
+"""The optimizer: NorMuon (default) or plain Muon for hidden matrices, AdamW for the rest, stepping fp16 weights without bias; ZeRO-1
 sharding; gradient all-reduce; the fp16 loss scaler.
 
 WEIGHTS. The model's Parameters are fp16 on the GPU and there is no fp32 master copy (2.2 B parameters: fp16 weights
@@ -10,7 +10,7 @@ whichever rank steps it, and a sharded step equals an unsharded one bit for bit.
 written exactly.
 
 UPDATE RULES (groups from train_config.PARAM_RULES / GROUPS):
-  muon   plain Muon (muon.py): Nesterov momentum (one buffer, fp16 with a per-tensor fp32 scale, or fp32), Newton-Schulz
+  muon   Muon or NorMuon (muon.py; optimizer = "normuon" adds a per-row second moment `nv`): Nesterov momentum (one buffer, fp16 with a per-tensor fp32 scale, or fp32), Newton-Schulz
          orthogonalization batched over same-shape matrices, shape-dependent scale, decoupled weight decay.
   adamw  decoupled AdamW with bias correction; moments fp32 (or fp16 + per-tensor scale).
 Gradients arrive loss-scaled in fp16; `grad_coef` (1 / scale, times the clip factor) is applied to the fp32 copy, so a
@@ -164,7 +164,7 @@ class Optimizer:
         what = ", ".join(f"{g} {n / 1e6:.1f}M" for g, n in sorted(kinds.items()))
         shard = (f"; sharded over {self.world} ranks (cost {', '.join(f'{100 * x / sum(self.load):.1f}%' for x in self.load)})"
                  if self.sharded else "")
-        return (f"optimizer: Muon (momentum {self.cfg.muon_state_dtype}, Newton-Schulz {self.cfg.muon_ns_dtype}, scale "
+        return (f"optimizer: {'NorMuon' if self.cfg.optimizer == 'normuon' else 'Muon'} (momentum {self.cfg.muon_state_dtype}, Newton-Schulz {self.cfg.muon_ns_dtype}, scale "
                 f"{self.cfg.muon_scale}) + AdamW (moments {self.cfg.adam_state_dtype}) | {what}{shard}")
 
     # ------------------------------------------------------------------ state
@@ -173,6 +173,8 @@ class Optimizer:
         st = {"t": 0}
         if kind == "muon":
             st["m"] = Stored.new(p.shape, self.cfg.muon_state_dtype, p.device)
+            if self.cfg.optimizer == "normuon":
+                st["nv"] = Stored.new((p.shape[0],), "float32", p.device)       # NorMuon's per-row second moment
         else:
             st["m"] = Stored.new(p.shape, self.cfg.adam_state_dtype, p.device)
             st["v"] = Stored.new(p.shape, self.cfg.adam_state_dtype, p.device)
@@ -213,6 +215,8 @@ class Optimizer:
                 continue
             st = self.state.get(name) or self._init_state(name, p, group)
             for k, v in src.items():
+                if k not in st:
+                    continue                    # e.g. NorMuon's "nv" in a checkpoint of plain Muon (and the reverse: starts at zero)
                 if isinstance(v, dict):
                     for kk, vv in v.items():
                         st[k][kk].copy_(vv)
@@ -256,6 +260,12 @@ class Optimizer:
                 del m, g
             U = muon.newton_schulz(torch.stack(cs), cfg.muon_ns_steps, ns_dtype if cs[0].is_cuda else torch.float32)
             del cs
+            if cfg.optimizer == "normuon":
+                v = torch.stack([self.state[name]["nv"]["v"] for name, _, _ in batch])
+                U = muon.normuon_direction(U, v, cfg.normuon_beta2, cfg.normuon_eps)
+                for (name, _, _), row in zip(batch, v):
+                    self.state[name]["nv"]["v"].copy_(row)
+                del v
             for (name, p, group), u in zip(batch, U):
                 spec = GROUPS[group]
                 glr, wd = lr * spec["lr_mult"], spec["weight_decay"]
