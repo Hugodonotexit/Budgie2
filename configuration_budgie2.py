@@ -208,6 +208,9 @@ class Budgie2Config(PretrainedConfig):
     `kda_state_dtype` is how a decoding cache stores the state: "float16" (default) with one fp32 scale per
     (head, key row), or "float32"; the arithmetic is fp32 either way. fp16 storage was measured at 7.5e-4 relative
     RMS output error after 64k decoded tokens (tests/test_kda.py), and halves the fixed part of the cache.
+    `kda_half_life_layers` (None = this model's KDA layer count) is the number of KDA layers the half-life grid is laid
+    out for: a model grown by appending blocks (train/growth.py) sets it to the full model's count, so its existing
+    layers keep their half-lives when blocks are added.
 
     CSA / HCA (compressed.py): see DEFAULT_MIXER_TYPES. The CSA indexer is trained by a KL loss towards the
     attention's own (detached) weights over the entries it selected, on a detached input, so it trains nothing
@@ -259,6 +262,7 @@ class Budgie2Config(PretrainedConfig):
         kda_head_gate=True,
         kda_output_init=1.0,
         kda_state_dtype="float16",
+        kda_half_life_layers=None,
         indexer_loss_weight=1.0,
         csa_dense=False,
         engram_orders=(2, 3, 4),
@@ -327,6 +331,7 @@ class Budgie2Config(PretrainedConfig):
         if kda_state_dtype not in KDA_STATE_DTYPES:
             raise ValueError(f"kda_state_dtype must be one of {KDA_STATE_DTYPES}, got {kda_state_dtype!r}")
         self.kda_state_dtype = kda_state_dtype
+        self.kda_half_life_layers = None if kda_half_life_layers is None else int(kda_half_life_layers)
         self.indexer_loss_weight, self.csa_dense = float(indexer_loss_weight), bool(csa_dense)
 
         self.engram_orders = [int(n) for n in engram_orders]
@@ -395,7 +400,7 @@ class Budgie2Config(PretrainedConfig):
 
     def to_dict(self):
         d = super().to_dict()
-        for key in ("rope_extension", "vision_config"):
+        for key in ("rope_extension", "vision_config", "kda_half_life_layers"):
             if d.get(key) is None:
                 d.pop(key, None)
         return d

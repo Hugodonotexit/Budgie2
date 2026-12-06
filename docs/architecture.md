@@ -200,6 +200,7 @@ and ~42 MiB of fixed state.
 | `kda_heads`, `kda_head_dim` | 24, 128 | |
 | `kda_conv_kernel`, `kda_chunk`, `kda_gate_rank` | 4, 128, 64 | |
 | `kda_half_life_range` | (16, 1048576) | the half-life grid of all KDA heads, tokens |
+| `kda_half_life_layers` | None | KDA layers the grid is laid out for (None = this model's; a model grown by appending blocks sets the full model's, train/growth.py) |
 | `kda_head_gate`, `kda_output_init` | True, 1.0 | per-head output gate; LayerScale start |
 | `kda_state_dtype` | "float16" | cached state storage ("float16" + scale or "float32") |
 | `indexer_loss_weight`, `csa_dense` | 1.0, False | CSA indexer loss weight; attend to all entries |
