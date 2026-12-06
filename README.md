@@ -141,13 +141,12 @@ and `tool` messages; see [docs/tokenizer.md](docs/tokenizer.md). No checkpoint h
 ### Images
 
 Image input is off by default (`vision_config=None`: no extra modules or keys). `model.add_vision()` gives a text
-checkpoint Budgie's own vision transformer and a projector, leaving every text weight as it is. The tower starts from
-Budgie 1's masked-autoencoder-pretrained tower with `add_vision(tower_weights=...)` ([docs/vision.md](docs/vision.md));
-without a file it is new. The projector is always new (it maps into width 1280). The tower is built from Budgie's parts (RMSNorm, QK-norm, the deep FFN)
+checkpoint Budgie's own vision transformer and a projector, both new and **trained from scratch** (no pretrained
+encoder), leaving every text weight as it is. The tower is built from Budgie's parts (RMSNorm, QK-norm, the deep FFN)
 with 2-D rotary positions, so any resolution and aspect ratio works. Most tower layers attend within 16 × 16-patch
 windows; every 4th is global, with compressed + selected attention (NSA-style, `sparse.py`) for large images, so a full screenshot costs ~30× less tower attention than full attention would. A conv stem
 replaces the patch embedding, and Q, K/V and the FFN of every tower layer read a 3 × 3 depthwise conv (the text
-model's convs, made 2-D), which helps a tower learn locality. As in Qwen3-VL / Qwen3.5, one token covers
+model's convs, made 2-D), which helps a tower trained from scratch learn locality. As in Qwen3-VL / Qwen3.5, one token covers
 32 × 32 px and each image keeps its aspect ratio, between `min_image_tokens` and `max_image_tokens` tokens (64 and
 8,192 since 2026-11-13, 4,096 before; per call with `proc(..., max_image_tokens=...)`). A 1920 × 1080 screenshot stays
 at full resolution (34 rows × 60 = 2,040 tokens), and so does a 3840 × 2160 one (68 × 120 = 8,160). For images larger
