@@ -372,6 +372,7 @@ class TeacherPool:
         self.members = []
         self.rows_served = []                      # rows scored by each member, for logging
         self.rows_dropped = 0                      # rows that got no teacher at all
+        self.last_live = time.monotonic()          # when a server was last up (or the pool was made): an outage is timed from here
         self.last_error = None
         for a in addresses:
             self.add(a)
@@ -389,7 +390,10 @@ class TeacherPool:
         self.members[member].close()
 
     def _live(self, exclude=()):
-        return [i for i, m in enumerate(self.members) if m.connected and not m.closed and i not in exclude]
+        live = [i for i, m in enumerate(self.members) if m.connected and not m.closed and i not in exclude]
+        if live:
+            self.last_live = time.monotonic()
+        return live
 
     def _rates(self, members):
         known = [self.members[i].rate for i in members if self.members[i].rate]
@@ -455,8 +459,9 @@ class TeacherPool:
                     still += self._send(ids, part.start, part.stop, (part.member,), part.errors)
                 elif self._live():
                     still += self._send(ids, part.start, part.stop, (), part.errors)
-                elif time.monotonic() - part.sent > self.wait_for_teacher:
-                    done.append(part)              # no teacher anywhere: these rows go without
+                elif time.monotonic() - self.last_live > self.wait_for_teacher:
+                    done.append(part)              # no teacher anywhere for that long: these rows go without (and so do the
+                                                   # next requests at once until a server is back: not a wait per request)
                 else:
                     still.append(part)
             parts = still

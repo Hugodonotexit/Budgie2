@@ -508,3 +508,19 @@ def test_pool_with_mixed_k_pads_with_no_mass():
         rows = out["teacher"] == 0
         assert np.isneginf(out["logp"][rows][..., 2:]).all() and np.isfinite(out["logp"][~rows]).all()
     small.close(), big.close()
+
+
+def test_pool_outage_costs_one_wait_not_one_per_request():
+    """Found in a real run with every teacher address down: each request waited wait_for_teacher from its own submission, so
+    the trainer stalled ~60 s on every second step for the whole outage. The outage is timed from when a server was last up."""
+    import time
+    with TeacherPool([("127.0.0.1", 1)], b"test-key", retry=0.05, wait_for_teacher=0.5) as pool:
+        t0 = time.monotonic()
+        pool.result(pool.submit(np.zeros((3, 4))))
+        first = time.monotonic() - t0
+        t0 = time.monotonic()
+        for _ in range(5):
+            out = pool.result(pool.submit(np.zeros((3, 4))))
+        later = time.monotonic() - t0
+        assert not out["valid"].any() and pool.stats()["rows_dropped"] == 18
+        assert first >= 0.4 and later < 0.25

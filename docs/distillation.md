@@ -174,7 +174,9 @@ times; a new server counts as the mean of the others). A server that disconnects
 for `stall_seconds` (300), loses its blocks to the others; one that comes back or is added with `pool.add(address)`
 gets rows from the next request on; `pool.retire(i)` drops one for good. If no server is up for `wait_for_teacher`
 seconds (60), the rows come back with `valid` False and the step trains on the next-token loss alone: a teacher
-outage slows nothing beyond that wait. When distillation ends, stop calling `prefetch` and close the pool (servers
+outage costs that one wait (it is timed from when a server was last up, not from each request: with every address
+closed, a real run stalled ~60 s on every second step until this was fixed), then the steps run at full speed on the
+next-token loss until a server is back. When distillation ends, stop calling `prefetch` and close the pool (servers
 can then be stopped).
 
 ## Offline cache (kd/cache.py)
