@@ -307,8 +307,9 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
 
         kd_targets (with labels, "mean" only): a teacher's soft targets as kd/teacher.py returns them, a dict of
         "ids" [B, T, k], "logp" [B, T, k], "logp_rest" [B, T], "valid" [B, T], where position t is the teacher's
-        distribution of token t + 1. With kd_alpha > 0 the loss is (1 - kd_alpha) * NLL + kd_alpha * KD
-        (head.kd_loss, over valid positions whose label is not ignored); self.lm_loss keeps the NLL, self.kd_loss the
+        distribution of token t + 1. With kd_alpha > 0 the loss is, per position, (1 - kd_alpha) * NLL + kd_alpha * KD
+        (head.kd_loss) where valid is True and the label is not ignored, and the plain NLL elsewhere (rows no teacher
+        scored keep their next-token gradient), averaged over the labelled positions; self.lm_loss keeps the NLL, self.kd_loss the
         KD cross-entropy, self.kd_kl the KL to the teacher's top-k + rest distribution and, when kd_targets has
         "target_logp", self.kd_teacher_nll the teacher's own next-token loss on those positions, for logging.
         kd_alpha = 0 (the default) is the plain loss."""
@@ -353,16 +354,20 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
         return CausalLMOutputWithPast(logits=self.head.log_probs(hidden[:, keep, :], table), past_key_values=out.past_key_values)
 
     def _distill_loss(self, hidden, labels, table, kd, alpha):
-        """(1 - alpha) * next-token NLL + alpha * distillation loss (see forward). The NLL is always computed, since it
-        is what gets logged and compared with the teacher; at alpha >= 1 without gradients."""
-        if alpha >= 1:
-            with torch.no_grad():
-                nll = self.head.loss(hidden, labels, table)
-        else:
-            nll = self.head.loss(hidden, labels, table)
+        """The distillation loss (see forward), per position: a position with teacher targets gets
+        (1 - alpha) * NLL + alpha * KD, one without (no teacher scored its row, a Budgie-only token, an image span) its
+        plain NLL, so rows the teachers could not keep up with are never dropped from the loss, not even at alpha = 1.
+        All of it is averaged over the positions with a label. The NLL over all positions is always computed, since it
+        is what gets logged and compared with the teacher; at alpha >= 1 with every position covered, without
+        gradients."""
         d, dev = hidden.shape[-1], hidden.device
         ids, logp, rest = (kd[key][:, :-1].to(dev) for key in ("ids", "logp", "logp_rest"))
-        valid = kd["valid"][:, :-1].to(dev).bool() & (labels[:, 1:].to(dev) >= 0)
+        labelled = labels[:, 1:].to(dev) >= 0
+        valid = kd["valid"][:, :-1].to(dev).bool() & labelled
+        n_kd, n_label = torch.stack([valid.sum(), labelled.sum()]).tolist()      # one host sync per step
+        covered = n_kd == n_label
+        with torch.set_grad_enabled(torch.is_grad_enabled() and (alpha < 1 or not covered)):
+            nll = self.head.loss(hidden, labels, table)
         k = ids.shape[-1]
         kd_ce = self.head.kd_loss(hidden[:, :-1].reshape(-1, d), table, ids.reshape(-1, k), logp.reshape(-1, k),
                                   rest.reshape(-1), valid.reshape(-1))
@@ -372,7 +377,14 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
             t = kd["target_logp"][:, :-1].to(dev).float()
             ok = valid & torch.isfinite(t)
             self.kd_teacher_nll = -(t.masked_fill(~ok, 0.0).sum() / ok.sum().clamp_min(1))
-        return (1 - alpha) * nll + alpha * kd_ce if alpha < 1 else kd_ce
+        if covered:
+            return (1 - alpha) * nll + alpha * kd_ce if alpha < 1 else kd_ce
+        # Partly covered: N * nll_all - alpha * K * nll_kd + alpha * K * kd, over N, with nll_kd the mean NLL of the K
+        # positions that have targets (labels of the others ignored).
+        kd_labels = labels.clone().to(dev)
+        kd_labels[:, 1:] = kd_labels[:, 1:].masked_fill(~valid, -100)
+        nll_kd = self.head.loss(hidden, kd_labels, table)
+        return nll + alpha * (n_kd / max(n_label, 1)) * (kd_ce - nll_kd)
 
 
 AutoConfig.register(Budgie2Config.model_type, Budgie2Config, exist_ok=True)

@@ -94,6 +94,14 @@ forward, mapping, top-64, copy to the host), RTX 3060 (index 0):
 | Qwen3.5-4B fp16 (for comparison) | 3060 | 2,161 | 8.6 GiB |
 | Qwen4-35B-A3B UD-Q4_K_XL, llama.cpp, every expert in CPU RAM | 3060 + 88 cores | 252 | ~3.1 GiB (nvidia-smi) |
 
+**LLM.int8 costs accuracy (review check, 2026-12-06).** On 1,024 tokens of English (Budgie-tokenized docs of this repo),
+Qwen3.5-4B in LLM.int8 differs from the same model in fp16 by a mean KL of ~0.028 nats per position (median 0.015,
+95th percentile 0.09; top-64 approximation), its target log-probability differs by 0.17 nats on average (8.6% of
+positions by more than 0.5), and its CE is +0.009 to +0.013 nats. Qwen3.5-2B fp16 against fp32 differs by 0.004 nats
+(KL 1e-5 on the 0.8B), so the quantization, not fp16, is the noise. The desktop 3060 that `nvidia-smi` reports on main
+has 12 GB, and the fp16 4B teacher peaks at 8.6 GiB there at 2,161 tokens/s (int8: 2,377), so on that card prefer fp16
+(`--model Qwen/Qwen3.5-4B`, without `--quantize 8bit`); keep 8-bit for a card under ~9 GB.
+
 Estimates (not measured):
 
 * **Qwen3.5-2B on third** (laptop 3060 6 GB): the preset peaks at 4.3 GiB, so it fits; a laptop 3060 runs at about

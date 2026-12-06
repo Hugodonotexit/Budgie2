@@ -180,11 +180,40 @@ def test_alpha_mixes_the_next_token_and_distillation_losses():
                                  kdt["logp"][:, :-1].reshape(-1, 8), kdt["logp_rest"][:, :-1].reshape(-1), valid)
     assert torch.allclose(model.lm_loss, nll.detach(), rtol=1e-12)
     assert torch.allclose(model.kd_loss, want_kd.detach(), rtol=1e-12)
-    assert torch.allclose(out.loss, 0.75 * nll + 0.25 * want_kd, rtol=1e-12)
     assert model.kd_kl < model.kd_loss                           # minus the teacher's entropy
     out.loss.backward()
-    full = model(ids, labels=labels, kd_targets=kdt, kd_alpha=1.0)
-    assert torch.allclose(full.loss, want_kd, rtol=1e-12) and full.loss.requires_grad
+    # Per position: (1 - alpha) * NLL + alpha * KD where there are targets, the plain NLL where there are none (here
+    # position 3 of row 1), averaged over the labelled positions.
+    table = model.model.embed.adaptive
+    each, rank = model.head.token_nll(model.model(ids).last_hidden_state, labels, table)
+    k = kdt["ids"].shape[-1]
+    pos_kd = reference(model, hidden, kdt["ids"][:, :-1].reshape(-1, k).long(), kdt["logp"][:, :-1].reshape(-1, k).double(),
+                       kdt["logp_rest"][:, :-1].reshape(-1).double())
+    for alpha in (0.25, 1.0):
+        got = model(ids, labels=labels, kd_targets=kdt, kd_alpha=alpha)
+        a = torch.where(valid, torch.tensor(alpha, dtype=each.dtype), torch.zeros_like(each))
+        per_position = (1 - a) * each + a * pos_kd
+        assert torch.allclose(got.loss, per_position[rank >= 0].mean(), rtol=1e-6) and got.loss.requires_grad
+    assert torch.allclose(model.kd_loss, want_kd.detach(), rtol=1e-12)     # logged over the covered positions only
+
+
+def test_uncovered_rows_train_on_the_next_token_loss_even_at_alpha_one():
+    """kd_row_fraction / a dead teacher pool leave rows without targets: they must keep their plain NLL gradient
+    (a loss averaged over the covered positions alone would drop them, and be 0 when no row has a teacher)."""
+    model = exact_model().train()
+    model.config.indexer_loss_weight = 0.0
+    ids = tokens(2, 30)
+    kdt = forward_targets(model, ids)
+    kdt["valid"][1] = False                                      # row 1 has no teacher
+    model(ids, labels=ids, kd_targets=kdt, kd_alpha=1.0).loss.backward()
+    # a row-1-only labelled batch is the plain NLL of row 1
+    only1 = ids.clone()
+    only1[0] = -100
+    mixed = model(ids, labels=only1, kd_targets=kdt, kd_alpha=1.0).loss
+    assert torch.allclose(mixed, model(ids, labels=only1).loss.double(), rtol=1e-12)   # (the float64 test model's NLL is fp32)
+    kdt["valid"][:] = False                                      # nobody does: exactly the plain loss
+    none = model(ids, labels=ids, kd_targets=kdt, kd_alpha=1.0).loss
+    assert torch.allclose(none, model(ids, labels=ids).loss.double(), rtol=1e-12) and none.requires_grad
 
 
 def test_forward_logs_the_teacher_nll_on_the_distilled_positions():
