@@ -53,7 +53,7 @@ trainer (needed for 10 x 4096; `expandable_segments` field). All fields are in `
 | 7 blocks x 2,048 | 4 rows, all | 12.9 | 10.6 | 4.6k |
 | 10 blocks x 4,096 | 1 row, all | 13.9 | 19.5 | 2.5k |
 
-10 x 4,096 does not fit 2 GPUs (static 11.0 GiB + 3.7 activations: OOM); on 3 ranks it needs the GPUs to itself (1.8 GiB slack).
+10 x 4,096 does not fit 2 GPUs (static 11.1 GiB + 3.7 activations: OOM; 10 x 2,048 on 2 GPUs: 12.8 GiB, 15.5 s per 24.6k tokens = 1.6k tok/s, ~2.4k on 3); on 3 ranks it needs the GPUs to itself (1.8 GiB slack).
 Recompute-all with the largest micro-batch beat every no-recompute setting (13.1 s/step for 1 row without recompute at
 4 x 1,024); compile is worth 2% with recompute (off by default); NS in fp16 is 4.2-4.6x faster than fp32 and within 0.6-0.9%
 of it. Growth A/B (tiny, 2 seeds): `stack_zero` beats `stack` (4.087 vs 4.403, 4.041 vs 4.123), the stage-1 default.

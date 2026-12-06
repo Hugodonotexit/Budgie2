@@ -90,7 +90,8 @@ whole step (forward + backward + all-reduce + optimizer), steady state.
 | **7 x 2,048** | **4** | **all** | **12.9** | **10.6** | **4.6k** |
 | 7 x 2,048 | 1 | half | OOM | | |
 | **10 x 4,096** | **1** | **all** | **13.9** (15.1 reserved) | **19.5** | **2.5k** |
-| 10 x 4,096 on 2 GPUs | 1 | all | OOM (static 11.0 + 3.7) | | |
+| 10 x 2,048 on 2 GPUs (24,576 tokens) | 1 | all | 12.8 | 15.5 | 1.6k |
+| 10 x 4,096 on 2 GPUs | 1 | all | OOM (static 11.1 + 3.7) | | |
 
 What the table says:
 
@@ -102,7 +103,9 @@ What the table says:
   to run like that; with recompute compile is worth 2% (5.12 against 5.20 s forward + backward), and the first step
   costs 21 s of compilation, so `compile` stays off.
 * **A 10-block model at 4,096 tokens fits 3 GPUs and not 2.** Static memory per GPU is weights 4.16 GiB + gradients 4.16
-  + optimizer state 1.82 on 3 ranks (2.73 on 2: the 2-GPU run runs out of memory at the first backward). The slack at
+  + optimizer state 1.82 on 3 ranks (2.60 on 2: at 4,096 tokens the 2-GPU run runs out of memory at the first backward;
+  at 2,048 it runs at 12.8 GiB and 1.6k tokens/s on 2 GPUs, i.e. 2.4k on 3 by linear scaling, which the 2.5k measured at 4,096
+  on 3 agrees with). The slack at
   3 ranks is 1.8 GiB of the 15.7, so a second process on the same GPU (a 1 GiB CUDA context is enough) makes it fail:
   run it alone. `expandable_segments` is on by default for this (`TrainConfig.expandable_segments`).
 * **Per-token cost is in the layers, not the trainer.** tools/profile_layers.py at 4,096 tokens: per block 35 us
@@ -114,6 +117,9 @@ What the table says:
 * The first steps of a fresh run skip a few steps on fp16 overflow while the loss scale falls from 1,024 (real text:
   one in the first 60; random tokens, whose first-token loss is 20 nats in the adaptive softmax's tail clusters, skip the
   first 4-5): that is the scaler doing its job, and 20 consecutive skips abort the run.
+* Checkpoint of the 4-block model (real size): save pauses training 1.0 s and finishes writing in 3.3 s, a resume loads in
+  17 s and continues from step 4 (LR as scheduled, loss 11.01 / 10.92 at steps 5 / 6 against 10.98-11.00 / 10.90-10.92 in
+  uninterrupted runs: fp16 summation order differs between runs; bit-exact resume is what the tiny GPU test and the CPU tests check).
 * Real text (Budgie 1's fineweb_edu retokenized with the Budgie 2 tokenizer, 30M tokens), 4 blocks x 1,024, 60 steps with
   the LR warmed to 4e-4 in 20: CE 10.99 -> 7.43, no divergence, gnorm 36 -> 4-14 (clip 1.0).
 
