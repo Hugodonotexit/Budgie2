@@ -582,3 +582,11 @@ def test_check_out_refuses_budgie1_tree():
     with pytest.raises(SystemExit):
         retokenize.check_out("/home/hugo/dolma_data/budgie_data")
     assert retokenize.check_out("/home/hugo/dolma_data/budgie2/_trial").name == "_trial"
+
+
+def test_one_conversion_per_output_tree(tmp_path):
+    held = retokenize.lock_out(tmp_path / "out")
+    with pytest.raises(SystemExit):
+        retokenize.lock_out(tmp_path / "out")
+    held.close()
+    retokenize.lock_out(tmp_path / "out").close()

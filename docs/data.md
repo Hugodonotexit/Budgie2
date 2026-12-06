@@ -130,10 +130,13 @@ python data/pools.py --stage 1
 
 ## Throughput and size (measured 2026-12-06)
 
-See NOTES-data.md for the raw numbers. One process converts ~0.4M Budgie 1 tokens/s of plain text (babylm: 155.2M
-tokens in 369 s); chats are slower (parse + render). Budgie 2 needs ~0.94-1.0x as many tokens as Budgie 1 (babylm
-0.941). Output is 4 bytes per token (uint32) plus 16 bytes per document and 1 byte per masked token, so the full
-~131B-token budgie_mix becomes **~0.5 TB** (Budgie 1's uint16 tree is ~0.26 TB); stage 1's tier 0 ~90 GB.
+See NOTES-data.md for the raw numbers. Measured on a machine loaded by other jobs (load average
+130-190 on 88 cores): plain text ~0.18-0.42M Budgie 1 tokens per process-second (fineweb_edu, 24 processes: 1.48B
+tokens in 8.2 min, 3.0M tokens/s), chats ~0.16-0.26M (sft_pt, sft_safety, sft_agentic_12b). Budgie 2 needs 0.94-1.02x
+as many tokens as Budgie 1 (babylm 0.941, fineweb_edu 0.987, chats 0.97-1.02). Output is ~4.02 bytes per token (uint32
+plus docs.npy, masks where there are any), so the whole ~138B-token conversion (budgie_mix 131B, image and pref text
+6.9B) is **~0.55 TB** and takes **~1.2-2.7 h with 80 processes** on an otherwise idle machine; stage 1's tier 0
+(22.8B tokens) ~15-30 min and ~90 GB. The longest single files (~250M tokens) take 10-35 min on one process.
 
 ## Stage 1 (proposal, retune in `data/stages.py`)
 

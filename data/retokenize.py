@@ -36,7 +36,8 @@ Finalize (after the jobs, over every file converted so far, whatever this run co
     <out>/stats.json                    per category: documents, Budgie 1 tokens, Budgie 2 tokens, ratio, kinds
 
 Resumable: every output file is written as *.partial and renamed; a file is done when its <file>.done.json exists
-(written last, with its stats), and a rerun skips done files. Parallel over files.
+(written last, with its stats), and a rerun skips done files. Parallel over files. One conversion per output tree at a
+time (<out>/.retokenize.lock).
 
 Held-out tails: Budgie 1 never trained on the last 1% of a shard (and cut its eval windows from there). Each new file
 records `holdout_start`, the new offset of that boundary: exact for plain documents (the first new token at or after
@@ -51,6 +52,7 @@ sample), for a packer that wants to train the end of a sample at the next sample
 """
 
 import argparse
+import fcntl
 import json
 import multiprocessing as mp
 import os
@@ -97,6 +99,19 @@ def check_out(out):
     if (out == dolma or dolma in out.parents) and not (out == dolma / "budgie2" or (dolma / "budgie2") in out.parents):
         raise SystemExit(f"--out {out}: inside {dolma}, which is read-only here (only {dolma / 'budgie2'} may be written)")
     return out
+
+
+def lock_out(out):
+    """Hold an exclusive lock on <out>/.retokenize.lock for the life of the process, or exit: two conversions into
+    the same tree would write the same *.partial files and rename each other's half-written outputs."""
+    out = pathlib.Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    f = open(out / ".retokenize.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"{out}: another retokenize.py is converting into it (.retokenize.lock is held)")
+    return f
 
 
 def dst_of(src, out, src_root=B1.DOLMA):
@@ -520,6 +535,7 @@ def main(argv=None):
     ap.add_argument("--no-finalize", action="store_true")
     args = ap.parse_args(argv)
     out = check_out(args.out)
+    lock = lock_out(out)                                     # noqa: F841 (held until the process exits)
     trees = set(args.trees.split(","))
     cats = set(args.categories.split(",")) if args.categories else None
     first = priorities(args.stage or args.priority_stage)
