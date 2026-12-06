@@ -65,7 +65,7 @@ Qwen's template is a little shorter). No lossy (invalid UTF-8) documents in any 
 Output size: 4.02 bytes per new token (fineweb_edu trial: 5.86 GB for 1.459B tokens incl. docs.npy).
 
 Extrapolation (all of it: budgie_mix 131.2B + image_samples 6.5B text + pref 0.56B + eval_long ~38M = ~138B Budgie 1
-tokens): CPU cost ~0.18-0.42M tokens per process-second -> **~1.2-2.7 h with 80 processes** for the whole conversion if
+tokens): CPU cost ~0.16-0.23M tokens per process CPU-second (reviewer re-measurement; 0.42M was babylm, easier text) -> **~2.5-4 h with 80 processes** (44 physical cores) for the whole conversion if
 the machine is otherwise idle (the lower bound measured under heavy contention), **~0.55 TB** output
 (3.5 TB free on /home). Stage 1's tier 0 (22.8B tokens, 274 files) alone: **~30-40 min** (CPU work ~25 min on 80 processes; the 300-370M-token books / wiki files are the tail), ~90 GB. The longest single
 files (Budgie 1 shards of up to ~250M tokens, e.g. sft_pt, finephrase) take 10-35 min each on one process and set the

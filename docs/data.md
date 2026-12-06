@@ -135,7 +135,7 @@ See NOTES-data.md for the raw numbers. Measured on a machine loaded by other job
 tokens in 8.2 min, 3.0M tokens/s), chats ~0.16-0.26M (sft_pt, sft_safety, sft_agentic_12b). Budgie 2 needs 0.94-1.02x
 as many tokens as Budgie 1 (babylm 0.941, fineweb_edu 0.987, chats 0.97-1.02). Output is ~4.02 bytes per token (uint32
 plus docs.npy, masks where there are any), so the whole ~138B-token conversion (budgie_mix 131B, image and pref text
-6.9B) is **~0.55 TB** and takes **~1.2-2.7 h with 80 processes** on an otherwise idle machine; stage 1's tier 0
+6.9B) is **~0.55 TB** and takes **~2.5-4 h with 80 processes** (reviewer re-measurement: 0.16-0.23M tokens per process CPU-second on fineweb_edu, finephrase, code_l3, books; the machine has 44 physical cores, so 80 processes are not 80 cores); stage 1's tier 0
 (22.8B tokens) ~30-40 min and ~90 GB: the total CPU work is ~25 min on 80 processes, but the largest tier-0 files (books and
 wiki shards of 300-370M tokens) take 25-35 min each on one process and set the tail. Files are the unit of parallelism.
 
