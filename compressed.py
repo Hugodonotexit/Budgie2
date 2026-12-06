@@ -26,14 +26,17 @@ queries) after a training forward; the model adds the mean, times config.indexer
 A reader layer (config.kv_share) has its own queries and indexer queries, and reads its owner's entries, index keys
 and window tokens. Padding (attention_mask) is not supported; document masking (sample_pos) is.
 
-This is the reference implementation in PyTorch: queries QUERY_CHUNK at a time, masked dense scores over every entry.
-Cost is O(T * T / m) per layer; fused kernels are future work.
+_attend is the reference implementation in PyTorch: queries QUERY_CHUNK at a time, masked dense scores over every
+entry, O(T * T / m) per layer. On CUDA, whole-sequence forwards (no cache past position 0) run the Triton kernels of
+compressed_kernels.py instead (top-k indexer, attention over the selected entries + window + sink, forward and
+backward; BUDGIE2_CSA_KERNEL=0 turns them off); cached decoding steps keep the reference.
 """
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from . import compressed_kernels
 from .cache import KV_CONV, Q_CONV
 from .configuration_budgie2 import Budgie2Config
 from .convolution import CausalConv
@@ -240,13 +243,33 @@ class CompressedAttention(nn.Module):
         """q [B, T, H, D] -> output [B, T, H * D] (before o_proj); adds to self.aux."""
         B, T = q.shape[:2]
         qh = self._rotate_heads(q.transpose(1, 2), cos, sin)
-        out, kl, n = self._attend(qh, iq, iw, view, torch.arange(past, past + T, device=q.device))
+        if self._fused(qh, view, past):
+            out, kl, n = self._attend_fused(qh, iq, iw, view)
+        else:
+            out, kl, n = self._attend(qh, iq, iw, view, torch.arange(past, past + T, device=q.device))
         if cos.shape[-1]:
             out = RotaryEmbedding.unapply_partial(out, cos, sin)
         if n:
             s, c = self.aux if self.aux is not None else (0.0, 0)
             self.aux = (s + kl, c + n)
         return out.transpose(1, 2).reshape(B, T, -1)
+
+    def _fused(self, qh, view, past):
+        """Whether the Triton kernels (compressed_kernels.py, BUDGIE2_CSA_KERNEL) run this call: CUDA, and a whole
+        sequence from position 0 (training, evaluation, prefill, each document of a document-masked batch). Cached
+        decoding steps take the reference path."""
+        E, tok, T = view[0], view[3], qh.shape[2]
+        return (qh.is_cuda and past == 0 and tok.shape[1] == T and E.shape[1] == T // self.m
+                and qh.dtype in (torch.float16, torch.bfloat16, torch.float32) and compressed_kernels.available(qh.device))
+
+    def _attend_fused(self, qh, iq, iw, view):
+        """_attend through the kernels; same returns."""
+        E, _, IK, tok, _ = view
+        want_aux = self.indexed and torch.is_grad_enabled() and self.training
+        scale_i = (self.index_dim * self.index_heads) ** -0.5 if self.indexed else None
+        out, kl, n = compressed_kernels.attend(qh.transpose(1, 2), iq, iw, E, IK, tok, self.sinks, self.m, self.window,
+                                               self.scale, self.top_k, self.dense, scale_i, want_aux)
+        return out.transpose(1, 2), kl, n
 
     @staticmethod
     def _rotate_heads(q, cos, sin):
