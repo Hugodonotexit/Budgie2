@@ -139,10 +139,13 @@ class ActivationOffload:
             self._layers.clear()
             self._current = None
         self._last = index
-        hosts, seen = [], {}                         # seen: storage pointer -> _Host, views of a storage share one copy
+        hosts, seen = [], {}                         # seen: storage pointer -> (_Host, the storage), views share one copy
         self._layers.append(hosts)
-        with saved_tensors_hooks(functools.partial(self._pack, len(self._layers) - 1, hosts, seen), self._unpack):
-            return forward(*args, **kwargs)
+        try:
+            with saved_tensors_hooks(functools.partial(self._pack, len(self._layers) - 1, hosts, seen), self._unpack):
+                return forward(*args, **kwargs)
+        finally:
+            seen.clear()                             # the layer's storages may now be freed (their copies are queued)
 
     def _pack(self, layer, hosts, seen, t):
         if not t.is_cuda or t.layout != torch.strided or t.untyped_storage().data_ptr() in self._params:
@@ -154,7 +157,7 @@ class ActivationOffload:
         storage = t.untyped_storage()
         ptr, total = storage.data_ptr(), storage.nbytes()
         whole = total <= 4 * nbytes                  # a view of a much larger storage is copied alone, contiguously
-        host = seen.get(ptr) if whole else None
+        host = seen[ptr][0] if whole and ptr in seen else None
         if host is None:
             self._d2h.wait_stream(torch.cuda.current_stream())          # the tensor is complete before the copy reads it
             with torch.cuda.stream(self._d2h):
@@ -171,7 +174,8 @@ class ActivationOffload:
             host = _Host(buf, size, done, self.pool, layer)
             hosts.append(host)
             if whole:
-                seen[ptr] = host
+                seen[ptr] = (host, storage)          # holding the storage keeps its address from being reused by a
+                                                     # different tensor of this layer, which would look like a view of it
         self.stats["offloaded_bytes"] += nbytes
         return _Saved(host, t, contiguous_copy=not whole)
 

@@ -222,6 +222,29 @@ def test_rms_norm_and_rope_leave_their_inputs_alone():
     assert out.dtype == torch.float16 and out.shape == res.shape
 
 
+def test_rope_gradient_with_batch_expanded_tables():
+    """compressed.py hands the kernel batch-expanded (stride 0) cos / sin tables. Liger's backward steps over the batch as
+    if the table were contiguous [B, T, D] and read past the real data (NaN / garbage gradients on the V100, 2026-12-06)
+    until the wrapper made the tables contiguous."""
+    from budgie2.rotary import RotaryEmbedding
+    B, H, T, D = 3, 2, 40, 64
+    cos, sin = RotaryEmbedding(D, 10000.0)(torch.arange(T, device=DEV)[None])
+    cos, sin = cos.expand(B, -1, -1), sin.expand(B, -1, -1)
+    assert cos.stride(0) == 0
+    torch.manual_seed(7)
+    x = torch.randn(B, H, T, D, device=DEV, dtype=torch.float16)
+    g = torch.randn_like(x)
+    got = {}
+    for on in (False, True):
+        kernels.configure(rope=on)
+        a = x.clone().requires_grad_()
+        out = RotaryEmbedding.apply(a, cos, sin)
+        out.backward(g)
+        got[on] = (out.detach(), a.grad)
+    for label, kernel, plain in zip(("output", "gradient"), got[True], got[False]):
+        assert torch.isfinite(kernel).all() and rel(kernel.float(), plain.float()) < 5e-3, label
+
+
 @pytest.mark.parametrize("window,tail", [(None, False), (48, False), (None, True)])
 def test_xformers_attention_equals_the_aten_kernel(window, tail):
     from budgie2.sdpa import sdpa_window

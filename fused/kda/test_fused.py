@@ -57,7 +57,8 @@ ok = True
 for case, (B, n, H, starts, lo, hi, carried) in {
         "docs, row 1 continues a document (S0 used)": (2, 4, 3, [(0, 0), (0, 200), (0, 333), (1, 77), (1, 128), (1, 400)], -12.0, -0.5, 50),
         "fast decays (up to 1.25/token, the cap)": (1, 3, 2, [(0, 5)], -3.0, 0.22, 0),
-        "no document start, continued (S0 used)": (1, 3, 2, [], -12.0, -0.5, 50)}.items():
+        "no document start, continued (S0 used)": (1, 3, 2, [], -12.0, -0.5, 50),
+        "Budgie 2's 24 heads, a start inside a chunk, S0 used": (1, 3, 24, [(0, 200)], -12.0, -0.5, 50)}.items():
     args = inputs(B, n, H, starts, lam_lo=lo, lam_hi=hi, carried=carried)
     args = args[:4] + (args[4].clamp(max=1.25),) + args[5:]
     ref = run(kda_manual.KDAChunks.apply, args, torch.float64)
@@ -73,7 +74,7 @@ for case, (B, n, H, starts, lo, hi, carried) in {
 print("PASS" if ok else "FAIL")
 
 if "--no-time" not in sys.argv:
-    B, n, H = 1, 32, 32
+    B, n, H = 1, 32, 24                                      # Budgie 2: 24 heads x 128 (Budgie 1 had 32)
     args = inputs(B, n, H, [(0, 0), (0, 1500)])
     q, k, v, dp, lam, beta, S0, gO, gS = args
     xs = [x.detach().clone().requires_grad_() for x in (q, k, v, lam, beta)]
@@ -88,7 +89,7 @@ if "--no-time" not in sys.argv:
         for _ in range(10):
             step()
         torch.cuda.synchronize()
-        print(f"{nm}: recurrence fwd+bwd {(time.perf_counter() - t0) / 10 * 1e3:.1f} ms (B 1, T 4096, 32 heads)")
+        print(f"{nm}: recurrence fwd+bwd {(time.perf_counter() - t0) / 10 * 1e3:.1f} ms (B 1, T 4096, 24 heads)")
 
 # the fused gate (FusedKDAGate): lam = min(lam_h softplus(xh + aup) / ln 2, cap) from its parts, vs the fp64 path on the
 # same lam computed by torch; gradients of xh and aup included

@@ -24,7 +24,7 @@ import time
 
 import torch
 
-from budgie2 import Budgie2Config, gated_delta_manual as G, kda_decode, retention as R
+from budgie2 import Budgie2Config, gated_delta_manual as G, kda_decode, kda_manual, retention as R
 from budgie2.kda import KDAMixer, load_state, store_state
 
 
@@ -128,8 +128,10 @@ def layer_check(args):
     results = {}
     for path in ("fast", "manual", "plain"):
         configure(path)
+        kda_manual.PATHS.clear()
         lay = layer if path != "plain" else copy.deepcopy(layer)
         results[path] = run_(lay, x, cot, timing=(args.iters, 2))
+        print(f"  {path:7s} kernels used: {dict(kda_manual.PATHS) or 'autograd through kda_chunked'}")
         torch.cuda.empty_cache()
     print(f"errors against {ref_name} (norm of the difference / norm of the reference)")
     names = sorted(ref[2])
