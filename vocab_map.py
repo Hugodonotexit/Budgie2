@@ -99,15 +99,21 @@ class VocabMaps:
         missing = (s2q < 0) | (s2q >= x.shape[1])
         return x[:, s2q.clamp(0, x.shape[1] - 1)].masked_fill(missing, float("-inf"))
 
-    def topk_student(self, logits, k):
+    def topk_student(self, logits, k, targets=None):
         """The k most likely Budgie tokens of the mapped teacher distribution, without building a [N, V] tensor:
         (ids [N, k] Budgie ids, logp [N, k] their log-probabilities, descending, logp_rest [N] the log of the mass
         outside them; -inf when the k tokens hold all of it). Equal to map_teacher_logprobs(...).topk(k) up to the
-        order of ties."""
+        order of ties. With Budgie ids targets [N], also their log-probabilities [N] (-inf for Budgie-only tokens)."""
         m = self._maps_on(logits.device)
-        logp, idx = self._merged(logits).topk(k, dim=1)
+        merged = self._merged(logits)
+        logp, idx = merged.topk(k, dim=1)
         rest = torch.log(-torch.expm1(torch.logsumexp(logp, 1).clamp(max=0)))
-        return m["qwen_to_student"][idx], logp, rest
+        if targets is None:
+            return m["qwen_to_student"][idx], logp, rest
+        q = m["student_to_qwen"][targets]
+        ok = (q >= 0) & (q < merged.shape[1])
+        target = merged.gather(1, q.clamp(0, merged.shape[1] - 1)[:, None])[:, 0]
+        return m["qwen_to_student"][idx], logp, rest, target.masked_fill(~ok, float("-inf"))
 
 
 def load_maps(tokenizer_dir=TOKENIZER_DIR):

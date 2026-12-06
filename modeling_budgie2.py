@@ -306,12 +306,26 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
         spatial_shapes=None,
         document_starts=None,
         loss_reduction: str = "mean",
+        kd_targets=None,
+        kd_alpha: float = 0.0,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         """loss_reduction (with labels): "mean" = mean next-token NLL over the unignored tokens (training);
-        "sequence" = each row's summed NLL, shape [batch], with gradients (preference training, train_dpo.py)."""
+        "sequence" = each row's summed NLL, shape [batch], with gradients (preference training, train_dpo.py).
+
+        kd_targets (with labels, "mean" only): a teacher's soft targets as kd/teacher.py returns them, a dict of
+        "ids" [B, T, k], "logp" [B, T, k], "logp_rest" [B, T], "valid" [B, T], where position t is the teacher's
+        distribution of token t + 1. With kd_alpha > 0 the loss is, per position, (1 - kd_alpha) * NLL + kd_alpha * KD
+        (head.kd_loss) where valid is True and the label is not ignored, and the plain NLL elsewhere (rows no teacher
+        scored keep their next-token gradient), averaged over the labelled positions; self.lm_loss keeps the NLL, self.kd_loss the
+        KD cross-entropy, self.kd_kl the KL to the teacher's top-k + rest distribution and, when kd_targets has
+        "target_logp", self.kd_teacher_nll the teacher's own next-token loss on those positions, for logging.
+        kd_alpha = 0 (the default) is the plain loss."""
         if loss_reduction not in ("mean", "sequence"):
             raise ValueError(f"loss_reduction must be 'mean' or 'sequence', not {loss_reduction!r}")
+        distill = kd_targets is not None and kd_alpha > 0
+        if distill and (labels is None or loss_reduction != "mean"):
+            raise ValueError("kd_targets need labels and loss_reduction='mean'")
         if labels is not None and self.config.has_vision:
             v = self.config.vision_config               # the image span is input, never something to predict
             ids = torch.tensor([v[k] for k in IMAGE_ID_KEYS], device=labels.device)
@@ -331,9 +345,13 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
         )
         hidden, table = out.last_hidden_state, self.model.embed.adaptive
         if labels is not None:
-            loss = (self.head.sequence_nll(hidden, labels, table) if loss_reduction == "sequence"
-                    else self.head.loss(hidden, labels, table))
-            self.lm_loss = loss.detach()
+            self.kd_loss = self.kd_kl = self.kd_teacher_nll = None
+            if distill:
+                loss = self._distill_loss(hidden, labels, table, kd_targets, float(kd_alpha))
+            else:
+                loss = (self.head.sequence_nll(hidden, labels, table) if loss_reduction == "sequence"
+                        else self.head.loss(hidden, labels, table))
+                self.lm_loss = loss.detach()
             aux = self.model.indexer_loss
             if aux is not None and loss_reduction == "mean" and self.config.indexer_loss_weight:
                 # The indexer loss trains the CSA indexers only (their inputs and targets are detached), so adding it
@@ -342,6 +360,39 @@ class Budgie2ForCausalLM(Budgie2PreTrainedModel, GenerationMixin):
             return CausalLMOutputWithPast(loss=loss, logits=None, past_key_values=out.past_key_values)
         keep = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         return CausalLMOutputWithPast(logits=self.head.log_probs(hidden[:, keep, :], table), past_key_values=out.past_key_values)
+
+    def _distill_loss(self, hidden, labels, table, kd, alpha):
+        """The distillation loss (see forward), per position: a position with teacher targets gets
+        (1 - alpha) * NLL + alpha * KD, one without (no teacher scored its row, a Budgie-only token, an image span) its
+        plain NLL, so rows the teachers could not keep up with are never dropped from the loss, not even at alpha = 1.
+        All of it is averaged over the positions with a label. The NLL over all positions is always computed, since it
+        is what gets logged and compared with the teacher; at alpha >= 1 with every position covered, without
+        gradients."""
+        d, dev = hidden.shape[-1], hidden.device
+        ids, logp, rest = (kd[key][:, :-1].to(dev) for key in ("ids", "logp", "logp_rest"))
+        labelled = labels[:, 1:].to(dev) >= 0
+        valid = kd["valid"][:, :-1].to(dev).bool() & labelled
+        n_kd, n_label = torch.stack([valid.sum(), labelled.sum()]).tolist()      # one host sync per step
+        covered = n_kd == n_label
+        with torch.set_grad_enabled(torch.is_grad_enabled() and (alpha < 1 or not covered)):
+            nll = self.head.loss(hidden, labels, table)
+        k = ids.shape[-1]
+        kd_ce = self.head.kd_loss(hidden[:, :-1].reshape(-1, d), table, ids.reshape(-1, k), logp.reshape(-1, k),
+                                  rest.reshape(-1), valid.reshape(-1))
+        self.lm_loss, self.kd_loss = nll.detach(), kd_ce.detach()
+        self.kd_kl = self.kd_loss - self.head.teacher_entropy(logp, rest, valid)
+        if "target_logp" in kd:                 # the teacher's own next-token loss on the distilled positions
+            t = kd["target_logp"][:, :-1].to(dev).float()
+            ok = valid & torch.isfinite(t)
+            self.kd_teacher_nll = -(t.masked_fill(~ok, 0.0).sum() / ok.sum().clamp_min(1))
+        if covered:
+            return (1 - alpha) * nll + alpha * kd_ce if alpha < 1 else kd_ce
+        # Partly covered: N * nll_all - alpha * K * nll_kd + alpha * K * kd, over N, with nll_kd the mean NLL of the K
+        # positions that have targets (labels of the others ignored).
+        kd_labels = labels.clone().to(dev)
+        kd_labels[:, 1:] = kd_labels[:, 1:].masked_fill(~valid, -100)
+        nll_kd = self.head.loss(hidden, kd_labels, table)
+        return nll + alpha * (n_kd / max(n_label, 1)) * (kd_ce - nll_kd)
 
 
 AutoConfig.register(Budgie2Config.model_type, Budgie2Config, exist_ok=True)
