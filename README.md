@@ -240,10 +240,11 @@ GPU-only tests (`test_kernels.py`, `test_state_scan.py`) that are skipped withou
 | `vision.py`, `sparse.py`, `processing_budgie2.py` | image input (the tower's sparse attention lives in `sparse.py`); `Budgie2Processor` |
 | `kernels.py` | optional fused kernels and their self-checks |
 | `vocab_map.py` | id maps between this tokenizer and Qwen3.5's, mapping a Qwen teacher's distribution onto Budgie's vocabulary (distillation) |
+| `embed_init.py`, `tools/init_embeddings.py`, `tools/embed_init_ab.py` | start the adaptive embedding tables (and the tied head) from Qwen3.5-2B's token embeddings by PCA ([docs/embedding-init.md](docs/embedding-init.md)) |
 | `tools/count_params.py` | parameter, cache and FLOP report |
 | `tools/build_tokenizer.py`, `tools/vocab_order.py` | build `tokenizer/` from Qwen3.5's tokenizer; rank the vocabulary by frequency on a sample of Budgie 1's corpus |
 | `tokenizer/`, `config.json`, `generation_config.json` | tokenizer, chat template, distillation maps and frequency order; default architecture; generation settings |
-| `docs/` | [architecture](docs/architecture.md), [design notes and open work](docs/design.md), [tokenizer](docs/tokenizer.md); `structure.svg` (drawn from `config.json` by `make_structure_diagram.py`) and `vision.svg` (by `make_vision_diagram.py`) |
+| `docs/` | [architecture](docs/architecture.md), [design notes and open work](docs/design.md), [tokenizer](docs/tokenizer.md), [embedding init](docs/embedding-init.md); `structure.svg` (drawn from `config.json` by `make_structure_diagram.py`) and `vision.svg` (by `make_vision_diagram.py`) |
 | `CHANGELOG.md` | what changed from Budgie 1 |
 
 ## Licence
