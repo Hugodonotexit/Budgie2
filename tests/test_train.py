@@ -453,6 +453,37 @@ def test_resume_equals_uninterrupted_run(shards, tmp_path):
     torch.testing.assert_close(avg[k], (a2[k].double() + a3[k].double()).div(2).to(a2[k].dtype))
 
 
+def _eval_set_worker(rank, world, port, data_dir, out_dir, result):
+    """Both ranks call Trainer._eval_set on an output directory without an eval set; rank 1 arrives late, after rank 0 has
+    already written the file (the race that used to leave rank 0 alone in a barrier)."""
+    import datetime
+    import time
+    import types
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=world, timeout=datetime.timedelta(seconds=30))
+    try:
+        cfg = load_config("smoke", {"data_dir": data_dir, "output_dir": out_dir, "eval_windows": 4, "eval_seq_len": 64,
+                                    "eval_set": os.path.join(data_dir, "no_such_eval_set.npy")})
+        me = types.SimpleNamespace(cfg=cfg, rt=types.SimpleNamespace(rank=rank), log=lambda *a: None, _barrier=dist.barrier,
+                                   sampler=types.SimpleNamespace(names=["web"], pool_names=[]))
+        if rank == 1:
+            time.sleep(2.0)
+        windows, _ = train.Trainer._eval_set(me)
+        dist.barrier()                       # every rank reached the same collective: no pairing mismatch
+        torch.save(windows, f"{result}.{rank}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_eval_set_drawn_without_a_barrier_race(shards, tmp_path):
+    out = str(tmp_path / "o")
+    os.makedirs(out)
+    mp.start_processes(_eval_set_worker, args=(2, 29300 + os.getpid() % 500, shards, out, str(tmp_path / "w")), nprocs=2,
+                       start_method="fork")
+    a, b = torch.load(str(tmp_path / "w.0")), torch.load(str(tmp_path / "w.1"))
+    assert a.shape == (4, 64) and torch.equal(a, b)
+
+
 def test_eval_and_kd_stop_rule(shards, tmp_path):
     """The stub teacher's CE (-log 0.7) is far below a fresh model's: with teacher_ce set above the student's, the
     first eval stops distillation for good."""

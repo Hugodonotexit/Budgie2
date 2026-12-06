@@ -627,20 +627,21 @@ class Trainer:
         from the held-out tails of the stage's categories and saved as <output_dir>/eval_set.npy (so a resumed or
         later run evaluates the same windows)."""
         cfg = self.cfg
-        path = cfg.eval_set
-        if not os.path.exists(path):
-            path = os.path.join(cfg.output_dir, "eval_set.npy")
-            if self.rt.rank == 0 and not os.path.exists(path):
-                arr, names = data.holdout_windows(cfg.data_dir, self.sampler.names or self.sampler.pool_names,
-                                                  cfg.eval_windows,
-                                                  cfg.eval_seq_len, cfg.holdout_fraction, cfg.data_seed)
-                np.save(path + ".tmp.npy", arr)
-                os.replace(path + ".tmp.npy", path)
-                with open(os.path.splitext(path)[0] + ".sources.json", "w") as f:
-                    json.dump(names, f)
-                self.log(f"eval: no {cfg.eval_set}; drew {len(arr)} windows of {cfg.eval_seq_len} from the "
-                         f"held-out tails of {names} into {path}")
-            self._barrier()          # every rank, whether or not the file existed when it looked (rank 0 may write it meanwhile)
+        own = os.path.join(cfg.output_dir, "eval_set.npy")
+        # Rank 0 alone looks and draws; every rank then waits at the same barrier, whether or not anything was drawn
+        # (a rank that decided for itself from the file's existence could find rank 0's fresh file and skip the barrier
+        # rank 0 sits in, which pairs the barrier with its next collective: a hang).
+        if self.rt.rank == 0 and not os.path.exists(cfg.eval_set) and not os.path.exists(own):
+            arr, names = data.holdout_windows(cfg.data_dir, self.sampler.names or self.sampler.pool_names,
+                                              cfg.eval_windows, cfg.eval_seq_len, cfg.holdout_fraction, cfg.data_seed)
+            np.save(own + ".tmp.npy", arr)
+            os.replace(own + ".tmp.npy", own)
+            with open(os.path.splitext(own)[0] + ".sources.json", "w") as f:
+                json.dump(names, f)
+            self.log(f"eval: no {cfg.eval_set}; drew {len(arr)} windows of {cfg.eval_seq_len} from the "
+                     f"held-out tails of {names} into {own}")
+        self._barrier()
+        path = cfg.eval_set if os.path.exists(cfg.eval_set) else own
         return data.load_eval_windows(path, cfg.eval_windows, cfg.eval_seq_len)
 
     # ------------------------------------------------------------------ data
