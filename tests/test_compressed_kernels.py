@@ -192,8 +192,10 @@ def test_model_loss_and_gradients_match_reference(T, doc_at):
     assert g0.keys() == g1.keys()
     # The layers agree to ~1e-7 on the same input (test_layer_matches_reference_fp32), but through a whole model the two
     # runs' 1e-7 differences can flip a near-tied indexer choice (a selection is discontinuous), hence the margin.
+    total = sum(float(g.float().norm()) ** 2 for g in g0.values()) ** 0.5   # tiny gradients: a floor of 1e-3 of all
     for n in g0:
-        assert rel(g1[n], g0[n]) < 2e-2, (n, rel(g1[n], g0[n]))
+        err = float((g1[n].float() - g0[n].float()).norm())
+        assert err < 2e-2 * float(g0[n].float().norm()) + 1e-3 * float(total), (n, err, float(g0[n].norm()))
 
 
 def test_cached_decoding_keeps_the_reference():
@@ -212,6 +214,17 @@ def test_cached_decoding_keeps_the_reference():
         outs.append(torch.cat(parts, 1))
     ck.ENABLED = True
     assert rel(outs[1], outs[0]) < 1e-4
+
+
+def test_failing_kernel_falls_back_to_the_reference_with_a_warning(monkeypatch):
+    monkeypatch.setattr(ck, "_STATUS", {})
+    monkeypatch.setattr(ck, "_self_test", lambda device: (_ for _ in ()).throw(RuntimeError("no compiler")))
+    mod, rot = layer("CSA")
+    x = torch.randn(1, 70, 96, device=DEV)
+    with pytest.warns(UserWarning, match="using the PyTorch reference"):
+        y, *_ = run(mod, rot, x, True)
+    assert rel(y, run(mod, rot, x, False)[0]) == 0.0
+    assert not ck.available(torch.device(DEV))             # remembered: no second warning, no second try
 
 
 # ---------------------------------------------------------------------------------------------------- long smoke

@@ -4,14 +4,16 @@ or all visible (HCA) entries + the window + the sink in one softmax, forward and
 compressed.py's reference scores every entry for every query and masks: [B, H, T, N + window] scores in chunks,
 O(T^2 / m) memory traffic, out of memory on a V100 past ~32k tokens for CSA. Here nothing of size T x N is kept:
 
-    indexer      _index_scores writes I(t, j) = scale * sum_h w_th relu(q_th . k_j) (fp32) for a chunk of queries
-                 and the entries the chunk can see (-inf past each query's visible prefix, j < (t + 1) // m);
+    indexer      _index_scores writes I(t, j) = scale * sum_h w_th relu(q_th . k_j) (fp32) for a chunk of queries and
+                 the entries the chunk can see (-inf past each query's visible prefix, j < (t + 1) // m);
                  torch.topk gives each query's k-th largest score v; _select_kernel then keeps every entry above v
                  and, of the entries equal to v, the most recent ones, as many as top_k still needs. That is exactly
                  the reference's order (score descending, ties to the more recent entry: its stable sort of the
                  reversed scores), whatever order topk returns ties in. Output: idx [B, T, K] int32, each query's
                  selected entries in ascending order, -1 after the last (a query sees min(top_k, visible) entries).
-                 Chunks are sized so the fp32 scores stay under BUDGIE2_CSA_INDEX_BUDGET bytes.
+                 Chunks are sized so the fp32 scores stay under BUDGIE2_CSA_INDEX_BUDGET bytes. On Volta (V100) the
+                 scores come from a cuBLAS fp16 tensor-core matmul over the heads' dot products and _reduce_heads
+                 (relu, weights, head sum, visibility): 3-4x faster than Triton's FMA-only tl.dot there.
     attention    _attn_fwd: one program per (query, batch row), the query's heads as the rows of the tile (24 heads
                  padded to 32), so the one shared K = V vector per key serves every head (MQA-like). Keys: the
                  selected entries (gathered through idx; or the visible prefix of the entries: HCA, and CSA while
@@ -22,7 +24,8 @@ O(T^2 / m) memory traffic, out of memory on a V100 past ~32k tokens for CSA. Her
                  token is read by many queries (the sum order of atomics varies: gradients are not bitwise
                  reproducible, unlike the forward).
     indexer KL   _sel_fwd / _sel_bwd: the indexer scores of the selected entries only (differentiable, for the
-                 indexer loss); the KL itself is a few [B, T, K] ops in PyTorch.
+                 indexer loss); the KL itself is a few [rows, K] ops in PyTorch, KL_CHUNK queries at a time and
+                 recomputed in the backward (checkpoint), so no [T, K] temporaries pile up.
 
 Partial RoPE is outside the kernels, as in the reference: the queries come in rotated by their positions, the entries
 and window tokens rotated by theirs (compressed._view), and the caller rotates the output back (unapply_partial).
@@ -35,7 +38,6 @@ BUDGIE2_CSA_KERNEL=0: the reference everywhere. The first use on each device com
 and backward); if that fails the module warns once and compressed.py keeps its reference path.
 """
 
-import math
 import os
 import warnings
 
@@ -347,8 +349,8 @@ if TRITON_ERROR is None:
 # ---------------------------------------------------------------------------------------------------- wrappers
 BN_SEL = 1024
 # Tile sizes and warps per kernel: (key block BN, window block BW, warps). Volta (sm_70) has no tensor cores in Triton
-# (tl.dot runs as FMA) and spills registers badly with larger tiles; the Ampere values use mma. Measured with
-# tools/bench_compressed.py --tune (V100-SXM2 and RTX 3060, CSA at 4k tokens).
+# (tl.dot runs as FMA) and spills registers badly with larger tiles (a wrong choice is 10-20x slower, not a few
+# percent); the Ampere values use mma. Swept by hand on a V100-SXM2 (16k tokens) and an RTX 3060, 2026-12-06.
 TILES = {
     "volta": {"index": (32, 32, 4), "fwd": (64, 64, 8), "mass": (16, 0, 2), "bwd": (16, 16, 4), "sel": (32, 0, 2)},
     "ampere": {"index": (64, 64, 4), "fwd": (64, 64, 4), "mass": (64, 0, 4), "bwd": (32, 32, 4), "sel": (64, 0, 4)},
