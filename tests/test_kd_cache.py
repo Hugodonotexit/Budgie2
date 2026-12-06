@@ -223,3 +223,21 @@ def test_make_client_switches_between_live_and_cache(tmp_path, server, monkeypat
     monkeypatch.setenv("BUDGIE2_KD_CACHE_FALLBACK", "none")
     with make_client(Cfg()) as client:
         assert client.fallback is None
+
+
+def test_stop_rule_teacher_ce_through_a_cached_client_with_a_pool_fallback(tmp_path, server):
+    """The trainer's stop rule asks distill.teacher_ce(client, eval windows): CachedTeacher has a teacher_ce method that used
+    to raise AttributeError when its fallback is a TeacherPool (which has none), crashing rank 0 inside the first eval while
+    the other ranks waited in a broadcast. The eval windows are not in the cache, so they go to the live pool and the CE is
+    the mean target_logp, as without a cache; with no fallback at all it is NaN (the stop rule is off), not an error."""
+    from budgie2.train import distill
+    pool = FakePool()
+    fill_cache(tmp_path, pool, Counting(), last_block=4)
+    reader = kc.CacheReader(tmp_path / "cache")
+    windows = pool.read(6, 2, 8)                                    # not cached
+    live = next_token_teacher(windows)
+    want = -float(live["target_logp"][live["valid"]].astype(np.float64).mean())
+    with kc.CachedTeacher(reader, TeacherPool([server.address], KEY)) as client:
+        assert distill.teacher_ce(client, windows, batch=2) == pytest.approx(want, rel=1e-3)
+    with kc.CachedTeacher(reader) as client:
+        assert np.isnan(distill.teacher_ce(client, windows, batch=2))

@@ -161,7 +161,10 @@ def teacher_ce(client, windows, batch=4):
     which the KD component's teachers return) over the positions that are valid, asked through the pool like a
     training batch. NaN when the client returns no target_logp."""
     if hasattr(client, "teacher_ce"):
-        return float(client.teacher_ce(windows))
+        try:
+            return float(client.teacher_ce(windows))
+        except AttributeError:      # a CachedTeacher whose live fallback has no teacher_ce (a TeacherPool): ask through it below
+            pass
     total, count = 0.0, 0
     for r in range(0, len(windows), batch):
         out = request(client, windows[r:r + batch]).result()
