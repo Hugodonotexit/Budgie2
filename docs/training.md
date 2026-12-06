@@ -350,8 +350,8 @@ a checkpoint every 4 steps), stage-1 pool, fresh model with the Qwen embedding i
 * Loss 10.31 (ce 10.72) at step 1 to ce 7.38 at step 32, no NaN, no skipped step (scale 64 throughout), gnorm 139 at step 1 and
   7-20 at the end. Held-out nll 7.90 at step 16 and 7.38 at step 32 (the EMA, folded in 8 times at decay 0.999, is still near the
   initial weights: 10.76 / 10.57).
-* Fast paths in use: `CSA/HCA {'kernel': 16}`, `KDA {'fused_gate': 36}` at 4 blocks (and 336 / 280 at 7, 480 / 1,200 at 10 after
-  the recompute); no fallback.
+* Fast paths in use: `CSA/HCA {'kernel': 16}`, `KDA {'fused_gate': 36}` at 4 blocks (and 336 / 280 at 7, 480 / 1,200 at 10: cumulative calls),
+  no fallback.
 * Peak memory per GPU (torch peak allocated / reserved): 4 x 1,024 11.7-12.9 GiB; 7 x 2,048 12.3 / 12.6; 10 x 4,096 13.4 / 13.7-13.9
   (nvidia-smi 14.6-14.7 GB of 15.8 on every card). The first run of this check ran out of memory at 7 x 2,048 because
   `expandable_segments` was not in effect (torchao's import initialises CUDA before `init_runtime`, so the environment
