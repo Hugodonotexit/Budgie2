@@ -1,24 +1,28 @@
 """Choosing what to recompute in backward, and the micro-batch size, for a (depth, sequence length).
 
 Gradient checkpointing trades arithmetic for memory per layer: a checkpointed layer keeps only its input in the forward
-and runs its forward again in backward. The layer kinds differ a lot in what they save and what recomputing costs
-(measured on a V100, one block at 4,096 tokens, tools/bench_speed_extras.py saved):
+and runs its forward again in backward. The layer kinds differ a lot in what they save and what recomputing costs.
+Constants below were fitted to the trainer's own peaks on the V100s (integration measurements 2026-12-06, 3 ranks, real
+model, fp16, Triton CSA / HCA kernels on; tools/bench_speed_extras.py saved measured more for CSA / HCA before the
+kernels existed):
 
-    kind   saved for backward (KiB / token)   forward (us / token)   recompute cost per KiB saved (us)
-    KDA    180                                2.4                    0.013
-    SWA    98                                 1.4                    0.014
-    SWD    90                                 1.4                    0.016
-    MQA    93                                 1.7                    0.018
-    CSA    297                                9.9                    0.033
-    HCA    148                                5.7                    0.039
+    kind   saved for backward (KiB / token)   recompute (forward, relative)   recompute cost per KiB saved (relative)
+    KDA    170                                1.0                            0.006
+    SWA    57                                 0.6                            0.011
+    SWD    52                                 0.6                            0.012
+    MQA    54                                 0.7                            0.013
+    CSA    172                                4.2                            0.024
+    HCA    86                                 2.4                            0.028
 
-so the cheapest memory is KDA (half of all layers: 180 KiB / token for 2.4 us), then the local attentions, and the
-compressed kinds are the dearest. `plan()` takes the memory budget of a GPU and, for every micro-batch size that divides
-the rows, finds the cheapest prefix of that order whose estimated peak fits; of all fitting (micro-batch, set) pairs it
-returns the one with the least modelled time per token, which is the largest micro-batch with the cheapest set unless
-a set's cost outweighs the launch overhead it saves. The model is the one the trainer's measurements fit
-(docs/training.md): peak = static + tokens x (layers x residual + saved by the layers not recomputed + the largest
-single layer's saved bytes as the working set of the recompute) + head / loss transient.
+so the cheapest memory is KDA (half of all layers: 170 KiB / token), then the local attentions, and the compressed kinds
+are the dearest. `plan()` takes the memory budget of a GPU and, for every micro-batch size that divides the rows, finds
+the cheapest prefix of that order whose estimated peak fits; of all fitting (micro-batch, set) pairs it returns the one
+with the least modelled time per token. Measured on 4 blocks x 1,024 tokens (16 rows per GPU): micro-batch 16 recomputing
+everything and micro-batch 4 recomputing KDA / SWA / SWD / MQA both ran at 8.5k tokens/s; micro-batch 2 recomputing only
+KDA 4.3-5.8k; micro-batch 1 recomputing nothing 4.3k (graphed: 7.7k): the micro-batch size matters far more than the
+recompute set, because a step is launch-bound below ~4 rows of 1,024 tokens. The model:
+peak = static + tokens x (layers x residual + saved by the layers not recomputed + the largest single recomputed layer's
+saved bytes as the working set) + head / loss transient.
 """
 
 import dataclasses
@@ -27,15 +31,16 @@ KIB = 1024.0
 GIB = 2.0 ** 30
 
 # KiB per token saved for backward by one layer of the kind, and forward microseconds per token.
-SAVED_KIB = {"KDA": 180.0, "SWA": 98.0, "SWD": 90.0, "MQA": 93.0, "CSA": 297.0, "HCA": 148.0}
-FORWARD_US = {"KDA": 2.4, "SWA": 1.4, "SWD": 1.4, "MQA": 1.7, "CSA": 9.9, "HCA": 5.7}
-RESIDUAL_KIB = 5.1               # the fp32 residual of one layer kept by a checkpointed layer (1280 x 4 B, measured: 5.1)
-TRANSIENT_GIB = 0.8              # the head / loss and allocator slack on top of the model (measured: 7x2048 +0.8, 10x4096 +0.9)
-# Cost model for the time per token: a layer's forward + backward costs BASE_US per token, each recomputed layer adds its
-# FORWARD_US, and every micro-batch pays LAUNCH_MS per layer in launches (the V100 is launch-bound at one 1,024-token row:
-# measured 505 ms for 40 layers, 0.28 ms / token of arithmetic, so ~0.2 s of launches = 5 ms per layer).
-BASE_US = 7.0
-LAUNCH_MS = 5.0
+SAVED_KIB = {"KDA": 170.0, "SWA": 57.0, "SWD": 52.0, "MQA": 54.0, "CSA": 172.0, "HCA": 86.0}
+FORWARD_US = {"KDA": 1.0, "SWA": 0.6, "SWD": 0.6, "MQA": 0.7, "CSA": 4.2, "HCA": 2.4}
+RESIDUAL_KIB = 5.5               # the fp32 residual of one layer kept by a checkpointed layer (1280 x 4 B = 5.0, fitted 5.5)
+TRANSIENT_GIB = 0.8              # the head / loss and allocator slack on top of the model
+# Cost model for the time per token: a layer's forward + backward costs BASE_US per token (4 blocks x 1,024 tokens, 16
+# rows, recompute all: 5.1 s per 16,384 tokens), each recomputed layer adds its FORWARD_US, and every micro-batch pays
+# LAUNCH_MS per layer in launches (one row without recompute: 0.7 s per micro-step against 1.4 s for four rows: ~0.47 s
+# of launches for 40 layers, but micro-batches of 4 and 16 rows ran equally fast, so the middle of the two readings).
+BASE_US = 5.6
+LAUNCH_MS = 6.0
 RECOMPUTE_LAUNCH = 0.5           # a recomputed layer launches about half again as many kernels
 ORDER = ("KDA", "SWA", "SWD", "MQA", "CSA", "HCA")       # cheapest memory first
 
