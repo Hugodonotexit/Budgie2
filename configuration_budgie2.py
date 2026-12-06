@@ -228,7 +228,8 @@ class Budgie2Config(PretrainedConfig):
     orders `engram_orders` ending at each token are hashed by `engram_heads` hash functions into tables of
     `engram_buckets` rows of `engram_dim` (one table per order, a slice per head); the rows found, concatenated,
     are one memory vector per token, read through a context-gated projection into the residual stream in front of
-    each layer of `engram_layers` (0 = on top of the embedding). Output: an adaptive softmax tied to the adaptive
+    each layer of `engram_layers` (0 = on top of the embedding). `engram_offload` keeps the Engram tables in host
+    memory as fp32 master weights, the GPU only ever holding the rows a batch reads (engram_offload.py). Output: an adaptive softmax tied to the adaptive
     tables, logits soft-capped at `logit_softcap`.
 
     `rope_extension` (None = off): {"type": "linear" | "yarn", "factor": s, "original_max_position_embeddings": L,
@@ -271,6 +272,7 @@ class Budgie2Config(PretrainedConfig):
         engram_buckets=491520,
         engram_dim=64,
         engram_layers=(0, 20, 60),
+        engram_offload=False,
         adaptive_cutoffs=(12288, 24576, 53248),
         adaptive_div=2,
         logit_softcap=50.0,
@@ -337,6 +339,7 @@ class Budgie2Config(PretrainedConfig):
         self.engram_orders = [int(n) for n in engram_orders]
         self.engram_heads, self.engram_buckets, self.engram_dim = int(engram_heads), int(engram_buckets), int(engram_dim)
         self.engram_layers = [int(i) for i in engram_layers]
+        self.engram_offload = bool(engram_offload)
         if self.engram_orders:
             if self.engram_orders != sorted(set(self.engram_orders)) or self.engram_orders[0] < 2:
                 raise ValueError(f"engram_orders must be increasing and >= 2, got {self.engram_orders}")
