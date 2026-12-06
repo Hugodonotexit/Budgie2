@@ -327,11 +327,50 @@ holds the three GPU locks, restarts the trainer after a crash from the newest ch
 script checkpoints at the next step boundary and stops: torchrun is given a 30-minute shutdown timeout, since a 10 x 4,096
 step takes 46 s plus the checkpoint write and torchrun's default is 30 s before it SIGKILLs the workers). The process group's
 timeout is `nccl_timeout_minutes` (40; torch's 10 is shorter than rank 0's first teacher-CE measurement, which the other ranks
-wait for in a broadcast). By hand:
+wait for in a broadcast). `BUDGIE2_LOCK_WAIT=1` makes the script wait for a GPU lock another job holds instead of exiting with
+status 3; after `kill -TERM` it exits with torchrun's status 1 even though the checkpoint was written (the log says
+"stopped by SIGTERM"). By hand:
 
 To start: `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3`, then `torchrun --nproc_per_node=3 train/train.py`
 with the data root at `BUDGIE2_DATA_DIR` (default /home/hugo/dolma_data/budgie2/budgie_mix; stage 1 reads the pool in /home/hugo/dolma_data/budgie2/stages/1) and, for distillation,
 `BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["host:port", ...]}'`. A shorter or longer run
 scales the table: change `_S1_STEPS`, the `Phase` lengths and the growth steps together (every shape keeps the measured
 `DEPTH_SETTINGS`).
+
+**Restart after a crash** is the same command: the trainer resumes from the newest complete checkpoint in its output directory
+(`train/run_stage.sh` does it by itself after 60 s). Checked 2026-12-07 on the three V100s (below): the data stream, the
+growth state and the optimizer continue where the checkpoint was taken and a growth is not repeated.
+
+### Real-run check on the three V100s with live teachers (2026-12-07)
+
+The launch command above with `BUDGIE2_TRAIN_OVERRIDES` shortening it (32 steps: 12 at 4 x 1,024, 12 at 7 x 2,048, 8 at 10 x 4,096,
+growth at steps 12 and 24, batch ramp 49k / 98k / 147k, KD with the three teachers, `row_fraction` 0.8, alpha 1 -> 0 by step 28,
+a checkpoint every 4 steps), stage-1 pool, fresh model with the Qwen embedding init:
+
+* Loss 10.31 (ce 10.72) at step 1 to ce 7.38 at step 32, no NaN, no skipped step (scale 64 throughout), gnorm 139 at step 1 and
+  7-20 at the end. Held-out nll 7.90 at step 16 and 7.38 at step 32 (the EMA, folded in 8 times at decay 0.999, is still near the
+  initial weights: 10.76 / 10.57).
+* Fast paths in use: `CSA/HCA {'kernel': 16}`, `KDA {'fused_gate': 36}` at 4 blocks (and 336 / 280 at 7, 480 / 1,200 at 10 after
+  the recompute); no fallback.
+* Peak memory per GPU (torch peak allocated / reserved): 4 x 1,024 11.7-12.9 GiB; 7 x 2,048 12.3 / 12.6; 10 x 4,096 13.4 / 13.7-13.9
+  (nvidia-smi 14.6-14.7 GB of 15.8 on every card). The first run of this check ran out of memory at 7 x 2,048 because
+  `expandable_segments` was not in effect (torchao's import initialises CUDA before `init_runtime`, so the environment
+  variable came too late); the trainer now also sets it on the allocator.
+* Speed with the teachers on and 0.8 of the rows sent, other jobs sharing the host: 4 x 1,024 at 49k tokens 6.0-7.9 s/step (6.2-8.2k
+  tokens/s; 5.7-6.6 s without KD), at 98k 13.2 s (7.4k); 7 x 2,048 at 98k 22.4 s (4.3k); 10 x 4,096 at 147k 47-48 s (3.1k). The three
+  teachers answered at 0.9k (Qwen4-35B-A3B), 2.2k (4B) and 2.7k (2B) tokens/s as the pool measures them: ~5.8k together, enough
+  for `row_fraction` 0.8 at 4 x 1,024 (the trainer waited for the teachers 0.0-1.1 s per step, 4-6 s at the first steps) and
+  for 1.0 from 7 x 2,048 on (waiting 0.02 s). A row fraction of 1.0 in phase A would make the teachers the limit (39k scored
+  tokens per 5.9 s step is already 6.7k tokens/s); with only two of the teachers up (3.1k tokens/s) a step took 13 s of which 7 s
+  was waiting. `waiting for the teachers` and the pool's rows per server are in every log window since this check.
+* Checkpoints: 8.2 GiB at 4 blocks, 13 GiB at 7, 18 GiB at 10; training pauses 0.7-2.0 s, the write finishes 3-7 s later. A
+  resume loads in 16-25 s; the growth 4 -> 7 took 32-34 s and 7 -> 10 41 s.
+* Resume: a SIGKILL after step 19 and a restart from checkpoint 16 reproduced the cross-entropy of step 17 to 4 digits (7.9957 both)
+  and the gradient norm to 0.2% (41.82 / 41.91); later steps drift a little (fp16 atomics, and the rows the teachers score
+  differ). A worker killed during 10 x 4,096 made `run_stage.sh` restart from checkpoint 24 (the growth to 10 blocks ran again,
+  as it must from a checkpoint taken before it): step 25 had the same ce 7.5608. A SIGTERM during step 32 finished the step,
+  evaluated and wrote the final checkpoint. No embedding-init line on a resume, no second growth.
+* Teachers down: one address at a closed port: training goes on with the other two (`DOWN` in the log), no stall. All three closed:
+  the first step waits `wait_for_teacher` (60 s), the log says `kd NONE SCORED`, the rest run at full speed on the next-token
+  loss (before the fix every second step waited ~60 s).
 
