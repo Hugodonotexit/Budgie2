@@ -11,11 +11,18 @@ EngramInjection, one per layer of config.engram_layers, in front of that layer (
     k = W_k m_t,  v = W_v m_t,  alpha = sigmoid(rmsnorm(h_t) . rmsnorm(k) / sqrt(d)),  h_t += alpha * v
 so the stream itself decides, token by token, whether the n-gram's memory is relevant here. The tables are shared by
 all injection points; each point has its own W_k, W_v and norms.
+
+With config.engram_offload the tables are fp32 master weights in host memory: moving or casting the model leaves them
+there, and only the rows a batch reads go to the GPU (engram_offload.HostEngramStore prefetches them and trains them
+with a sparse Adam on the CPU; without a store, rows are gathered on demand, gradient-free, for evaluation and
+decoding). Either way the memory vectors are exactly those of the plain lookup.
 """
 
 import math
+import weakref
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from .configuration_budgie2 import NGRAM_HASH_BASES, Budgie2Config
@@ -47,6 +54,17 @@ class EngramMemory(nn.Module):
         self.rows_per_head = config.engram_buckets // self.heads
         self.tables = nn.ModuleList([nn.Embedding(config.engram_buckets, config.engram_dim) for _ in self.orders])
         self.out_dim = len(self.orders) * self.heads * config.engram_dim
+        self.buckets = config.engram_buckets
+        self.offload = config.engram_offload
+        self._store = None   # weak reference to the HostEngramStore training the tables, set by its attach
+
+    def _apply(self, fn, recurse=True):
+        """Offloaded tables in host memory are the fp32 master weights: .to(device), .half() and the like leave them
+        (and so never put the whole tables on the GPU, even for a moment). Tables not yet in host memory (meta,
+        or loaded straight onto a GPU) are moved as usual; HostEngramStore brings them back to the host."""
+        if self.offload and self.tables[0].weight.device.type == "cpu":
+            return self
+        return super()._apply(fn, recurse)
 
     def raw_hashes(self, ctx, n, keep, T, sample_pos=None):
         """The hash of the n-gram ending at each of the T positions, per head: [B, T, heads] in [0, 2^31). ctx: the
@@ -69,17 +87,75 @@ class EngramMemory(nn.Module):
         offsets = torch.arange(self.heads, device=ctx.device) * self.rows_per_head
         return self.raw_hashes(ctx, n, keep, T, sample_pos) % self.rows_per_head + offsets
 
+    def row_ids(self, ctx, keep, T, sample_pos=None):
+        """The rows every position reads, as one id space over all tables (row r of order j's table = j * buckets
+        + r): [B, T, orders * heads], in the order forward concatenates them."""
+        return torch.cat([self.bucket_ids(ctx, n, keep, T, sample_pos) + j * self.buckets
+                          for j, n in enumerate(self.orders)], -1)
+
+    def bucket_ids_for(self, ids, sample_pos=None):
+        """row_ids of a training batch, ids [B, T] (no cache: history before the text is the pad id), computed on
+        ids' device. The rows depend on the token ids alone, so a trainer can find them on the CPU, ahead of the
+        step (HostEngramStore.prefetch)."""
+        keep = max(self.orders) - 1
+        ctx = torch.cat([ids.new_full((ids.shape[0], keep), self.pad_id), ids], 1)
+        return self.row_ids(ctx, keep, ids.shape[1], sample_pos)
+
+    @torch.no_grad()
+    def gather_host_rows(self, rows, out=None):
+        """The table rows `rows` (sorted global row ids, CPU) from the host tables: [len(rows), engram_dim] fp32,
+        written into `out` (any float dtype) when given."""
+        out = torch.empty(len(rows), self.tables[0].embedding_dim) if out is None else out
+        cuts = torch.searchsorted(rows, torch.arange(1, len(self.tables)) * self.buckets).tolist()
+        for j, (lo, hi) in enumerate(zip([0, *cuts], [*cuts, len(rows)])):
+            if hi == lo:
+                continue
+            w, idx = self.tables[j].weight, rows[lo:hi] - j * self.buckets
+            if out.dtype == w.dtype:
+                torch.index_select(w, 0, idx, out=out[lo:hi])
+            else:
+                out[lo:hi] = w.index_select(0, idx)
+        return out
+
     def forward(self, ids, cache=None, sample_pos=None):
         """ids [B, T] -> memory [B, T, out_dim] (the tables' dtype). With a cache the previous ids come from it and it
         is updated, so decoding a token at a time matches a full forward."""
         keep, (B, T) = max(self.orders) - 1, ids.shape
         hist = cache.last_ids if cache is not None and cache.last_ids is not None else ids.new_full((B, keep), self.pad_id)
         ctx = torch.cat([hist, ids], 1)
-        rows = [look_up(table, self.bucket_ids(ctx, n, keep, T, sample_pos)).reshape(B, T, -1)
-                for n, table in zip(self.orders, self.tables)]
+        store = self._store() if self._store is not None else None
+        if self.offload and (store is not None or self.tables[0].weight.device != ids.device):
+            if store is not None and cache is None and self.training and torch.is_grad_enabled():
+                out = store.memory(ids, sample_pos)                 # prefetched rows, gradients to the store
+            else:
+                if store is not None:
+                    store.synchronize()                             # no update half-written into the tables
+                out = self._gather_now(self.row_ids(ctx, keep, T, sample_pos)).reshape(B, T, -1)
+        else:
+            rows = [look_up(table, self.bucket_ids(ctx, n, keep, T, sample_pos)).reshape(B, T, -1)
+                    for n, table in zip(self.orders, self.tables)]
+            out = torch.cat(rows, -1)
         if cache is not None:
             cache.last_ids = ctx[:, -keep:].clone()
-        return torch.cat(rows, -1)
+        return out
+
+    @torch.no_grad()
+    def _gather_now(self, row_ids):
+        """Offloaded lookup without a prefetch (evaluation, decoding): the distinct rows are fetched from the host
+        tables and indexed on row_ids' device. Gradient-free, fp32."""
+        uniq, inverse = torch.unique(row_ids, return_inverse=True)
+        rows = self.gather_host_rows(uniq.cpu())
+        return F.embedding(inverse, rows.to(row_ids.device))
+
+    def attach(self, store):
+        """Called by HostEngramStore: the store trains the tables from now on. Puts them in host memory, fp32, out of
+        reach of autograd and of the model's dense optimizer (requires_grad off)."""
+        if not self.offload:
+            raise ValueError("HostEngramStore needs a model built with config.engram_offload=True")
+        for table in self.tables:
+            table.weight.data = table.weight.data.to("cpu", torch.float32).contiguous()
+            table.weight.requires_grad_(False)
+        self._store = weakref.ref(store)
 
 
 class EngramInjection(nn.Module):
