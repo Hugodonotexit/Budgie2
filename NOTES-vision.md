@@ -87,6 +87,8 @@ the copy.
   - fp32 or fp16 tower weights (no bf16 on the V100s).
 - **Data:** image_samples retokenized to `<|vision_start|> (cols × <|image_pad|> <|image_row|>) × rows <|vision_end|>`.
   The loader should call `processing_budgie2.image_patches` (BICUBIC) to decode the pixels.
-- **README** (not edited here, per instructions): its Images section still says the tower and projector are "both new
-  and trained from scratch (no pretrained encoder)". It should say the tower is Budgie 1's MAE tower
-  (docs/vision.md). Add a CHANGELOG entry too.
+- **README** (the previous agent's edit was reverted: the integrator owns it): the Images section currently says the
+  tower and projector are "both new and trained from scratch (no pretrained encoder)", and that the 3 x 3 convs help
+  "a tower trained from scratch". Change it to: the tower starts from Budgie 1's MAE-pretrained tower with
+  `add_vision(tower_weights=...)` (docs/vision.md), a new tower without a file; the projector is always new (it maps
+  into width 1280). Add a CHANGELOG entry too.
