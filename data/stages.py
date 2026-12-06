@@ -1,0 +1,255 @@
+"""Budgie 2's stage table: which categories a stage reads, how many tokens, in what mix, at what window length
+(docs/data.md).
+
+The table is plain data (STAGES), so a stage is retuned by editing numbers here. A stage is
+
+    block       tokens per pool block: the stage's longest window. A pool (pools.py) is a sequence of blocks, each of
+                one category; a shorter window is a slice of a block (block / seq_len windows per block)
+    seq_lens    [(billions of tokens into the stage, window length from there on)]: the window-length schedule. Each
+                length divides the block, so a block is read whole at any length and the stage's position (blocks read)
+                means the same thing in every phase
+    points      [(billions of tokens into the stage, {category: weight})]: the mix at those points, linear in between
+                (normalised there, as Budgie 1's train.category_weights_at); a point repeated at the same position is a
+                step change. The stage's length is the last point's position.
+    sources     {category: (Budgie 2 manifest categories)}: where a category's tokens come from (default: the category of
+                the same name). "fim:<source>" reads <source>'s tokens and rearranges every window (fim.py).
+    fim_spm_rate  share of FIM documents in SPM order (the rest PSM)
+
+Stage 1 (user decisions 2026-12-06: train cheaply, on the best part of Budgie 1's corpus, start at 1,024 tokens) is a
+proposal the user can retune; docs/data.md has the reasoning and the token counts. In short: 10B tokens, windows of
+1,024 for the first 2B, 2,048 to 5B and 4,096 to the end, one mix of the high-quality categories throughout (educational
+and high-quality web, Wikipedia, textbooks, books, maths, code, FIM, SFT-style chats), no category read for more than
+about half of what it holds. Left out: Budgie 1's easy-text curriculum (stories, BabyLM: a 4-block start with a teacher
+does not need it), the bulk and lower-value web (megawika, Common Pile books, pes2o / arxiv, kept for longer windows),
+long-document, fresh_* reserve, post-training (sft*, synth*) and image data. Budgie 1's s2b_* categories (files of the
+same sources nothing else read) are folded into their categories' sources.
+"""
+
+import bisect
+
+import numpy as np
+
+# The stage-1 mix (weights sum to 1). Tokens = weight x 10B; the comment is what the sources hold (Budgie 1 tokens,
+# budgie_mix/manifest.json; Budgie 2 holds ~1.3% fewer, data/retokenize.py stats).
+_S1_MIX = {
+    "finephrase": 0.22,      # 22.9B  FineWeb-Edu pages rephrased (FinePhrase): Budgie 1's main stage 1-3 source
+    "fineweb_edu": 0.16,     # 15.9B  FineWeb-Edu
+    "web_hq": 0.14,          #  7.5B  the high-quality DCLM slice of OLMo 2's Dolmino mix (real web, broader)
+    "wiki": 0.08,            #  3.7B  English Wikipedia
+    "sft_pt": 0.06,          #  3.4B  SFT-style chats (loss on the answers), Budgie 1's 10% of stages 3-8
+    "books": 0.05,           #  6.2B  books
+    "finemath": 0.05,        #  4.6B  FineMath
+    "textbooks": 0.04,       #  1.5B  textbooks
+    "code_l3": 0.04,         #  4.2B  UltraData-Code level 3
+    "fim:code_fim": 0.04,    #  3.8B  code for fill-in-the-middle (Qwen's sentinels, at read time)
+    "fineweb_edu_hq": 0.03,  #  0.7B  FineWeb-Edu's highest-scored pages
+    "cc_math": 0.025,        #  3.9B  Nemotron-CC-Math 4plus
+    "code_l2": 0.02,         #  3.8B  UltraData-Code level 2
+    "finemath_hq": 0.015,    #  0.26B FineMath's best (read ~0.6 of it)
+    "simplewiki": 0.01,      #  0.17B Simple English Wikipedia
+    "code_web": 0.01,        #  1.6B  SVG / HTML / CSS / Markdown / YAML
+    "opc_anneal": 0.01,      #  0.65B OpenCoder's annealing corpus
+}
+
+STAGES = {
+    "1": {
+        "block": 4096,
+        "seq_lens": [(0.0, 1024), (2.0, 2048), (5.0, 4096)],
+        "points": [(0.0, _S1_MIX), (10.0, _S1_MIX)],
+        "sources": {
+            "finephrase": ("finephrase", "s2b_finephrase"),
+            "fineweb_edu": ("fineweb_edu", "s2b_fineweb_edu"),
+            "finemath": ("finemath", "s2b_finemath"),
+            "code_l2": ("code_l2", "s2b_code_l2"),
+            "code_l3": ("code_l3", "s2b_code_l3"),
+            "code_web": ("code_web", "s2b_code_web"),
+            "web_hq": ("web_hq", "s2b_web_hq"),
+        },
+        "fim_spm_rate": 0.5,
+    },
+}
+
+# Budgie 1's eval set (budgie_mix/eval_set.sources.json) is re-cut from these categories' held-out tails, so they are
+# converted early too (retokenize.py --stage), even the ones no stage reads.
+EVAL_SOURCES = ("tinystories", "simplestories", "babylm", "simplewiki", "finephrase", "fineweb_edu", "code_l2", "code_l3",
+                "finemath", "wiki", "books")
+
+
+def stage(name):
+    if name not in STAGES:
+        raise KeyError(f"stage {name!r}: not in data/stages.py (one of {sorted(STAGES)})")
+    st = STAGES[name]
+    for _, n in st["seq_lens"]:
+        if st["block"] % n:
+            raise ValueError(f"stage {name}: window length {n} does not divide the block ({st['block']})")
+    return st
+
+
+def categories(name):
+    """The stage's categories (every one with a weight > 0 somewhere), sorted: their index is the block category id."""
+    return sorted({c for _, mix in stage(name)["points"] for c, w in mix.items() if w > 0})
+
+
+def sources(name, category):
+    """The Budgie 2 manifest categories a stage category reads (a fim: category: those of its source)."""
+    base = category.split(":", 1)[1] if category.startswith("fim:") else category
+    return tuple(stage(name).get("sources", {}).get(base, (base,)))
+
+
+def total_tokens(name):
+    return int(round(stage(name)["points"][-1][0] * 1e9))
+
+
+def num_blocks(name):
+    """Blocks in the stage: its tokens / block."""
+    return total_tokens(name) // stage(name)["block"]
+
+
+def seq_len_at(name, block):
+    """The window length at a block of the stage (its phase; the last phase's past the end)."""
+    ph = phases(name)
+    i = bisect.bisect_right([a for a, _, _ in ph], block) - 1
+    return ph[max(i, 0)][2]
+
+
+def phases(name):
+    """[(first block, end block, seq_len)] of the window-length schedule: a phase starts at the block nearest its
+    position."""
+    st, n = stage(name), num_blocks(name)
+    cuts = [min(n, int(round(x * 1e9 / st["block"]))) for x, _ in st["seq_lens"]] + [n]
+    return [(a, b, L) for (a, b), (_, L) in zip(zip(cuts, cuts[1:]), st["seq_lens"]) if b > a]
+
+
+def weights_at(name, billions):
+    """{category: weight} at a position of the stage (billions of tokens), normalised."""
+    pts = stage(name)["points"]
+    xs = [x for x, _ in pts]
+    i = max(0, bisect.bisect_right(xs, billions) - 1)
+    if i >= len(pts) - 1:
+        mix = dict(pts[-1][1])
+    else:
+        (x0, a), (x1, b) = pts[i], pts[i + 1]
+        t = 0.0 if x1 == x0 else (billions - x0) / (x1 - x0)
+        mix = {c: (1 - t) * a.get(c, 0.0) + t * b.get(c, 0.0) for c in set(a) | set(b)}
+    total = sum(mix.values())
+    return {c: w / total for c, w in mix.items() if w > 0}
+
+
+def block_categories(name):
+    """uint8 [num_blocks]: the category index (into categories()) of every block of the stage, in order.
+
+    Deterministic, so a pool holds exactly the blocks the stage reads and a resumed run needs no random replay: each
+    category's k-th block goes where its running quota (the integral of its weight over the blocks so far) passes
+    k - 1/2, and the blocks of all categories are put in that order. Counts per category are the quotas rounded
+    (largest remainder, so they add up to num_blocks); blocks of a category are spread evenly, never clumped."""
+    cats, n, B = categories(name), num_blocks(name), stage(name)["block"]
+    if len(cats) > 255:
+        raise ValueError("more than 255 categories in a stage")
+    mid = (np.arange(n) + 0.5) * B / 1e9                      # each block's position (billions of tokens)
+    pts = stage(name)["points"]
+    xs = np.asarray([x for x, _ in pts])
+    w = np.zeros((len(cats), n))
+    # piecewise-linear weights, normalised per block (vectorised weights_at)
+    seg = np.clip(np.searchsorted(xs, mid, side="right") - 1, 0, len(pts) - 1)
+    for k in range(len(pts)):
+        rows = np.flatnonzero(seg == k)
+        if not len(rows):
+            continue
+        a = pts[k][1]
+        if k == len(pts) - 1:
+            for j, c in enumerate(cats):
+                w[j, rows] = a.get(c, 0.0)
+            continue
+        x0, (x1, b) = pts[k][0], pts[k + 1]
+        t = (mid[rows] - x0) / (x1 - x0) if x1 > x0 else np.zeros(len(rows))
+        for j, c in enumerate(cats):
+            w[j, rows] = (1 - t) * a.get(c, 0.0) + t * b.get(c, 0.0)
+    w /= w.sum(0, keepdims=True)
+    quota = np.cumsum(w, 1)                                   # [C, n] blocks owed after each block
+    exact = quota[:, -1]
+    count = np.floor(exact).astype(np.int64)
+    short = n - int(count.sum())
+    count[np.argsort(-(exact - count), kind="stable")[:short]] += 1
+    times, owner = [], []
+    for j in range(len(cats)):
+        k = np.arange(count[j]) + 0.5
+        times.append(np.searchsorted(quota[j], np.minimum(k, exact[j]), side="left") + k / (count[j] + 1) * 1e-3)
+        owner.append(np.full(count[j], j, np.uint8))
+    order = np.argsort(np.concatenate(times), kind="stable")
+    return np.concatenate(owner)[order]
+
+
+def demand(name):
+    """{category: blocks} the stage reads (block_categories counted)."""
+    cats = categories(name)
+    counts = np.bincount(block_categories(name), minlength=len(cats))
+    return {c: int(k) for c, k in zip(cats, counts)}
+
+
+def first_files(name, manifest, factor=2.0):
+    """{Budgie 1 manifest category: [file paths]}: the files a stage needs converted before its pool can be built, so
+    training can start before the whole corpus is converted (retokenize.py --stage).
+
+    For every source category, files spread evenly over its file list (the first always included) until they hold
+    `factor` x the tokens the stage reads from it (a stage category with several sources asks each for its share by
+    size). Held-out tails, other pools and repeats make the factor more than 1; 2 leaves room. manifest: Budgie 1's
+    budgie_mix/manifest.json (dict); the eval sources are included whole when they are small (< 2B tokens), else like
+    the rest with at least their first file."""
+    cats = manifest["categories"]
+    B = stage(name)["block"]
+    want = {}
+    for c, k in demand(name).items():
+        srcs = [s for s in sources(name, c) if s in cats]
+        held = sum(cats[s]["total_tokens"] for s in srcs)
+        for s in srcs:
+            want[s] = want.get(s, 0) + factor * k * B * cats[s]["total_tokens"] / max(held, 1)
+    for s in EVAL_SOURCES:
+        if s in cats and s not in want:
+            want[s] = cats[s]["total_tokens"] if cats[s]["total_tokens"] < 2e9 else 1
+    out = {}
+    for s, tokens in want.items():
+        files = cats[s]["files"]
+        if cats[s]["total_tokens"] <= tokens:
+            out[s] = [f["path"] for f in files]
+            continue
+        n = len(files)
+        picked, got = [], 0
+        for k in range(1, n + 1):                          # k evenly spaced files, the fewest that hold enough
+            idx = np.unique(np.linspace(0, n - 1, k).round().astype(int))
+            got = sum(files[i]["num_tokens"] for i in idx)
+            picked = idx
+            if got >= tokens:
+                break
+        out[s] = [files[i]["path"] for i in picked]
+    return out
+
+
+def main(argv=None):
+    """Print a stage's phases and its demand per category (blocks, tokens) and, with --manifest, what each category's
+    sources hold."""
+    import argparse
+    import json
+    ap = argparse.ArgumentParser(description=main.__doc__)
+    ap.add_argument("--stage", default="1")
+    ap.add_argument("--manifest", default=None, help="a data manifest (Budgie 1's or 2's) to compare with")
+    ap.add_argument("--sources", action="store_true", help="only print the stage's source categories and the eval "
+                    "sources, comma-separated (for run_retokenize.sh)")
+    args = ap.parse_args(argv)
+    if args.sources:
+        print(",".join(sorted({s for c in categories(args.stage) for s in sources(args.stage, c)} | set(EVAL_SOURCES))))
+        return
+    B = stage(args.stage)["block"]
+    man = json.load(open(args.manifest))["categories"] if args.manifest else None
+    print(f"stage {args.stage}: {total_tokens(args.stage) / 1e9:.3f}B tokens, {num_blocks(args.stage):,} blocks of {B}")
+    for a, b, L in phases(args.stage):
+        print(f"  blocks {a:>9,} - {b:>9,}: windows of {L:5d} ({(b - a) * B / 1e9:.3f}B tokens)")
+    for c, k in sorted(demand(args.stage).items(), key=lambda kv: -kv[1]):
+        line = f"  {c:16s} {k:>10,} blocks {k * B / 1e9:8.3f}B"
+        if man is not None:
+            have = sum(man[s]["total_tokens"] for s in sources(args.stage, c) if s in man)
+            line += f"   sources {have / 1e9:8.3f}B (reads {k * B / max(have, 1):.2f} of it)"
+        print(line)
+
+
+if __name__ == "__main__":
+    main()
