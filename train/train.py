@@ -579,7 +579,7 @@ class Trainer:
         lr = piecewise(self.stage.lr, step)
         w, g = self.stage.growth_warmup_steps, self.last_growth
         if w and g is not None:
-            for start in (g[0], g[0] + self.stage.growth_freeze_steps):
+            for start in sorted({g[0], g[0] + self.stage.growth_freeze_steps}):      # one ramp when there is no freeze
                 if start <= step < start + w:
                     lr *= (step - start + 1) / w
         return lr

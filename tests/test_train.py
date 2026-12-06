@@ -3,9 +3,11 @@ sampler (determinism, document masking, SFT masks, length switches, pools), dept
 weight EMA, checkpoint averaging, and whole runs: a step lowers the loss, and a resumed run equals the uninterrupted
 one bit for bit across a growth, a length change, stochastic depth and distillation."""
 
+import dataclasses
 import json
 import os
 import shutil
+import types
 
 import numpy as np
 import pytest
@@ -54,6 +56,22 @@ def test_schedules():
     assert st.blocks_at(0, 10) == 4 and st.blocks_at(st.steps - 1, 10) == 10
     for s in st.change_points():                 # every shape splits into whole rows on 3 ranks
         assert st.tokens_at(s) % (st.seq_len_at(s) * 3) == 0
+
+
+def test_growth_rewarm_is_one_linear_ramp():
+    """Stage 1 has no freeze after a growth: the LR re-warm over growth_warmup_steps must be ONE linear ramp (a loop over
+    (growth step, end of the freeze) that matched twice squared it)."""
+    st = STAGES["1"]
+    assert st.growth_freeze_steps == 0 and st.growth_warmup_steps == 200
+    t = types.SimpleNamespace(stage=st, last_growth=(8000, 4))
+    peak = piecewise(st.lr, 8100)
+    assert train.Trainer.lr_at(t, 8099) == pytest.approx(peak * 100 / 200)
+    assert train.Trainer.lr_at(t, 8000) == pytest.approx(piecewise(st.lr, 8000) / 200)
+    assert train.Trainer.lr_at(t, 8199) == pytest.approx(piecewise(st.lr, 8199)) and train.Trainer.lr_at(t, 8200) == piecewise(st.lr, 8200)
+    frozen = dataclasses.replace(st, growth_freeze_steps=300)         # with a freeze: a second ramp after it
+    t = types.SimpleNamespace(stage=frozen, last_growth=(8000, 4))
+    assert train.Trainer.lr_at(t, 8299) == pytest.approx(piecewise(st.lr, 8299))
+    assert train.Trainer.lr_at(t, 8300) == pytest.approx(piecewise(st.lr, 8300) / 200)
 
 
 def test_checkpointed_and_offloaded_layers():
