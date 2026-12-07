@@ -396,41 +396,41 @@ def test_fim_window_uses_qwen_sentinels():
 
 
 def test_stage_blocks_follow_the_table():
-    blocks = stages.block_categories("1")
-    cats = stages.categories("1")
-    assert len(blocks) == stages.num_blocks("1") and blocks.max() < len(cats)
-    assert np.array_equal(blocks, stages.block_categories("1"))              # deterministic
-    n, B = len(blocks), stages.stage("1")["block"]
+    blocks = stages.block_categories("mixed_10b")
+    cats = stages.categories("mixed_10b")
+    assert len(blocks) == stages.num_blocks("mixed_10b") and blocks.max() < len(cats)
+    assert np.array_equal(blocks, stages.block_categories("mixed_10b"))              # deterministic
+    n, B = len(blocks), stages.stage("mixed_10b")["block"]
     # counts match the integral of the interpolated weights (sampled every 101 blocks) to within 0.3%
     exp = np.zeros(len(cats))
     for g in range(0, n, 101):
-        for c, w in stages.weights_at("1", (g + 0.5) * B / 1e9).items():
+        for c, w in stages.weights_at("mixed_10b", (g + 0.5) * B / 1e9).items():
             exp[cats.index(c)] += w * 101
     got = np.bincount(blocks, minlength=len(cats))
     assert np.all(np.abs(got - exp) <= 0.003 * exp + 200)
     for c in cats:                                                            # spread evenly, never clumped
         at = np.flatnonzero(blocks == cats.index(c))
         assert np.diff(at).max() <= 3 * n / len(at)
-    assert stages.sources("1", "fim:code_fim") == ("code_fim",)
-    assert "s2b_finephrase" in stages.sources("1", "finephrase")
-    ph = stages.phases("1")                                                   # 1,024 -> 2,048 -> 4,096, tiling the stage
+    assert stages.sources("mixed_10b", "fim:code_fim") == ("code_fim",)
+    assert "s2b_finephrase" in stages.sources("mixed_10b", "finephrase")
+    ph = stages.phases("mixed_10b")                                                   # 1,024 -> 2,048 -> 4,096, tiling the stage
     assert [L for _, _, L in ph] == [1024, 2048, 4096] and ph[0][0] == 0 and ph[-1][1] == n
     assert all(a[1] == b[0] for a, b in zip(ph, ph[1:]))
-    assert stages.seq_len_at("1", 0) == 1024 and stages.seq_len_at("1", ph[1][0]) == 2048
-    assert stages.seq_len_at("1", ph[1][0] - 1) == 1024 and stages.seq_len_at("1", n - 1) == 4096
+    assert stages.seq_len_at("mixed_10b", 0) == 1024 and stages.seq_len_at("mixed_10b", ph[1][0]) == 2048
+    assert stages.seq_len_at("mixed_10b", ph[1][0] - 1) == 1024 and stages.seq_len_at("mixed_10b", n - 1) == 4096
 
 
 def test_first_files_cover_the_demand():
     man = {"categories": {}}
-    B = stages.stage("1")["block"]
-    for c in {s for name in stages.categories("1") for s in stages.sources("1", name)} | set(stages.EVAL_SOURCES):
+    B = stages.stage("mixed_10b")["block"]
+    for c in {s for name in stages.categories("mixed_10b") for s in stages.sources("mixed_10b", name)} | set(stages.EVAL_SOURCES):
         man["categories"][c] = {"total_tokens": 100 * 10**9,
                                 "files": [{"path": f"/x/{c}_{i:04d}.bin", "num_tokens": 10**9} for i in range(100)]}
     man["categories"]["babylm"] = {"total_tokens": 10**8, "files": [{"path": "/x/babylm_0000.bin", "num_tokens": 10**8}]}
-    first = stages.first_files("1", man)
-    dem = stages.demand("1")
+    first = stages.first_files("mixed_10b", man)
+    dem = stages.demand("mixed_10b")
     for c, k in dem.items():
-        srcs = stages.sources("1", c)
+        srcs = stages.sources("mixed_10b", c)
         got = sum(len(first[s]) for s in srcs) * 10**9
         assert got >= 2 * k * B                                              # 2x the stage's demand
         assert got <= 2 * k * B + len(srcs) * 10**9 + 10**9                  # and not much more

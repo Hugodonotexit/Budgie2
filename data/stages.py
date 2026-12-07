@@ -15,23 +15,36 @@ The table is plain data (STAGES), so a stage is retuned by editing numbers here.
                 the same name). "fim:<source>" reads <source>'s tokens and rearranges every window (fim.py).
     fim_spm_rate  share of FIM documents in SPM order (the rest PSM)
 
-Stage 1 (user decisions 2026-12-06: train cheaply, on the best part of Budgie 1's corpus, start at 1,024 tokens) is a
-proposal the user can retune; docs/data.md has the reasoning and the token counts. In short: 10B tokens, windows of
-1,024 for the first 2B, 2,048 to 5B and 4,096 to the end, one mix of the high-quality categories throughout (educational
-and high-quality web, Wikipedia, textbooks, books, maths, code, FIM, SFT-style chats), no category read for more than
-about half of what it holds. Left out: Budgie 1's easy-text curriculum (stories, BabyLM: a 4-block start with a teacher
-does not need it), the bulk and lower-value web (megawika, Common Pile books, pes2o / arxiv, kept for longer windows),
-long-document, fresh_* reserve, post-training (sft*, synth*) and image data. Budgie 1's s2b_* categories (files of the
-same sources nothing else read) are folded into their categories' sources.
+Stage 1 is Budgie 1's stage 1 (3.0B tokens at 1,024, easy text first, finephrase 94% at the end; docs/data.md).
+"mixed_10b" is the earlier proposal (10B of the high-quality categories, 1,024 -> 4,096), kept but not trained on.
 """
 
 import bisect
 
 import numpy as np
 
-# The stage-1 mix (weights sum to 1). Tokens = weight x 10B; the comment is what the sources hold (Budgie 1 tokens,
+# Stage 1 is Budgie 1's stage 1 (hsa-transformers config.py, STAGE1_1BLOCK_PLAN.md; user decision 2026-12-07 "copy the
+# budgie 1 staged plan"): 3.0B tokens at 1,024. Easy text only to 0.10 of the stage, code and FineMath ramp in to 0.20,
+# finephrase 0 -> 94% from 0.20 to 0.70, then held. Fractions of the stage's tokens.
+S1_END = {"finephrase": 0.94, "finemath": 0.03, "code_l2": 0.015, "code_l3": 0.015}
+S1_SCHEDULE = [
+    (0.0000, {"tinystories": 0.4725, "simplestories": 0.5275}),
+    (0.1000, {"tinystories": 0.4725, "simplestories": 0.5275}),
+    (0.2000, {"tinystories": 0.4536, "simplestories": 0.5064, "code_l2": 0.0100, "code_l3": 0.0100, "finemath": 0.0200}),
+    (0.3668, {"tinystories": 0.3023, "simplestories": 0.3375, "code_l2": 0.0117, "code_l3": 0.0117, "finemath": 0.0233,
+              "finephrase": 0.3135}),
+    (0.3868, {"babylm": 0.6014, "code_l2": 0.0119, "code_l3": 0.0119, "finemath": 0.0237, "finephrase": 0.3511}),
+    (0.4595, {"babylm": 0.4618, "code_l2": 0.0126, "code_l3": 0.0126, "finemath": 0.0252, "finephrase": 0.4878}),
+    (0.4795, {"simplewiki": 0.4234, "code_l2": 0.0128, "code_l3": 0.0128, "finemath": 0.0256, "finephrase": 0.5254}),
+    (0.7000, S1_END),
+    (1.0000, S1_END),
+]
+S1_BILLIONS = 3.0
+
+# The 10B mix of high-quality categories proposed on 2026-12-06 (no longer stage 1; kept as an alternative table).
+# (weights sum to 1). Tokens = weight x 10B; the comment is what the sources hold (Budgie 1 tokens,
 # budgie_mix/manifest.json; Budgie 2 holds ~1.3% fewer, data/retokenize.py stats).
-_S1_MIX = {
+_MIXED = {
     "finephrase": 0.22,      # 22.9B  FineWeb-Edu pages rephrased (FinePhrase): Budgie 1's main stage 1-3 source
     "fineweb_edu": 0.16,     # 15.9B  FineWeb-Edu
     "web_hq": 0.14,          #  7.5B  the high-quality DCLM slice of OLMo 2's Dolmino mix (real web, broader)
@@ -54,8 +67,14 @@ _S1_MIX = {
 STAGES = {
     "1": {
         "block": 4096,
+        "seq_lens": [(0.0, 1024)],
+        "points": [(f * S1_BILLIONS, mix) for f, mix in S1_SCHEDULE],
+        "fim_spm_rate": 0.5,
+    },
+    "mixed_10b": {
+        "block": 4096,
         "seq_lens": [(0.0, 1024), (2.0, 2048), (5.0, 4096)],
-        "points": [(0.0, _S1_MIX), (10.0, _S1_MIX)],
+        "points": [(0.0, _MIXED), (10.0, _MIXED)],
         "sources": {
             "finephrase": ("finephrase", "s2b_finephrase"),
             "fineweb_edu": ("fineweb_edu", "s2b_fineweb_edu"),

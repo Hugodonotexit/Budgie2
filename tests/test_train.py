@@ -52,8 +52,8 @@ def test_schedules():
     lr = wsd(1e-3, 100, 1000, decay_fraction=0.1)
     assert piecewise(lr, 50) == 5e-4 and piecewise(lr, 500) == 1e-3 and piecewise(lr, 1000) == pytest.approx(1e-4)
     st = STAGES["1"]
-    assert st.seq_len_at(0) == 1024 and st.seq_len_at(st.phases[0].steps) == 2048 and st.seq_len_at(10 ** 9) == 4096
-    assert st.blocks_at(0, 10) == 4 and st.blocks_at(st.steps - 1, 10) == 10
+    assert st.seq_len_at(0) == 1024 and st.seq_len_at(10 ** 9) == 1024
+    assert st.blocks_at(0, 10) == 1 and st.blocks_at(15_749, 10) == 1 and st.blocks_at(st.steps - 1, 10) == 2
     for s in st.change_points():                 # every shape splits into whole rows on 3 ranks
         assert st.tokens_at(s) % (st.seq_len_at(s) * 3) == 0
 
@@ -363,14 +363,15 @@ def test_stage_pool_rows_follow_the_stream(shards):
 
 
 def test_stage_one_pool_schedule_and_demand():
-    """The trainer's stage-1 plan in the units of the data component's pool (4,096-token blocks): 2.80B tokens = 684,000
-    blocks, the phases end at blocks 180,000 / 396,000 / 684,000 (the pool.json proposal of data/stages.py, 1,024 to 2B tokens,
-    is another schedule and is not used), every step reads whole blocks, and the KD ramp (alpha 0 at step 10,000) ends
-    inside the 2,048-token phase."""
+    """Stage 1 (Budgie 1's: 3.0B tokens at 1,024) in the units of the data component's pool (4,096-token blocks): every step
+    reads whole blocks, the stage fits the pool of data/stages.py, the growth to 2 blocks is midway by tokens."""
+    from budgie2.data import stages
     st = STAGES["1"]
-    assert st.total_tokens() == 2_801_664_000 and st.total_tokens() % 4096 == 0
-    assert st.pool_phases(4096) == [(0, 180_000, 1024), (180_000, 396_000, 2048), (396_000, 684_000, 4096)]
-    assert st.pool_phases(1024)[0][1] == 720_000
+    assert st.total_tokens() == 2_999_943_168 and st.total_tokens() % 4096 == 0
+    assert st.pool_phases(4096) == [(0, 732_408, 1024)] and st.pool_phases(1024)[0][1] == 2_929_632
+    assert st.total_tokens() // 4096 <= stages.num_blocks("1")
+    before = sum(st.tokens_at(s) for s in range(15_750))
+    assert abs(before / st.total_tokens() - 0.5) < 1e-3
     with pytest.raises(ValueError, match="multiple"):
         st.pool_phases(5000)
 

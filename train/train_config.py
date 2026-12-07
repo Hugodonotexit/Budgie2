@@ -23,6 +23,8 @@ import os
 import pathlib
 from dataclasses import dataclass, field
 
+from ..data import stages as data_stages
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]          # the repository root (the package budgie2)
 
 
@@ -195,30 +197,23 @@ def wsd(peak, warmup, steps, decay_fraction=0.2, final_ratio=0.1):
     return ((0, 0.0), (warmup, peak), (decay_from, peak), (steps, peak * final_ratio))
 
 
-# Stage 1's mix: Budgie 1's English sources (category names of budgie_mix, which the Budgie 2 corpus keeps). A first
-# proposal, to be tuned with the data; SFT-style data waits for later stages.
-_S1_MIX = {"finephrase": 0.30, "fineweb_edu": 0.25, "web_hq": 0.10, "books": 0.05, "wiki": 0.05, "finemath": 0.06,
-           "cc_math": 0.03, "code_l2": 0.04, "code_l3": 0.05, "pes2o": 0.03, "arxiv": 0.02, "textbooks": 0.02}
-
-# Stage 1, the recommended schedule (docs/training.md has the reasoning and the measurements it is sized from):
-#   steps       0 -  8,000   4 blocks (0.97B), 1,024 tokens per row, batch 49k -> 98k tokens, drop path 0.1 -> 0 by 4,000
-#   steps   8,000 - 14,000   7 blocks (1.59B), 2,048 tokens per row, 147k tokens per step
-#   steps  14,000 - 22,000  10 blocks (2.21B), 4,096 tokens per row, 147k tokens per step
-# 2.8B tokens in all, about 6.05 days (145 h, KD off; 6.2-6.6 days with KD) at the measured 11.3k / 6.0k / 3.8k tokens/s of the three phases (docs/training.md). New blocks start as
-# function-preserving copies (stack_zero, measured better than plain stacking), the LR is re-warmed over 200 steps
-# after each growth. Distillation (alpha 1 -> 0 by step 10,000, or earlier by the stop rule) from the start; CSA dense
-# for the first 1,000 steps (the indexer warm-up); LR 4e-4 (Budgie 1's RMS-matched Muon LR), constant, decayed to 10%
-# over the last 15% (the EMA covers the rest).
-_S1_STEPS = 22_000
-_S1_PHASES = (Phase(8_000, 1024), Phase(6_000, 2048), Phase(8_000, 4096))
-_S1_TOKENS = 36 * 4096          # 147,456: 12 rows of 4096 per GPU on 3 GPUs
+# Stage 1 = Budgie 1's stage 1 (user decision 2026-12-07; data/stages.py holds its mix), with Budgie 2's depth plan:
+#   steps       0 - 15,750   1 block (0.36B)
+#   steps  15,750 - 31,017   2 blocks, grown midway by tokens (stack_zero: the grown model computes the same function)
+# 3.0B tokens at 1,024, 49k per step for the first 1,000 steps, then 98k. LR as Budgie 1: warm-up to 4e-4 over 1,000
+# steps, then stage 1's slice of its stages 1-8 cosine (3.97e-4 at the end); the Muon group runs at 5x (GROUPS). No drop
+# path (Budgie 1 had none). Distillation (alpha 1 -> 0 by step 10,000) is switched on by the launch overrides; CSA dense
+# for the first 1,000 steps (the indexer warm-up). Later stages are not ported yet.
+_S1_STEPS = 31_017
+_S1_TOKENS = 36 * 4096          # 147,456: 12 rows of 4096 per GPU on 3 GPUs (the smoke stage's)
 
 STAGES = {
-    "1": Stage(name="1", phases=_S1_PHASES, tokens_per_step=_S1_TOKENS,
-               batch_ramp=((0, 48 * 1024), (1_000, 96 * 1024), (8_000, _S1_TOKENS)),
-               growth=((0, 4), (8_000, 7), (14_000, 10)), growth_init="stack_zero", growth_freeze_steps=0,
-               growth_warmup_steps=200, drop_path=((0, 0.1), (4_000, 0.0)),
-               mix=((0.0, _S1_MIX), (1.0, _S1_MIX)), lr=wsd(4e-4, 1000, _S1_STEPS, decay_fraction=0.15),
+    "1": Stage(name="1", phases=(Phase(_S1_STEPS, 1024),), tokens_per_step=96 * 1024,
+               batch_ramp=((0, 48 * 1024), (1_000, 96 * 1024)),
+               growth=((0, 1), (15_750, 2)), growth_init="stack_zero", growth_freeze_steps=0,
+               growth_warmup_steps=200,
+               mix=tuple((f, dict(m)) for f, m in data_stages.S1_SCHEDULE),
+               lr=((0, 0.0), (1_000, 4e-4), (_S1_STEPS, 3.968e-4)),
                pool_dir="/home/hugo/dolma_data/budgie2/stages/1",    # read-once block pool (data/stages.py): its mix, not `mix`
                csa_dense_steps=1000, kd=KDConfig(enabled=False, alpha_points=((0, 1.0), (10_000, 0.0)))),
     # A few steps on whatever the data root holds; for trying a launch end to end (mix replaced by the override).
