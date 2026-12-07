@@ -16,6 +16,26 @@
   `distill.teacher_ce` now asks through the pool. The per-window teacher log no longer assumes a TeacherPool's stats.
 - Documented stage-1 numbers: 0.97 / 1.59 / 2.21 B parameters at 4 / 7 / 10 blocks (2.23 B was the old cutoffs), ~7.4 days.
 
+### Faster (speed investigation, 2026-12-07)
+
+- **Head loss** (`kernels.py`, the lean Liger fused linear cross entropy): chunks of at least 512 tokens (Liger's own size was one
+  token per chunk for the 87,127-row last cluster: ~1,400 launches) and a weight zero-padded to a multiple of 8 rows inside the
+  call (first cluster 12,288 + 3, last 87,127: aligned GEMMs). The pad rows are not parameters, are never in the loss
+  (the kernel reads V columns), get exactly zero gradient and are sliced off. 105 -> 28 ms and 1,420 -> 176 launches for the
+  head of 16 x 1,024 tokens (V100); same loss and gradients (tests/test_kernels.py against float64). `BUDGIE2_FLCE_ALIGNED=0`
+  switches it off.
+- **KD loss**: `train.head_terms` sends every position through each head computation once (CE of the unscored rows, CE of the
+  scored rows with weight 1 - alpha, KD of the scored rows, on gathered rows) instead of three passes over all rows
+  (`Budgie2ForCausalLM._distill_loss` is kept as the reference; the same loss and gradients, tests/test_kd.py in float64), and
+  `head.kd_loss` chunks the first cluster (`KD_CHUNK` 512 rows) and every tail cluster (`KD_TAIL_CHUNK` 128 rows that have a
+  top-k token in it) separately: 13.3k -> 2.4k launches, one host sync per cluster instead of per cluster per chunk, and the
+  worst-case transient 0.95 -> 0.24 GiB. Whole 4-block micro-batch of 16 x 1,024 tokens with KD (forward + backward, V100):
+  5,570 -> 5,165 ms on one card, 5,533-5,585 -> 5,111-5,174 ms on the three cards at once (-7.8%); 7 blocks x 4 x 2,048 5,031 ->
+  4,821 ms, 10 x 1 x 4,096 3,802 -> 3,707 ms; losses equal to 5 digits. The trainer's own step time did not change in three 3-card runs and two one-card runs
+  (see docs/training.md).
+- The window log shows the CUDA allocator's retries (`ALLOCATOR RETRIES n`, `alloc_retries` in metrics.jsonl, summed over the ranks).
+- `tools/bench_head.py`, `tools/bench_kd_step.py`.
+
 ### Added
 
 - **NorMuon as the trainer's default matrix optimizer** (`TrainConfig.optimizer = "normuon"`, `"muon"` kept;

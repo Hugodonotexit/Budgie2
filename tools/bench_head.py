@@ -3,7 +3,7 @@
 
     python tools/bench_head.py ce [--rows 16 --seq 1024]    CE: Liger's lean chunking (BUDGIE2_FLCE_ALIGNED=0) against the
                                                             aligned one (minimum chunk, weight padded to a multiple of 8)
-    python tools/bench_head.py kd [--rows 16 --seq 1024 --alpha 0.5 --fraction 0.8]
+    python tools/bench_head.py kd [--rows 16 --seq 1024 --alpha 0.5 --fraction 0.8 --targets teacher|neighbours]
                                                             the loss of a KD micro-batch: model._distill_loss (three head
                                                             passes, the reference) against train.head_terms
 
@@ -36,6 +36,16 @@ def ranks(n, g):
     cl = torch.multinomial(SHARE, n, replacement=True, generator=g)
     lo, hi = torch.tensor(CUTS[:-1])[cl], torch.tensor(CUTS[1:])[cl]
     return lo + ((hi - lo) * torch.rand(n, generator=g) ** 2).long()
+
+
+def teacher_like_ranks(n, k, g):
+    """[n, k] ranks of a teacher's top-k tokens: a real teacher's alternatives are rarer than the text (measured on the live
+    Qwen3.5 teachers at step ~5 of the stage-1 run: 92% / 81% / 36% of the scored rows have a top-8 token in cluster 1 / 2 / 3,
+    where the target token alone would give 5% / 4% / 1%), so ~49 / 27 / 19 / 5.4% of the entries by cluster."""
+    share = torch.tensor([0.486, 0.27, 0.19, 0.054])
+    cl = torch.multinomial(share, n * k, replacement=True, generator=g)
+    lo, hi = torch.tensor(CUTS[:-1])[cl], torch.tensor(CUTS[1:])[cl]
+    return (lo + ((hi - lo) * torch.rand(n * k, generator=g) ** 2).long()).view(n, k)
 
 
 def timed(fn, reps=7, warm=3):
@@ -141,9 +151,10 @@ def kd(args):
     model, hidden, labels, g, order = setup(args)
     table, k = model.model.embed.adaptive, 8
     B, T = labels.shape
-    base = ranks(B * T, g)[:, None]
-    stride = torch.tensor([1, 3, 7, 19, 41, 97, 211, 509])[None]
-    rank_k = (base + stride) % CUTS[-1]
+    if args.targets == "teacher":
+        rank_k = teacher_like_ranks(B * T, k, g)
+    else:                                  # the target's neighbours: few tail hits
+        rank_k = (ranks(B * T, g)[:, None] + torch.tensor([1, 3, 7, 19, 41, 97, 211, 509])[None]) % CUTS[-1]
     scored = torch.rand(B, generator=g) < args.fraction
     kd_ids = order[rank_k].view(B, T, k).cuda()
     logp = torch.log_softmax(torch.randn(B, T, k + 1, generator=g) * 2, -1)
@@ -178,5 +189,7 @@ if __name__ == "__main__":
     ap.add_argument("--seq", type=int, default=1024)
     ap.add_argument("--alpha", type=float, default=0.5)
     ap.add_argument("--fraction", type=float, default=0.8)
+    ap.add_argument("--targets", choices=["teacher", "neighbours"], default="teacher",
+                    help="top-k tokens as a real teacher's (many tail hits) or the target's neighbours (few)")
     a = ap.parse_args()
     {"ce": ce, "kd": kd}[a.mode](a)

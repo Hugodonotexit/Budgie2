@@ -12,17 +12,18 @@ from .embeddings import AdaptiveInput
 
 LOSS_CHUNK = 2048  # tokens whose vocabulary logits exist at the same time when computing the loss
 KD_CHUNK = 512     # rows of the distillation loss's first-cluster part at a time: [rows, 12,291] fp32 logits plus the soft-cap's saved tensors
-KD_TAIL_CHUNK = 128  # rows of a tail cluster's part at a time: a row with a top-k token in the last cluster needs [rows, 87,127]
-                   # logits in fp32 plus the soft-cap's saved tensors, ~2 MiB per row. The two parts are separate chunk loops
-                   # (a row's tail logits are built only for the rows that have a top-k token in that cluster, ~10% of them),
-                   # each recomputed in backward, so the peak is bounded by one chunk of either, whatever the batch holds. Before
+KD_TAIL_LOGITS = 11_000_000   # logits of a tail cluster's part at a time (rows x cluster width): 128 rows of the 87,127-row last
+                   # cluster, 390 of the 28,672-row second, 900 of the 12,288-row first. A row with a top-k token in the last cluster
+                   # needs [rows, 87,127] logits in fp32 plus the soft-cap's saved tensors, ~2 MiB per row. The two parts are separate
+                   # chunk loops (a row's tail logits are built only for the rows that have a top-k token in that cluster), each
+                   # recomputed in backward, so the peak is bounded by one chunk of either, whatever the batch holds. Before
                    # (2026-12-07) one loop of 512 rows did both: +0.2 GiB for a typical batch and +0.95 GiB for one whose top-k
                    # tokens all fall in the last cluster (GPU, fp16, 2,047 rows through kd_loss + backward), 24 chunks of ~470
                    # launches and a host sync per cluster per chunk (330 ms for 12k rows); and the first backward after the
                    # 4 -> 7 growth with KD on ran out of memory at 13.1 GiB allocated in that loss's recompute (real stage-1
-                   # run, 2026-12-07, 4 rows of 2,048 per micro-batch, chunks of 2,048 rows). Sweep (tools/bench_head.py kd, 16 x 1,024
-                   # rows, 80% scored, V100): 512 / 128 145 ms, +397 MiB; 512 / 256 130 ms, +365 MiB; 1,024 / 128 132 ms, +485 MiB;
-                   # 2,048 / 128 129 ms, +725 MiB; 128 tail rows keep the worst batch bounded (+0.24 GiB, 256 would be twice that).
+                   # run, 2026-12-07, 4 rows of 2,048 per micro-batch, chunks of 2,048 rows). A real teacher's top-8 tokens are
+                   # rare ones often (92 / 81 / 36% of the rows have one in cluster 1 / 2 / 3), so the tail chunks are numerous and
+                   # their size, not the first cluster's, sets the launches: sized by columns, not rows (tools/bench_head.py kd).
 
 
 class AdaptiveSoftmaxHead(nn.Module):
@@ -263,8 +264,8 @@ class AdaptiveSoftmaxHead(nn.Module):
         with gradients: the token's cluster log-probability plus, in a tail cluster, its log-probability inside the
         cluster, soft-capped as in the NLL. The first cluster's part runs over chunks of KD_CHUNK rows; a tail cluster's
         logits are built only for the rows (rows_ok [n] True) that have one of their k tokens in it (most rows' top-k
-        tokens all sit in the first, frequent cluster), KD_TAIL_CHUNK of them at a time. Every chunk is recomputed in
-        backward instead of kept."""
+        tokens all sit in the first, frequent cluster), KD_TAIL_LOGITS / the cluster's width of them at a time. Every
+        chunk is recomputed in backward instead of kept."""
         grad = torch.is_grad_enabled() and h.requires_grad
         run = (lambda fn, *a: checkpoint(fn, *a, use_reentrant=False)) if grad else (lambda fn, *a: fn(*a))
         lp = torch.cat([run(self._kd_head_part, h[s:s + KD_CHUNK], rank[s:s + KD_CHUNK], table)
@@ -272,8 +273,9 @@ class AdaptiveSoftmaxHead(nn.Module):
         cluster, _ = self._clusters(rank)
         for i in range(1, len(table.tok)):
             rows = torch.nonzero(((cluster == i) & rows_ok[:, None]).any(1)).squeeze(1)       # one host sync per cluster
-            for s in range(0, rows.numel(), KD_TAIL_CHUNK):
-                r = rows[s:s + KD_TAIL_CHUNK]
+            step = max(1, KD_TAIL_LOGITS // (self.cuts[i + 1] - self.cuts[i]))
+            for s in range(0, rows.numel(), step):
+                r = rows[s:s + step]
                 lp = lp.index_add(0, r, run(functools.partial(self._kd_tail_part, i=i, table=table), h.index_select(0, r), rank.index_select(0, r)))
         return lp
 
@@ -303,7 +305,7 @@ class AdaptiveSoftmaxHead(nn.Module):
 
         h [N, d] hidden states; topk_ids [N, k] Budgie token ids (distinct within a row), topk_logp [N, k] and
         logp_rest [N] the teacher's log-probabilities of them and of the rest (-inf: no rest), valid [N] bool. fp32
-        math, in chunks (KD_CHUNK, KD_TAIL_CHUNK) recomputed in backward."""
+        math, in chunks (KD_CHUNK, KD_TAIL_LOGITS) recomputed in backward."""
         rank = table.rank_of[topk_ids.to(h.device).long().clamp(0, table.rank_of.numel() - 1)]
         rank, logp, logp_rest, valid = (x.to(h.device) for x in (rank, topk_logp, logp_rest, valid.bool()))
         total, count = self._kd_sum(self._rank_log_probs(h, rank, valid, table), logp, logp_rest, valid)

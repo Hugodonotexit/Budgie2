@@ -56,8 +56,8 @@ of a cluster whose row count is not a multiple of 8 (the first cluster 12,288 + 
 GEMMs are aligned and the 87k-row cluster is not run one token per chunk (Liger's own chunk size: ~1,400 launches). The pad rows
 are not parameters: the cross-entropy kernel reads V columns only, their gradient is exactly 0 and sliced off, nothing is
 saved or counted. `BUDGIE2_FLCE_ALIGNED=0` returns to Liger's chunking, unpadded. The KD loss (`head.kd_loss`) runs its
-first-cluster part in chunks of `KD_CHUNK` = 512 rows and each tail cluster in chunks of `KD_TAIL_CHUNK` = 128 of the rows that
-have a top-k token in it, each chunk recomputed in backward.
+first-cluster part in chunks of `KD_CHUNK` = 512 rows and each tail cluster in chunks of the rows that have a top-k token in
+it, sized by columns (`KD_TAIL_LOGITS` = 11M logits: 128 rows of the 87k-row cluster), each chunk recomputed in backward.
 
 Logs: `train.log` (`step | loss | ce | kd (kl, alpha) | idx | lr | gnorm | scale | skipped | <blocks>x<len> drop |
 tok/s | s/step (fwd+bwd, all-reduce, optimizer) | peak GiB`), a memory breakdown at the first step of every new
@@ -100,6 +100,19 @@ for the EMA weights.
   | 7 x 2,048 | 147,456 | 4 rows, all (auto) | 12.5 | 29.8 | 4.9k |
   | 10 x 4,096 | 147,456 | 1 row, all (auto) | 13.3 | 46.6 | 3.15k |
   | 10 x 4,096, Engram tables in host RAM | 147,456 | 1 row, all | 13.0 | 49-59 (CPU shared) | 2.4-3.0k |
+
+  **Head loss and KD loss (2026-12-07, `tools/bench_head.py`, `tools/bench_kd_step.py`, one V100, fp16, the real 4-block
+  model, 16 rows x 1,024 tokens, 80% of the rows scored).** The head alone, forward + backward: the lean Liger loss took 105 ms
+  and 1,420 launches (the 87,127-row cluster ran one token per chunk), 28 ms and 176 launches with chunks of at least 512
+  tokens over a weight padded to a multiple of 8, loss and gradients equal to the other's and both as far from float64
+  (relative gradient error 1.2e-2 of the hidden states, 5.7e-4 first cluster: fp16 rounding of (p - onehot), the same in both). The
+  head's whole loss of a KD micro-batch (alpha 0.5) took 414 ms and 13.3k launches before and 145 ms and 2.4k launches after
+  (tools/bench_head.py kd). The KD part used 330 ms and, when every top-k token of a chunk falls in the last cluster, +0.95 GiB
+  (a host sync per cluster per chunk); chunking the first cluster and each tail cluster on its own it needs +0.24 GiB at worst.
+  A whole micro-batch (forward + backward, every layer recomputed, tools/bench_kd_step.py): one card 5,570 / 5,577 ms
+  before, 5,165 / 5,182 after; the three cards at once, base and new alternating, 5,533-5,585 before and 5,111-5,174 after
+  (-7.8%); with KD off 5,122 / 5,134 before and 5,050 / 5,056 after. KD costs +448 ms before and +115 ms after. Peak
+  allocated memory is 10.85 GiB with and without KD in both.
 
   The micro-batch size matters far more than the recompute set: below ~4 rows of 1,024 tokens a step is launch-bound, so
   recomputing everything at the largest micro-batch that fits is as fast as recomputing a part at 4 rows (8.5k tokens/s

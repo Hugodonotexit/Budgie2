@@ -140,7 +140,7 @@ def test_kd_loss_chunks_do_not_change_it(monkeypatch):
     whole = kd(model, h, ids, logp, rest, valid)
     g_whole, = torch.autograd.grad(whole, h)
     monkeypatch.setattr(head_module, "KD_CHUNK", 7)
-    monkeypatch.setattr(head_module, "KD_TAIL_CHUNK", 3)         # tail clusters in chunks of their own
+    monkeypatch.setattr(head_module, "KD_TAIL_LOGITS", 300)     # tail clusters in chunks of their own (a few rows each)
     chunked = kd(model, h, ids, logp, rest, valid)
     g_chunked, = torch.autograd.grad(chunked, h)
     assert torch.allclose(whole, chunked, rtol=1e-12) and torch.allclose(g_whole, g_chunked, rtol=1e-10, atol=1e-14)

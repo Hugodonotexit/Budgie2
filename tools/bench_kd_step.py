@@ -3,7 +3,7 @@
     python tools/bench_kd_step.py [--blocks 4 --seq 1024 --rows 16 --alpha 0.5 --fraction 0.8 --reps 5]
 
 The real model cut to --blocks blocks as the trainer builds it (fp16, kernels, every layer recomputed in backward), real
-cluster mix of the targets, synthetic teacher targets (top-8 around each target, `fraction` of the rows scored), and
+cluster mix of the targets, synthetic teacher targets (top-8 with a real teacher's cluster mix, `fraction` of the rows scored), and
 `train.forward_loss` + backward as the trainer runs them. Prints milliseconds (CUDA events, median) of forward and
 backward and the peak allocated memory, with --alpha 0 for the loss without KD (the head alone: tools/bench_head.py). Run it with the package
 of two checkouts (PYTHONPATH) to compare them.
@@ -22,7 +22,7 @@ from budgie2 import Budgie2Config, Budgie2ForCausalLM, kernels  # noqa: E402
 from budgie2.train import growth  # noqa: E402
 from budgie2.train import train as trainer  # noqa: E402
 from budgie2.train.train_config import TrainConfig  # noqa: E402
-from bench_head import CUTS, ranks  # noqa: E402
+from bench_head import CUTS, ranks, teacher_like_ranks  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -35,6 +35,8 @@ def main():
     ap.add_argument("--alpha", type=float, default=0.5)
     ap.add_argument("--fraction", type=float, default=0.8)
     ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--targets", choices=["teacher", "neighbours"], default="teacher",
+                    help="top-k tokens as a real teacher's (many tail hits) or the target's neighbours (few)")
     a = ap.parse_args()
     cfg = TrainConfig()
     kernels.configure(**{k: True for k in cfg.kernels})
@@ -51,7 +53,8 @@ def main():
     B, T, k = a.rows, a.seq, 8
     ids = order[ranks(B * T, g)].view(B, T)
     ids[:, 0] = Budgie2Config().bos_token_id
-    rank_k = (ranks(B * T, g)[:, None] + torch.tensor([1, 3, 7, 19, 41, 97, 211, 509])[None]) % CUTS[-1]
+    rank_k = (teacher_like_ranks(B * T, k, g) if a.targets == "teacher" else
+              (ranks(B * T, g)[:, None] + torch.tensor([1, 3, 7, 19, 41, 97, 211, 509])[None]) % CUTS[-1])
     scored = torch.rand(B, generator=g) < a.fraction
     valid = scored[:, None].expand(B, T).clone()
     valid[:, -1] = False
