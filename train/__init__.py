@@ -7,6 +7,7 @@ Modules:
     data.py           the token-shard sampler (Budgie 1's shard format with uint32 ids), document starts, eval windows
     optim.py          parameter groups by name, Muon + AdamW on fp16 weights with stochastic rounding, ZeRO-1
                       sharding, the dynamic loss scaler
+    fused_optim.py    fused Triton kernels of the weight update (AdamW, Muon apply and momentum + stochastic rounding)
     distill.py        the distillation hook: the KD client interface, a stub, the alpha schedule and the KD loss
     checkpointing.py  asynchronous checkpoints, keep-last-N, exact resume
     train.py          the training loop (DDP by hand: NCCL all-reduce of the fp16 gradients)

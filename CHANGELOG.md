@@ -26,6 +26,15 @@
   4 x 16 x 1,024 5,078 -> 4,057 ms (-20.0%), 7 x 4 x 2,048 4,791 -> 3,839 ms (-19.9%), 10 x 1 x 4,096 3,686 -> 2,969 ms (-19.4%);
   the trainer's step at 4 x 16 x 1,024 on one rank 6.63 -> 5.62 s; peak memory 0.2-0.7 GiB lower. Tests:
   `tests/test_fused_elementwise.py`. `train/gpu_smoke.py real` also runs on one rank.
+- **Fused optimizer update** (`train/fused_optim.py`, `TrainConfig.fused_optimizer`, `BUDGIE2_FUSED_OPT=0` = reference): the
+  elementwise AdamW / Muon update with its stochastic rounding is one Triton kernel per parameter on CUDA fp16 weights, and the
+  fp16 Muon momentum two. Same arithmetic and rounding rule as `optim.stochastic_round_`, a different (equally seeded from
+  (seed, step, name)) random stream; the pure-PyTorch path stays as fallback and CPU-test reference. One V100, rank 0's shard of 3:
+  4 blocks 442.8 -> 211.8 ms, 10 blocks 1,116.8 -> 525.5 ms (kernels 13.3k -> 1.5k and 32.6k -> 3.3k). Real 3-GPU run, 4 x 1,024,
+  KD off: the optimizer share of the step 0.50 -> 0.26 s (s/step 6.13 -> 5.92 in a noisy shared-host run), same loss curve. `tests/test_fused_optim.py` (GPU).
+- **EMA copy** pinned and double-buffered on a side stream (`WeightEMA.guard()` before the optimizer's write): the training
+  thread no longer waits for a ~1 GB/s pageable copy every 10 steps (172 -> 10 ms at 4 blocks, 1,210 -> 16 ms at 10, standalone);
+  average and checkpoint identical to the synchronous copy (`tests/test_ema_pinned.py`).
 
 ### Added
 
