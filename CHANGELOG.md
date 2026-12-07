@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-07: stage 1 launched
+
+* Stage 1 (Budgie 1's: 3.0B tokens at 1,024, 1 -> 2 blocks midway) started on the three V100s; launch settings and first
+  measurements in docs/training.md.
+* Muon lr_mult 5; Engram tables in host memory with staleness 1; 10 checkpoints kept, 5 with optimizer state.
+* Fix: the loss-window all_reduce aborted when one rank had no KD keys.
+
 ## Unreleased
 
 ### Added (the stage plan, 2026-12-07)

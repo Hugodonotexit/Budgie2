@@ -499,26 +499,38 @@ wait for in a broadcast). `BUDGIE2_LOCK_WAIT=1` makes the script wait for a GPU 
 status 3; after `kill -TERM` it exits with torchrun's status 1 even though the checkpoint was written (the log says
 "stopped by SIGTERM"). By hand:
 
-To start: `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3`, then `torchrun --nproc_per_node=3 train/train.py`
-with the data root at `BUDGIE2_DATA_DIR` (default /home/hugo/dolma_data/budgie2/budgie_mix; stage 1 reads the pool in /home/hugo/dolma_data/budgie2/stages/1) and, for distillation,
-`BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["host:port", ...]}'`. A shorter or longer run
-scales the table: change `_S1_STEPS`, the `Phase` lengths and the growth steps together (every shape keeps the measured
-`DEPTH_SETTINGS`).
+To start by hand: `export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3`, then `torchrun --nproc_per_node=3
+train/train.py` (data root `BUDGIE2_DATA_DIR`, default /home/hugo/dolma_data/budgie2/budgie_mix; stage 1 reads the pool in
+/home/hugo/dolma_data/budgie2/stages/1).
 
-Stage 1 with distillation from the three live teachers (the default output directory is /home/hugo/ai/budgie2-stage1; the alpha schedule is
-the stage's, 1 -> 0 by step 10,000):
+### Stage 1 as launched (2026-12-07)
+
+Run from a frozen copy of the repository (a worktree at the launch commit, so edits here cannot reach a running job), with
+the three teachers up:
 
 ```
-cd /home/hugo/Budgie2
-export BUDGIE2_KD_AUTHKEY=$(cat ~/.budgie2_kd_key) BUDGIE2_LOCK_WAIT=1
-export BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["192.168.0.11:7341", "127.0.0.1:7342", "192.168.0.12:7341"], "stage.kd.row_fraction": 0.5, "compile": true, "compile_mode": "max-autotune-no-cudagraphs", "model_config": {"engram_offload": true}}'
-nohup train/run_stage.sh > /dev/null 2>&1 &
+cd /home/hugo/Budgie2-run
+export BUDGIE2_STAGE=1 BUDGIE2_OUTPUT_DIR=/home/hugo/ai/budgie2-stage1 BUDGIE2_LOCK_WAIT=1
+export BUDGIE2_KD_AUTHKEY=$(cat ~/.budgie2_kd_key)
+export TORCHINDUCTOR_CACHE_DIR=/home/hugo/ai/budgie2-compile-cache
+export BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["192.168.0.11:7341", "127.0.0.1:7342", "192.168.0.12:7341"], "stage.kd.row_fraction": 0.12, "compile": true, "compile_mode": "max-autotune-no-cudagraphs", "model_config": {"engram_offload": true}, "memory_budget_gib": 15.0}'
+nohup setsid train/run_stage.sh > /dev/null 2>&1 &
 ```
 
-`row_fraction` 0.55 is what the teachers' ~5.8k tokens/s can keep up with at the 98k-token steps of phase A (0.55 x 98.3k / 5.8k = 9.3 s, the
-compute step); 0.8 is the value the real runs used (teacher-bound at 14.8 s per 98k step in phase A, and fine from 7 x 2,048 on: the student's
-5.5k tokens/s x 0.8 = 4.4k). `row_fraction` is one number for the whole run (an override), so 0.55 also applies in B (steps 8,000-10,000).
-The 0.55 setting itself has not been run.
+The same lines are in `/home/hugo/ai/budgie2-stage1/launch.sh` (it also writes `run_stage.pid`; `kill -TERM` of that pid
+checkpoints and stops).
+
+Measured on the three V100s (preflight and the first steps of the run):
+
+* **First compile with max-autotune: 33 minutes**, and its benchmarking leaves about 5 GiB per card held outside PyTorch
+  (nvidia-smi 14.9 GiB against 9.5 GiB reserved). A start from the compile cache runs no benchmarks: first step after
+  about 50 s, nvidia-smi 10.9-11.1 GiB. The default cache is in /tmp, which a reboot empties, hence
+  `TORCHINDUCTOR_CACHE_DIR`. A new shape (another code or batch layout) pays the long compile and the memory again.
+* **1 block**: planner micro-batches of 8 rows, nothing recomputed; 1.5 s per 49k-token step (32k tokens/s), about 2.1 s
+  of compute per 98k step. **2 blocks**: micro-batches of 8 rows, KDA recomputed; about 4.4 s of compute per 98k step.
+* **`row_fraction` 0.12**: the three teachers score about 5.8k tokens/s, so at 0.5 the 1-block steps took 8-10 s waiting
+  for them; at 0.12 the wait is about 0.05 s per 49k step.
+* Stage 1 is about 1.3 days at these step times (estimate; evaluations and compiles not counted in detail).
 
 **Restart after a crash** is the same command: the trainer resumes from the newest complete checkpoint in its output directory
 (`train/run_stage.sh` does it by itself after 60 s). Checked 2026-12-07 on the three V100s (below): the data stream, the
