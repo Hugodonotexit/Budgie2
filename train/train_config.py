@@ -332,6 +332,8 @@ class TrainConfig:
     ema_interval: int = 10               # steps between EMA updates (one device-to-host copy of the owned weights)
     ema_eval: bool = True                # evaluate the EMA weights too at every eval
     update_rounding_seed: int = 4242     # stochastic rounding of fp16 weights: seed + step + name, the same on every rank
+    fused_optimizer: bool = True         # fused Triton AdamW / Muon update + stochastic rounding (fused_optim.py); False (or
+                                         # BUDGIE2_FUSED_OPT=0) = the pure-PyTorch reference path
 
     # stochastic depth (train/drop_path.py)
     drop_path_seed: int = 77             # the drop mask of step s comes from (drop_path_seed, s): the same on every rank

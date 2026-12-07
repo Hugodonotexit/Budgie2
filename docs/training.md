@@ -14,17 +14,19 @@ It resumes from the newest checkpoint in its output directory (default `/home/hu
 | `train_config.py` | `TrainConfig` (every knob) and `STAGES`, the stage table; `load_config` applies the env switches |
 | `train.py` | the loop: per-step shape (depth, length, micro-batches, freeze, drop mask), forward/backward, all-reduce, step, eval, logs |
 | `optim.py`, `muon.py` | parameter groups, Muon + AdamW on fp16 weights with stochastic rounding, ZeRO-1, loss scaler, gradient all-reduce |
+| `fused_optim.py` | fused Triton kernels of the weight update (AdamW, Muon apply, Muon momentum, each with the stochastic rounding inside) |
 | `data.py` | the token-shard sampler (random windows of a mix, or a stage pool read in order), document starts, eval windows |
 | `growth.py` | depth growth: a model of n blocks, stacking new blocks |
 | `drop_path.py` | stochastic depth |
 | `distill.py` | the KD client interface (teacher pool / stub), KD loss, alpha schedule |
-| `ema.py`, `average.py` | weight EMA in host memory; averaged checkpoints |
+| `ema.py`, `average.py` | weight EMA in host memory (pinned, double-buffered device-to-host copy); averaged checkpoints |
 | `checkpointing.py` | async checkpoints, keep last N, exact resume |
 | `recompute.py` | which layer kinds to recompute in backward and the micro-batch, from the GPU's memory |
 | `hooks.py` | switch points: CUDA graphs (`cuda_graph.py`), host activation offload (dropped: slower than recompute) |
 | `gpu_smoke.py`, `synthetic.py` | GPU checks on synthetic shards; the tiny model of the tests |
 
 Environment switches: `BUDGIE2_STAGE`, `BUDGIE2_OUTPUT_DIR`, `BUDGIE2_DATA_DIR`, `BUDGIE2_COMPILE` (1/0),
+`BUDGIE2_FUSED_OPT` (0: the pure-PyTorch optimizer update, same as `fused_optimizer: false`),
 `BUDGIE2_TRAIN_OVERRIDES` (JSON object or file of TrainConfig fields; `stage.<field>` and `stage.kd.<field>` keys set
 the stage's). NCCL: P2P over NVLink is on (`NCCL_P2P_DISABLE=0`, `NCCL_PROTO=Simple`, as Budgie 1's final
 run_v100x3.sh); set `nccl_p2p_disable: true` (or `NCCL_P2P_DISABLE=1` in the environment) only as the fallback if the
@@ -137,7 +139,7 @@ What the table says:
   forward and 53 us backward per token (KDA 2.2 + 5.8, SWA 1.5 + 3.0, HCA 5.9 + 7.0, CSA 13.5 + 8.4, MQA 1.4 + 2.3);
   with the recompute 123 us per token per block on one GPU = 813 tokens/s per GPU at 10 blocks, which is the 2.5k
   measured on 3. The all-reduce is 0.1-0.4 s and the optimizer 0.5-0.7 s of every step (Muon's Newton-Schulz on a third
-  of the matrices per rank); neither is where the time goes. Faster layers (the csa / kdagpu components), CUDA graphs
+  of the matrices per rank; 0.26 s at 4 blocks with the fused update, see Optimizer); neither is where the time goes. Faster layers (the csa / kdagpu components), CUDA graphs
   and host activation offload (which removes the recompute, -28%) are the levers, through the switch points of hooks.py.
 * The loss scale starts at 64 (`scaler_init`; was 1,024): with the Qwen-initialised embedding the global gradient norm
   is ~150 at 4 blocks (the largest entries thousands) and ~6,500 at 10 blocks, so scales of 256 and 512 overflowed fp16
@@ -166,6 +168,35 @@ in the rank files of a checkpoint and resumed exactly, tests/test_train.py), gro
 zero `v`, old ones keep theirs through `adopt`), and costs 3.2% (4 blocks) / 3.7% (10 blocks) more optimizer time than Muon
 on a V100 (1,563 vs 1,514 ms and 4,036 vs 3,894 ms for all matrices on one GPU: ~0.3% of a step) and a few MB of state.
 A checkpoint of one optimizer loads into the other (missing `nv` starts at zero, an unused one is dropped).
+
+**Fused update (`fused_optim.py`, `TrainConfig.fused_optimizer`, default on; `BUDGIE2_FUSED_OPT=0` or `fused_optimizer: false` = the
+reference path).** The step was CPU-launch-bound: the reference path issues 13.3k (4 blocks) / 32.6k (10 blocks) kernels per rank,
+~25 per parameter for the stochastic rounding alone. On CUDA fp16 weights each parameter's elementwise update is now one Triton
+kernel with the rounding in registers: AdamW (fp32 moments) + store, Muon's `W decay - coef U` + store, and the Muon momentum (fp16
+with its scale: two kernels and an exact atomic-max for the scale, written straight into the Newton-Schulz stack). Same arithmetic
+and the same rounding rule as `optim.stochastic_round_` (nearest fp16 value and its far-side neighbour, probability by closeness,
+subnormals, zero, clamping); only the random numbers differ (Triton's Philox instead of torch's), still seeded from (seed, step,
+name) alone, so every rank and a resumed run round a parameter identically and the sharded-equals-unsharded property is kept.
+fp16 AdamW moments, fp32 Muon momentum, CPU and fp32 weights, and a device where the first-use self-check fails stay on the
+reference path (which is also what the CPU tests run). Measured on one V100, rank 0's shard of 3 (`optim.Optimizer.step`
+alone, random state and gradients, 2026-12-07):
+
+| blocks | owned tensors / params | reference | fused | kernels (reference -> fused) | CPU issue time |
+|---|---|---|---|---|---|
+| 4 | 261 / 316 M | 442.8 ms | 211.8 ms (2.09x) | 13,317 -> 1,452 | 442.8 -> 101.0 ms |
+| 10 | 653 / 744 M | 1,116.8 ms | 525.5 ms (2.13x) | 32,593 -> 3,258 | 1,116.8 -> 460.1 ms |
+
+What is left, at 4 blocks (device time 211 ms): Newton-Schulz's fp16 GEMMs 138 ms, torch's batched elementwise and reduce ops
+(Newton-Schulz's `a X + b A ...`, NorMuon's row normalisation, the stack) 63 ms, the fused kernels 11 ms. The step is now device-bound
+(CPU issue 101 ms). Fusing Newton-Schulz's elementwise ops into `baddbmm` calls would take a few more ms but changes the fp16
+intermediate rounding, so it was not done. Overlapping the owners' broadcast with the next step's data wait was not tried: the
+whole optimizer part of a real step is 0.26 s, of which the broadcast is ~0.05 s, and the end-of-step `synchronize()` that
+timing and the EMA rely on would have to go. Tests (`tests/test_fused_optim.py`, GPU): the rounding equals the
+reference bit for bit given the same draws (every fp16 regime, binade edges, subnormals, beyond range) and is unbiased (z-score
+bound over 200 draws); whole optimizer steps (Muon and NorMuon, every route) equal the reference whose rounding takes the kernels'
+draws, apart from ~2e-4 of the weights that sit within fp32 rounding of a rounding threshold (one fp16 step apart); 30-step
+trajectories from the same gradients differ from the reference path's by 1-2% of the movement (the rounding noise); resume is bit
+exact; a parameter rounds the same whatever else is stepped.
 
 **Why it is the default.** NorMuon is the user's choice (2026-12-06), taken on the paper's evidence, not proven by our own
 test: a small A/B (a 51M-parameter model, 2 blocks, a 1,000-step plan stopped at step 300) gave held-out loss 5.2553 for
@@ -265,6 +296,16 @@ residual updates are scaled by 1 / (1 - p_i). It is removed once annealed to 0.
 eval) and `train/average.py` (mean of the last n checkpoints, or a checkpoint's EMA as a model), a stage needs only a
 short decay at its end.
 
+The EMA's device-to-host copy of the owned weights (0.63 GB at 4 blocks, 1.5 GB at 10) used to be a synchronous pageable copy
+(~1 GB/s in the real run: +0.52 s on the step that did it at 4 blocks, 1.2 s at 10 in a standalone test). It now goes into one of two
+pinned host buffers on a side stream, ordered after the optimizer step that produced the weights; the optimizer's next write
+waits for it through `WeightEMA.guard()` (an enqueued stream wait, free once the copy is done), the fold thread waits for the
+copy's event and for the previous fold, and a buffer is reused only after its fold finished, so the average is bit for bit what
+the synchronous copy gave (`tests/test_ema_pinned.py`, including a write right behind the copy and growth). The buffers are pinned
+at start-up and after a growth, not in the first step (~1.1 s). Standalone, one V100, `update()` blocks the training thread
+172 -> 10 ms at 4 blocks and 1,210 -> 16 ms at 10; the weights still get folded on a background thread. Not changed: the eval's
+`swap_in` backup of the whole model (pageable, once per eval).
+
 ### Distillation (distill.py, the KD component's kd/)
 
 `stage.kd`: `enabled`, `alpha_points` (stage 1: 1 -> 0 linearly by step 10,000), `stop_on_teacher_ce` with
@@ -340,6 +381,27 @@ scales the table: change `_S1_STEPS`, the `Phase` lengths and the growth steps t
 **Restart after a crash** is the same command: the trainer resumes from the newest complete checkpoint in its output directory
 (`train/run_stage.sh` does it by itself after 60 s). Checked 2026-12-07 on the three V100s (below): the data stream, the
 growth state and the optimizer continue where the checkpoint was taken and a growth is not repeated.
+
+### Fused optimizer and pinned EMA, real 3-GPU run (2026-12-07)
+
+The stage-1 launch with `BUDGIE2_TRAIN_OVERRIDES` cut to 30 steps at 4 blocks x 1,024 (16 rows per rank, 49,152 tokens per step,
+KD off, the stage-1 pool, Qwen embedding init, LR warmed 0 -> 4e-4 over 10 steps, EMA every 10 steps), main (`before`) against this
+change (`after`, and `after2` with the pinned buffers allocated at start-up), other jobs sharing the host (load average 5-10, so
+fwd+bwd and all-reduce wander by +-1 s from step to step; the means below cover steps 3-30):
+
+| | before | after | after2 |
+|---|---|---|---|
+| s/step mean (median) | 6.13 (6.21) | 5.92 (5.98) | 5.92 (6.01) |
+| optimizer part of the step | 0.500 s | 0.259 s | 0.261 s |
+| fwd+bwd / all-reduce | 5.08 / 0.51 | 5.10 / 0.49 | 5.13 / 0.51 |
+| step time not in those three parts, at steps 10 / 20 / 30 (EMA update + the rest) | 0.52 / 0.34 / 0.22 s | 1.23 / 0.15 / 0.15 s | 0.15 / 0.15 / 0.15 s |
+| mean ce of the last 10 steps / ce at step 30 | 7.701 / 7.355 | 7.704 / 7.340 | 7.720 / 7.418 |
+
+The loss curves agree to the run-to-run noise of this setup (largest difference of a step's ce between `before` and `after2` 0.063;
+the backward's atomics and the different rounding stream make runs differ by that much): the update is the same up to
+the rounding noise. The optimizer saves 0.24 s of a ~6.1 s step (4%); the first EMA update of `after` (1.23 s) was the pinning of
+the two host buffers, now done at start-up. The measured `update()` call itself takes 8 ms at steps 20 and 30 (logged in a patched
+copy); the 0.15 s that remains every 10th step is not the EMA copy and was not tracked down.
 
 ### Real-run check on the three V100s with live teachers (2026-12-07)
 

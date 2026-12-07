@@ -507,6 +507,8 @@ class Trainer:
         """Append blocks up to `blocks` (growth.grow), keep every old parameter's optimizer state and owner."""
         cfg, rt = self.cfg, self.rt
         old_blocks, t0 = self.model.config.num_blocks, time.time()
+        if self.ema is not None:
+            self.ema.wait()                           # its copy of the old weights must land before they are freed
         if self.engram is not None:
             self.engram.synchronize()                 # growth.grow reads the host tables
         if self.drop is not None:
@@ -757,6 +759,8 @@ class Trainer:
         extra = self.engram.grad_norm_sq() if self.engram is not None else None
         found_inf, gnorm, coef = optim.grad_stats(active, self.scaler.scale, cfg.grad_clip, extra)
         t2 = time.time()
+        if self.ema is not None:
+            self.ema.guard()                     # the EMA's device-to-host copy of the weights has to finish before they change
         if not found_inf:
             self.opt.step(lr, coef, {self.names[p] for p in active})
         if self.engram is not None:

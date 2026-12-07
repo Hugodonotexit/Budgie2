@@ -7,7 +7,10 @@ written back with stochastic rounding (E[written] = the fp32 result), so updates
 still land on average (Budgie 1 measured 33-41% of every AdamW step lost to round-to-nearest without it). Each
 parameter's rounding draws from a generator seeded with (seed, step, parameter name) alone, so it rounds the same on
 whichever rank steps it, and a sharded step equals an unsharded one bit for bit. An fp32 Parameter (CPU tests) is
-written exactly.
+written exactly. On a CUDA fp16 parameter the update runs as fused Triton kernels (fused_optim.py: AdamW, Muon's apply and
+its momentum, each with the rounding in the same kernel; same arithmetic and the same rounding rule, a different but equally
+seeded stream of random numbers) unless TrainConfig.fused_optimizer / BUDGIE2_FUSED_OPT=0 turn them off; the pure-PyTorch
+code below is the reference, the fallback, and what the CPU tests run.
 
 UPDATE RULES (groups from train_config.PARAM_RULES / GROUPS):
   muon   Muon or NorMuon (muon.py; optimizer = "normuon" adds a per-row second moment `nv`): Nesterov momentum (one buffer, fp16 with a per-tensor fp32 scale, or fp32), Newton-Schulz
@@ -37,7 +40,7 @@ import zlib
 import torch
 import torch.distributed as dist
 
-from . import muon
+from . import fused_optim, muon
 from .train_config import GROUPS, MUON_MIN_DIM, PARAM_RULES
 
 
@@ -59,10 +62,11 @@ def route(model):
 
 
 # ---------------------------------------------------------------------------------------------------- numerics
-def stochastic_round_(dst, x, generator):
+def stochastic_round_(dst, x, generator, noise=None):
     """Write fp32 `x` into `dst`: exactly if dst is fp32, else onto dst's fp16 grid with E[result] == x. Picks the
     nearest fp16 value and its neighbour on the far side of x, and chooses between them with probability proportional
-    to closeness (the spacing halves when stepping down across a power of two). Beyond fp16's range: clamped."""
+    to closeness (the spacing halves when stepping down across a power of two). Beyond fp16's range: clamped. `noise`:
+    the uniform [0, 1) draws to use (x's shape) instead of generator's, for tests comparing with fused_optim."""
     if dst.dtype == torch.float32:
         dst.copy_(x)
         return
@@ -77,7 +81,7 @@ def stochastic_round_(dst, x, generator):
     finer_below = ((direction * lo.sign()) < 0) & (mant.abs() == 0.5) & (spacing_exp > -24)
     spacing = torch.where(finer_below, spacing * 0.5, spacing)
     prob = (diff.abs() / spacing).clamp_(0.0, 1.0)
-    u = torch.rand(x.shape, generator=generator, device=x.device, dtype=torch.float32)
+    u = torch.rand(x.shape, generator=generator, device=x.device, dtype=torch.float32) if noise is None else noise
     dst.copy_(torch.where(u < prob, lo + direction * spacing, lo))
 
 
@@ -135,6 +139,7 @@ class Optimizer:
         self.owner, self.load = owner, load
         self.state = {}               # name -> {"t": steps, buffers...}; only for owned parameters
         self.step_count = 0
+        self.fused = bool(getattr(cfg, "fused_optimizer", True)) and fused_optim.ENV_ENABLED
 
     @staticmethod
     def _cost(p, group):
@@ -230,12 +235,21 @@ class Optimizer:
                    for vv in st[k].values())
 
     # ------------------------------------------------------------------ step
+    def rounding_seed(self, name):
+        """The stochastic-rounding seed of parameter `name` at this step: from (seed, step, name) alone, so a parameter
+        rounds the same whichever rank steps it, and a sharded step equals the unsharded one bit for bit."""
+        return (self.cfg.update_rounding_seed * 1_000_003 + self.step_count) * 1_000_033 + zlib.crc32(name.encode())
+
     def _generator(self, name, device):
-        """The stochastic-rounding generator of parameter `name` at this step: seeded from (seed, step, name) alone, so
-        a parameter rounds the same whichever rank steps it, and a sharded step equals the unsharded one bit for bit."""
+        """torch's generator for the reference path's rounding of `name` (rounding_seed)."""
         gen = torch.Generator(device=device)
-        gen.manual_seed((self.cfg.update_rounding_seed * 1_000_003 + self.step_count) * 1_000_033 + zlib.crc32(name.encode()))
+        gen.manual_seed(self.rounding_seed(name))
         return gen
+
+    def _fusable(self, p):
+        """Whether the fused kernels (fused_optim.py) can update parameter p this step."""
+        return (self.fused and p.is_cuda and p.dtype == torch.float16 and p.is_contiguous() and p.grad is not None
+                and p.grad.is_contiguous() and fused_optim.available(p.device))
 
     def step(self, lr, grad_coef, active=None):
         """One update of the owned parameters in `active` (a set of names; default those with requires_grad) at
@@ -249,17 +263,32 @@ class Optimizer:
         ns_dtype = getattr(torch, cfg.muon_ns_dtype)
         items = [(tuple(p.shape), p.numel(), (n, p, g)) for n, p, g in mine if GROUPS[g]["optimizer"] == "muon"]
         for batch in muon.batches(items, cfg.muon_batch_elements):
-            cs = []
+            sts = []
             for name, p, group in batch:
                 st = self.state.get(name) or self._init_state(name, p, group)
                 st["t"] += 1
-                g = p.grad.float().mul_(grad_coef)
-                m = Stored.get(st["m"]).lerp_(g, 1 - cfg.muon_momentum)
-                Stored.put(st["m"], m)
-                cs.append(torch.lerp(m, g, 1 - cfg.muon_momentum).to(ns_dtype if p.is_cuda else torch.float32))
-                del m, g
-            U = muon.newton_schulz(torch.stack(cs), cfg.muon_ns_steps, ns_dtype if cs[0].is_cuda else torch.float32)
-            del cs
+                sts.append(st)
+            if all("s" in st["m"] and self._fusable(p) for st, (_, p, _) in zip(sts, batch)):
+                # fused momentum: each matrix's Nesterov combination written straight into the Newton-Schulz stack
+                shape = batch[0][1].shape
+                stack = torch.empty((len(batch), *shape), dtype=ns_dtype, device=batch[0][1].device)
+                scratch = torch.empty(shape.numel(), dtype=torch.float32, device=stack.device)
+                amax = torch.zeros(len(batch), dtype=torch.float32, device=stack.device)
+                for i, ((_, p, _), st) in enumerate(zip(batch, sts)):
+                    fused_optim.muon_momentum(p.grad, st["m"], grad_coef, cfg.muon_momentum, stack[i], scratch, amax[i:i + 1])
+                del scratch, amax
+            else:
+                cs = []
+                for (name, p, group), st in zip(batch, sts):
+                    g = p.grad.float().mul_(grad_coef)
+                    m = Stored.get(st["m"]).lerp_(g, 1 - cfg.muon_momentum)
+                    Stored.put(st["m"], m)
+                    cs.append(torch.lerp(m, g, 1 - cfg.muon_momentum).to(ns_dtype if p.is_cuda else torch.float32))
+                    del m, g
+                stack = torch.stack(cs)
+                del cs
+            U = muon.newton_schulz(stack, cfg.muon_ns_steps, ns_dtype if stack.is_cuda else torch.float32)
+            del stack
             if cfg.optimizer == "normuon":
                 v = torch.stack([self.state[name]["nv"]["v"] for name, _, _ in batch])
                 U = muon.normuon_direction(U, v, cfg.normuon_beta2, cfg.normuon_eps)
@@ -269,10 +298,14 @@ class Optimizer:
             for (name, p, group), u in zip(batch, U):
                 spec = GROUPS[group]
                 glr, wd = lr * spec["lr_mult"], spec["weight_decay"]
+                scale = glr * muon.update_scale(p.shape, cfg.muon_scale, cfg.muon_rms_scale)
+                if self._fusable(p):
+                    fused_optim.muon_apply_sr(p.data, u, self.rounding_seed(name) & 0x7FFFFFFF, 1 - glr * wd if wd else 1.0, scale)
+                    continue
                 W = p.data.float()
                 if wd:
                     W.mul_(1 - glr * wd)
-                W.add_(u, alpha=-glr * muon.update_scale(p.shape, cfg.muon_scale, cfg.muon_rms_scale))
+                W.add_(u, alpha=-scale)
                 stochastic_round_(p.data, W, self._generator(name, p.device))
                 del W
             del U
@@ -282,16 +315,21 @@ class Optimizer:
             st = self.state.get(name) or self._init_state(name, p, group)
             st["t"] += 1
             spec = GROUPS[group]
-            self._adamw(p, st, lr * spec["lr_mult"], spec["weight_decay"], grad_coef, self._generator(name, p.device))
+            self._adamw(p, st, lr * spec["lr_mult"], spec["weight_decay"], grad_coef, name)
         self._broadcast(active)
 
-    def _adamw(self, p, st, lr, wd, grad_coef, gen):
+    def _adamw(self, p, st, lr, wd, grad_coef, name):
         """AdamW on p, ADAM_CHUNK elements at a time when the moments are fp32 (elementwise, so chunking changes
         nothing but the size of the fp32 temporaries: the Engram tables are 31M entries each); fp16 moments with their
         per-tensor scale are updated whole."""
         b1, b2 = self.cfg.adam_betas
         t = st["t"]
+        if "s" not in st["m"] and "s" not in st["v"] and self._fusable(p):
+            fused_optim.adamw_sr(p.data, p.grad, st["m"]["v"], st["v"]["v"], self.rounding_seed(name) & 0x7FFFFFFF,
+                                 grad_coef, lr, wd, (b1, b2), t, self.cfg.adam_eps)
+            return
         c1, c2 = 1 - b1 ** t, 1 - b2 ** t
+        gen = self._generator(name, p.device)
         flat_p, flat_g = p.data.view(-1), p.grad.view(-1)
         chunk = ADAM_CHUNK if "s" not in st["m"] else flat_p.numel()
         for s in range(0, flat_p.numel(), chunk):
