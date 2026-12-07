@@ -86,7 +86,12 @@ for the EMA weights.
 * Engram tables can live in host memory (`engram_offload` in the model config: `engram_offload.HostEngramStore`; the
   trainer builds it for the model, calls prefetch before a step's forwards, adds its gradient norm to the global one and
   steps it after the dense step, `place()` leaves the fp32 tables on the host, the Adam state goes into each rank's
-  checkpoint file and the tables into model.safetensors, after a `synchronize()`).
+  checkpoint file and the tables into model.safetensors, after a `synchronize()`). `TrainConfig.engram_staleness` (default
+  1) queues the next step's rows during the current one, so no forward waits for the host update; the rows two
+  consecutive steps share miss one update. Not queued ahead across a growth, a length change or a periodic checkpoint
+  (a resumed run then equals the uninterrupted one; after a SIGTERM checkpoint the first step reads fresher rows).
+  Measured 2026-12-07 (3 V100s, 4 x 1,024, one run each, runtime patch of the same scheme): 4.43 s per 49k step against
+  4.41 / 4.45 s with the tables on the GPU, 8.60 against 9.42 / 9.70 s at 98k; staleness 0 took 5.43 and 10.87 s.
 * **Selective recompute and the micro-batch are planned** (`train/recompute.py`, `TrainConfig.recompute = "auto"`, the
   default): for each (blocks, length) the trainer estimates the peak of every (micro-batch, set of layer kinds to
   recompute) from the actual weight / gradient / optimizer bytes and per-kind constants, and picks the one with the least
@@ -381,6 +386,13 @@ leaves their parameters out of the all-reduce, the norm and the optimizer step (
 Never skipped: layers whose K/V a later layer reads, every layer during a growth freeze, and at eval. Surviving layers'
 residual updates are scaled by 1 / (1 - p_i). It is removed once annealed to 0.
 
+### Checkpoints kept
+
+One every `save_interval` (500) steps. The newest `keep_checkpoints` (10) are kept; all but the newest
+`keep_full_checkpoints` (5) of those lose their `rank<r>.pt` files (optimizer, sampler, Engram Adam and EMA state, about
+half the size). The stripped ones still load as models and take part in `train/average.py last`; resuming needs one of
+the full ones.
+
 ### LR: warmup-stable-decay + averaging
 
 `wsd(peak, warmup, steps, decay_fraction, final_ratio)` builds the points. With a weight EMA kept all along (`ema_decay`
@@ -457,8 +469,8 @@ checkpoints, the first step of each shape (51-88 s at the growths) and restarts 
   small model; it is off for good before the first growth, so grown models never see a mask. KV-owner layers are never
   dropped, nor any layer during a growth freeze (`growth_freeze_steps` is 0: with function-preserving growth the freeze is
   not needed; set it to try Budgie 1's trained-new-block-only phase) nor at eval.
-* **LR**: 4e-4 for Muon (RMS-matched, `muon_scale="rms"`: the same LR serves AdamW), warm-up 1,000 steps, constant, linear
-  decay to 4e-5 over the last 15% (3,300 steps). The weight EMA (half-life ~690 steps) is evaluated next to the weights
+* **LR**: schedule peak 4e-4 (RMS-matched Muon, `muon_scale="rms"`) for the AdamW groups, Muon at 5x that (`GROUPS`
+  `lr_mult`, 2e-3, weight decay 0.02), warm-up 1,000 steps, constant, linear decay to a tenth over the last 15% (3,300 steps). The weight EMA (half-life ~690 steps) is evaluated next to the weights
   at every eval, so if a later stage follows, it starts from the EMA (`train/average.py export_ema`) and the decay can be
   cut shorter.
 * **Distillation**: alpha 1 -> 0 linearly by step 10,000 (the middle of phase B), or earlier through the stop rule (student
@@ -494,7 +506,7 @@ the stage's, 1 -> 0 by step 10,000):
 ```
 cd /home/hugo/Budgie2
 export BUDGIE2_KD_AUTHKEY=$(cat ~/.budgie2_kd_key) BUDGIE2_LOCK_WAIT=1
-export BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["192.168.0.11:7341", "127.0.0.1:7342", "192.168.0.12:7341"], "stage.kd.row_fraction": 0.55}'
+export BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["192.168.0.11:7341", "127.0.0.1:7342", "192.168.0.12:7341"], "stage.kd.row_fraction": 0.5, "compile": true, "compile_mode": "max-autotune-no-cudagraphs", "model_config": {"engram_offload": true}}'
 nohup train/run_stage.sh > /dev/null 2>&1 &
 ```
 

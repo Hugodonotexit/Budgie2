@@ -241,8 +241,11 @@ PARAM_RULES = (
 # Settings per group: the optimizer ("muon" or "adamw"), LR multiplier, weight decay (decoupled, times the LR).
 # No decay on what sits at a meaningful value of its own (norm gains, LayerScale, sinks, conv taps, pooling biases,
 # gate biases) or on rows only some tokens reach (Engram tables).
+# Muon runs at 5x the schedule's LR (stage 1: 4e-4 -> 2e-3) with weight decay 0.02, so lr x decay stays the old 4e-5 per step.
+# From the 2026-12-07 LR A/B (small real model, 1,500 steps, held-out NLL): baseline 3.681, x2.5 ~3.5, x5 3.385, x10 3.451;
+# shape scaling at Muon LR 0.01 3.404. AdamW groups stay at 1.0 (the AdamW-LR variants were not run).
 GROUPS = {
-    "muon": {"optimizer": "muon", "lr_mult": 1.0, "weight_decay": 0.1},
+    "muon": {"optimizer": "muon", "lr_mult": 5.0, "weight_decay": 0.02},
     "embed": {"optimizer": "adamw", "lr_mult": 1.0, "weight_decay": 0.1},
     "engram_tables": {"optimizer": "adamw", "lr_mult": 1.0, "weight_decay": 0.0},
     "indexer": {"optimizer": "adamw", "lr_mult": 1.0, "weight_decay": 0.0},
@@ -320,6 +323,9 @@ class TrainConfig:
     muon_momentum: float = 0.95          # Nesterov
     muon_ns_steps: int = 5
     muon_ns_dtype: str = "float16"       # Newton-Schulz on tensor cores (the V100 has no bf16); "float32" possible
+    engram_staleness: int = 1            # model_config engram_offload only: 1 gathers the next step's table rows while
+    #                                      this step computes (measured 2026-12-07: 8.60 s against 9.42 / 9.70 s with
+    #                                      the tables on the GPU, 98k tokens; 0 waited 1.4 s for the host update)
     muon_scale: str = "rms"              # "rms": update RMS = muon_rms_scale (Moonlight; one LR for Muon and AdamW);
                                          # "shape": sqrt(max(1, rows / cols)) (Keller Jordan's; needs a Muon LR ~0.02)
     muon_rms_scale: float = 0.2
@@ -358,7 +364,8 @@ class TrainConfig:
     eval_batch: int = 1
     eval_at_start: bool = False          # also evaluate before the first step (a fresh run's or a resume's baseline)
     save_interval: int = 500
-    keep_checkpoints: int = 5
+    keep_checkpoints: int = 10          # complete checkpoints kept (weights: for averaging, average.py last)
+    keep_full_checkpoints: int = 5      # of those, the newest this many keep the optimizer state (rank<r>.pt)
     resume: bool = True                  # continue from the newest checkpoint in output_dir if there is one
 
     def __post_init__(self):

@@ -1,4 +1,4 @@
-"""Checkpoints: written in the background, kept last N, resumed exactly.
+"""Checkpoints: written in the background, kept last N (the newest few in full), resumed exactly.
 
 A checkpoint is a directory <output_dir>/checkpoint-<step 8 digits> (step = optimizer steps completed):
 
@@ -12,8 +12,10 @@ A checkpoint is a directory <output_dir>/checkpoint-<step 8 digits> (step = opti
 
 Every rank snapshots what it owns into CPU memory (training pauses only for that) and writes it from a thread into
 checkpoint-XXXXXXXX.partial. Rank 0's thread waits for every rank's done.<r> marker, then renames the directory, so a
-directory without the .partial suffix is complete; older checkpoints beyond `keep` are then removed. One write is in
-flight at a time; an error in a writer is raised at the next save() or at the end.
+directory without the .partial suffix is complete; older checkpoints beyond `keep` are then removed, and of those
+kept, all but the newest `keep_full` lose their rank<r>.pt files (optimizer, sampler, Engram Adam and EMA state: about
+half the size). A stripped checkpoint still loads as a model and averages (average.py last), but cannot resume a run.
+One write is in flight at a time; an error in a writer is raised at the next save() or at the end.
 """
 
 import os
@@ -59,17 +61,30 @@ def load_weights(model, path):
 
 def load_rank_files(path):
     """Every rank<r>.pt of checkpoint `path`, {r: dict}."""
-    out = {}
-    for f in os.listdir(path):
-        m = re.fullmatch(r"rank(\d+)\.pt", f)
-        if m:
-            out[int(m.group(1))] = torch.load(os.path.join(path, f), map_location="cpu", weights_only=False)
+    out = {int(m.group(1)): torch.load(os.path.join(path, f), map_location="cpu", weights_only=False)
+           for f in os.listdir(path) if (m := re.fullmatch(r"rank(\d+)\.pt", f))}
+    if not out:
+        raise FileNotFoundError(f"{path} has no rank<r>.pt: its optimizer state was removed (only the newest "
+                                "keep_full_checkpoints keep it); it holds the weights only")
     return out
 
 
+def prune(output_dir, keep, keep_full):
+    """Remove checkpoints beyond the newest `keep`, and the rank<r>.pt files of those beyond the newest `keep_full`."""
+    dirs = checkpoint_dirs(output_dir)
+    keep, keep_full = max(1, keep), max(1, keep_full)
+    for stale in dirs[:-keep]:
+        shutil.rmtree(stale, ignore_errors=True)
+    for old in dirs[-keep:][:-keep_full]:
+        for f in os.listdir(old):
+            if re.fullmatch(r"rank\d+\.pt", f):
+                os.remove(os.path.join(old, f))
+
+
 class AsyncCheckpointer:
-    def __init__(self, output_dir, rank, world, keep, tokenizer_dir, log=print):
+    def __init__(self, output_dir, rank, world, keep, tokenizer_dir, log=print, keep_full=None):
         self.output_dir, self.rank, self.world, self.keep, self.tokenizer_dir = output_dir, rank, world, keep, tokenizer_dir
+        self.keep_full = keep if keep_full is None else keep_full
         self.log, self.thread, self.error = log, None, None
 
     def wait(self):
@@ -114,8 +129,7 @@ class AsyncCheckpointer:
                     os.remove(os.path.join(partial, f"done.{r}"))
                 shutil.rmtree(final, ignore_errors=True)
                 os.rename(partial, final)                                  # complete from here on
-                for stale in checkpoint_dirs(self.output_dir)[:-self.keep]:
-                    shutil.rmtree(stale, ignore_errors=True)
+                prune(self.output_dir, self.keep, self.keep_full)
                 self.log(f"saved {final} (training paused {blocked:.1f} s, written in {time.time() - t1:.1f} s)")
             except BaseException as e:                                     # re-raised by wait()
                 self.error = e

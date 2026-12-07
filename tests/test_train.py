@@ -642,6 +642,61 @@ def test_resume_equals_uninterrupted_run(shards, tmp_path, optimizer, monkeypatc
     torch.testing.assert_close(avg[k], (a2[k].double() + a3[k].double()).div(2).to(a2[k].dtype))
 
 
+@pytest.mark.parametrize("staleness", [0, 1])
+def test_offloaded_engram_in_the_trainer_resumes_exactly(shards, tmp_path, monkeypatch, staleness):
+    """Engram tables in host memory through the trainer: a batch ramp, a length change, a growth and a checkpoint, then
+    a resume from it. With staleness 1 the next step's rows are queued only where its micro-batches are known and no
+    checkpoint falls in between; BUDGIE2_ENGRAM_CHECK makes every forward compare its ids with the queued ones."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setenv("BUDGIE2_ENGRAM_CHECK", "1")
+    queued, real = [], train.Trainer._prefetch_engram
+
+    def spy(self, step, batch, micro):
+        real(self, step, batch, micro)
+        queued.append((step, self.engram.ahead, self.engram.store.staleness))
+
+    monkeypatch.setattr(train.Trainer, "_prefetch_engram", spy)
+    kw = dict(steps=6, seq_len=32, save_interval=3, engram_staleness=staleness,
+              model_config=dict(synthetic.TINY_MODEL, num_blocks=2, engram_offload=True),
+              **{"stage.phases": [[2, 32], [4, 64]], "stage.tokens_per_step": 256,
+                 "stage.batch_ramp": [[0, 128], [1, 256]], "stage.growth": [[0, 1], [4, 2]]})
+    full = _run(shards, str(tmp_path / "full"), **kw)
+    ahead = [1, None, None, None, 5, None] if staleness else [None] * 6
+    assert queued == [(i, a, staleness) for i, a in enumerate(ahead)]
+    first = checkpoint_dirs(str(tmp_path / "full"))[0]
+    assert first.endswith("checkpoint-00000003")
+    os.makedirs(tmp_path / "res")
+    shutil.copytree(first, tmp_path / "res" / os.path.basename(first))
+    res = _run(shards, str(tmp_path / "res"), **kw)
+    assert full.model.config.num_blocks == res.model.config.num_blocks == 2
+    tables = 0
+    for (n, a), (_, b) in zip(full.model.state_dict().items(), res.model.state_dict().items()):
+        assert torch.equal(a, b), n
+        tables += "engram.tables" in n
+    assert tables == 3
+    for key in ("exp_avg", "exp_avg_sq", "steps"):
+        a, b = getattr(full.engram.store, key), getattr(res.engram.store, key)
+        assert torch.equal(a, b) and a.abs().sum() > 0, key
+
+
+def test_old_checkpoints_lose_their_optimizer_state(shards, tmp_path, monkeypatch):
+    """keep_checkpoints 3, keep_full_checkpoints 2 over 5 saves: three directories, the oldest of them weights only. It
+    still averages with the others, the newest still resumes, and resuming from the stripped one fails with the reason."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    kw = dict(steps=5, seq_len=32, save_interval=1, keep_checkpoints=3, keep_full_checkpoints=2)
+    _run(shards, str(tmp_path / "run"), **kw)
+    dirs = checkpoint_dirs(str(tmp_path / "run"))
+    assert [d[-1] for d in dirs] == ["3", "4", "5"]
+    ranks = [sorted(f for f in os.listdir(d) if f.startswith("rank")) for d in dirs]
+    assert ranks == [[], ["rank0.pt"], ["rank0.pt"]]
+    assert all(os.path.exists(os.path.join(d, "model.safetensors")) for d in dirs)
+    assert len(average_last(str(tmp_path / "run"), 3, str(tmp_path / "avg"))) == 3
+    os.makedirs(tmp_path / "res")
+    shutil.copytree(dirs[0], tmp_path / "res" / os.path.basename(dirs[0]))
+    with pytest.raises(FileNotFoundError, match="optimizer state was removed"):
+        _run(shards, str(tmp_path / "res"), **kw)
+
+
 def test_resume_from_a_stage_pool_continues_the_stream(shards, tmp_path, monkeypatch):
     """The same equality as above for a stage that reads a block pool: a batch ramp (128 -> 256 tokens per step), a length
     change and a growth between the checkpoint and the end. The resumed run must read the very next blocks (the stream

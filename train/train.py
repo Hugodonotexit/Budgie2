@@ -256,8 +256,10 @@ class EngramOffload:
         from ..engram_offload import HostEngramStore          # only on a branch that has it
         spec = GROUPS["engram_tables"]
         self.lr_mult = spec["lr_mult"]
+        self.staleness = cfg.engram_staleness
+        self.ahead = None                  # the step whose rows are queued ahead of its training (staleness 1)
         self.store = HostEngramStore(model, device, betas=cfg.adam_betas, eps=cfg.adam_eps,
-                                     weight_decay=spec["weight_decay"],
+                                     weight_decay=spec["weight_decay"], staleness=self.staleness,
                                      dtype=torch.float16 if device.type == "cuda" else torch.float32)
 
     def prefetch(self, ids, starts):
@@ -479,7 +481,8 @@ class Trainer:
                      + (f" {list(st.kd.addresses)}" if st.kd.addresses else "")
                      + (", STOPPED at step %s" % self.kd_state["stopped_at"] if self.kd_state["stopped"] else ""))
         self.ckpt = checkpointing.AsyncCheckpointer(cfg.output_dir, rt.rank, rt.world, cfg.keep_checkpoints,
-                                                    cfg.tokenizer_dir, log=self.log)
+                                                    cfg.tokenizer_dir, log=self.log,
+                                                    keep_full=cfg.keep_full_checkpoints)
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="prefetch")
         self.pending = None
         self.stop_requested = False
@@ -742,6 +745,29 @@ class Trainer:
             self.pending = None
         return batch
 
+    def _prefetch_engram(self, step, batch, micro):
+        """Queue the Engram rows of `step`'s micro-batches, unless the step before did. With engram_staleness 1 also
+        queue the next step's, so they are gathered while this step computes (the rows both steps read miss this
+        step's update). Not ahead across a growth or a length change (its micro-batches are not planned yet), nor
+        across a periodic checkpoint: a resumed run has nothing queued, so the uninterrupted run must not either."""
+        engram, blocks = self.engram, self.model.config.num_blocks
+
+        def queue(b, size):
+            micros = [b.micro(s, size, "cpu") for s in range(0, b.ids.shape[0], size)]
+            engram.prefetch([m[0] for m in micros], [m[2] for m in micros])
+
+        if engram.ahead != step:
+            queue(batch, micro)
+        engram.ahead = None
+        nxt, seq_len = step + 1, batch.ids.shape[1]
+        if (engram.staleness and self.pending is not None and self.pending[0] == nxt
+                and nxt % self.cfg.save_interval != 0
+                and self.stage.blocks_at(nxt, self.full_blocks) <= blocks
+                and self.stage.seq_len_at(nxt) == seq_len):
+            later = self.pending[1].result()
+            queue(later, self.micro_rows(later.ids.shape[0], seq_len, blocks))
+            engram.ahead = nxt
+
     # ------------------------------------------------------------------ one step
     def train_step(self, step, batch):
         """Forward + backward of every micro-batch, gradient all-reduce, clip, optimizer step. Returns the step's
@@ -760,8 +786,7 @@ class Trainer:
         n_micro = rows // micro
         torch._foreach_zero_([p.grad for p in self.all_params])
         if self.engram is not None:
-            micros = [batch.micro(s, micro, "cpu") for s in range(0, rows, micro)]
-            self.engram.prefetch([m[0] for m in micros], [m[2] for m in micros])
+            self._prefetch_engram(step, batch, micro)
         sums, t0 = {}, time.time()
         for start in range(0, rows, micro):
             ids, labels, starts = batch.micro(start, micro, rt.device)
