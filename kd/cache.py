@@ -155,6 +155,9 @@ def pool_windows(pool, first_block, last_block):
     window(block, sub, seq_len) -> (ids, mask, category)."""
     for g in range(first_block, last_block):
         L = pool.seq_len_at(g)
+        if L > pool.block:
+            raise ValueError(f"block {g}: {L}-token windows span several blocks; the offline cache holds windows inside "
+                             f"one block only (distillation is a stage-1 feature)")
         for sub in range(pool.block // L):
             yield g, sub, pool.window(g, sub, L)[0]
 

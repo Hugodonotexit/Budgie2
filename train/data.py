@@ -27,10 +27,11 @@ trainer reads the pool as one stream of tokens, the blocks laid end to end:
 
     step s reads stream tokens [T(s), T(s) + tokens_at(s)), T(s) = the tokens of all earlier steps of the stage;
     that is blocks T(s) / block ...; rank r of W takes the r-th contiguous share, cut into rows of the current length
-    by the reader (StagePool.read), so a row of 1,024 tokens is a quarter of a block of one category.
+    by the reader (StagePool.read), so a row of 1,024 tokens is a quarter of a block of one category, and a row longer
+    than a block is several consecutive blocks of one category (the pool lays such phases out so).
 
-The row length must divide the block and the tokens of a step must be whole blocks (stage 1: 49,152 / 98,304 /
-147,456 = 12 / 24 / 36 blocks). T(s) is a function of the stage table alone (the batch ramp), so rows are identical
+The row length must divide the block or be a multiple of it, and the tokens of a step must be whole blocks (stage 1:
+49,152 / 98,304 = 12 / 24 blocks). T(s) is a function of the stage table alone (the batch ramp), so rows are identical
 whatever the number of ranks, and a resume needs no saved cursor; the checkpoint keeps (step, T) anyway, and a resumed
 run counts on from there (so a batch ramp retuned mid-run does not re-read or skip data). The loss mask is the pool's
 (SFT-style categories), document starts are marked for the categories matching the stage's document_mask.
@@ -152,10 +153,10 @@ class TokenSampler:
         [rows, n] bool, category index of each row)."""
         B = self.pool.block
         first, tokens = self.pool_tokens(step), rows * seq_len * self.world
-        if B % seq_len or first % B or tokens % B:
+        if (B % seq_len and seq_len % B) or first % B or tokens % B:
             raise ValueError(f"step {step}: rows of {seq_len} tokens, {tokens} tokens from stream position {first}: the "
-                             f"pool's {B}-token blocks must be read whole (the length divides the block, the step is "
-                             f"whole blocks)")
+                             f"pool's {B}-token blocks must be read whole (the length divides the block or is a multiple "
+                             f"of it, the step is whole blocks)")
         ids, mask, cats = self.pool.read(first // B, tokens // B, seq_len, self.rank, self.world)
         ids, starts = ids.astype(np.int64), np.zeros(ids.shape, bool)
         for i in np.flatnonzero(self.pool_doc_mask[cats]):
@@ -209,13 +210,13 @@ def check_pool(pool, stage, world, log=print):
     """Startup checks of a stage pool against the stage's step tables (train_config.Stage); raises ValueError.
 
     The trainer reads the pool as ONE token stream, the blocks laid end to end, T(step) = the tokens of all earlier steps,
-    so it needs only a prefix of it: stage 1 reads 2.80B tokens (684,000 blocks) of a pool built for the 10B-token
-    proposal of data/stages.py (2,441,406 blocks). The pool's blocks are laid out so that every prefix is mix-
-    representative (stages.block_categories), which is what makes that fine; the prefix must not run past the pool, every
-    step must read whole blocks, and every row length must divide the block. The window-length schedule of the pool
-    (pool.json, in billions of tokens of the 10B plan) is NOT the trainer's (phases in steps): the pool's schedule is
-    replaced by the trainer's own (Stage.pool_phases), so a cache fill (kd/cache.py --stage) cuts windows exactly as this
-    run will ask for them. Pools without a schedule (test stand-ins) are only checked for the first three."""
+    so it needs only a prefix of it: the pool's blocks are laid out so that every prefix is mix-representative
+    (stages.block_categories); the prefix must not run past the pool, every step must read whole blocks, every row length
+    must divide the block or be a multiple of it, and in a phase of rows longer than a block every row must fall on blocks
+    of one category (a pool built for another window schedule fails here, not in the middle of the run). The
+    window-length schedule of the pool (pool.json) is replaced by the trainer's own (Stage.pool_phases), so a cache fill
+    (kd/cache.py --stage) cuts windows exactly as this run will ask for them. Pools without a schedule (test stand-ins)
+    are only checked for the first three."""
     B, total = pool.block, stage.total_tokens()
     need = total // B
     if total % B or need > len(pool):
@@ -223,7 +224,7 @@ def check_pool(pool, stage, world, log=print):
                          f"{len(pool):,} blocks (a stage may not run past its pool, and its steps are whole blocks)")
     for s in stage.change_points():
         n, tokens = stage.seq_len_at(s), stage.tokens_at(s)
-        if B % n or tokens % B or (tokens // n) % world:
+        if (B % n and n % B) or tokens % B or tokens % n or (tokens // n) % world:
             raise ValueError(f"stage {stage.name} step {s}: {tokens:,} tokens in rows of {n} do not fit {B}-token blocks "
                              f"on {world} rank(s)")
     if not hasattr(pool, "set_phases"):
@@ -234,6 +235,15 @@ def check_pool(pool, stage, world, log=print):
     names = getattr(pool, "names", None)
     blocks = getattr(pool, "blocks", None)
     share = ""
+    if blocks is not None:
+        import numpy as np
+        for a, b, n in mine:
+            k = n // B
+            if k > 1:
+                rows = np.asarray(blocks[a:b])
+                if len(rows) % k or (rows.reshape(-1, k) != rows[::k, None]).any():
+                    raise ValueError(f"stage {stage.name}: rows of {n} tokens in blocks {a:,}-{b:,} do not fall on "
+                                     f"{k} blocks of one category: the pool was built for another window schedule")
     if blocks is not None and names is not None and need:
         import numpy as np
         a = np.bincount(blocks[:need], minlength=len(names)) / need

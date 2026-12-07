@@ -4,6 +4,11 @@ stage_pools/build_pools.py: the token files are not moved, a pool is an index in
     python data/pools.py --stage 1                       # -> /home/hugo/dolma_data/budgie2/stages/1/
     python data/pools.py --stage 1 --dry                 # report demand and supply only
     python data/pools.py --stage 1 --rebuild             # replace an existing pool of that stage
+    python data/pools.py --supply                        # demand of ALL stages against what the sources hold
+
+Read-once across stages: a pool excludes every document another pool under the same root holds, so building the stages
+in their order (stages.ORDER) gives each its own data; where a source is too small for all of them, the stage built
+last runs short. --supply says so beforehand (it reads document lists only and writes nothing).
 
 A pool holds, for each category of the stage (stages.py), EXACTLY the tokens the stage reads, from documents no other
 pool holds, never twice:
@@ -20,7 +25,8 @@ the batch size or the window length, and a resumed run finds its place from the 
 
 Excluded: held-out tails (everything from a file's holdout_start, retokenize.py), documents of every other pool under
 the same root (each stage reads data no other stage reads), and the long-context blocklist's documents. A category whose
-sources hold fewer tokens than it needs is an error unless --allow-repeat (then its blocks wrap around: seen twice).
+sources hold fewer tokens than it needs is an error unless --allow-repeat or the stage lists it in repeat_ok (then its
+blocks wrap around: seen twice).
 Categories that are only partly converted (retokenize.py --stage) are used as far as they are converted.
 """
 
@@ -129,6 +135,57 @@ def blocklist(data):
     return {k: np.asarray(v, np.int64) for k, v in j["documents"].items()}, set(j.get("pending", []))
 
 
+def free_docs(files, seen, blocked):
+    """int64 [n, 3] (file index, start, end): the documents of `files` (manifest entries) a pool may take: before the
+    held-out tail, in no range of `seen` (other pools) and not blocklisted."""
+    docs = []
+    for fi, f in enumerate(files):
+        d = np.load(f["path"] + ".docs.npy")
+        keep = d[:, 1] <= int(f.get("holdout_start", f["num_tokens"]))
+        keep &= ~overlaps(d, seen.get(f["path"]))
+        if f["path"] in blocked:
+            keep &= ~np.isin(d[:, 0], blocked[f["path"]])
+        docs.append(np.column_stack([np.full(int(keep.sum()), fi), d[keep]]))
+    return np.concatenate(docs).astype(np.int64) if docs else np.zeros((0, 3), np.int64)
+
+
+def supply(stages=None, data=DATA, log=log):
+    """Read-once demand of `stages` (default: every stage of stages.ORDER that has a table) against what each source
+    category holds. {source: {"supply": tokens, "demand": {stage: tokens}, "short": tokens missing, "short_from": the
+    first stage, in order, that finds its source used up}}. Categories a stage may repeat (repeat_ok) are marked."""
+    data = pathlib.Path(data)
+    cats_man = json.loads((data / "budgie_mix" / "manifest.json").read_text())["categories"]
+    blocked, _ = blocklist(data)
+    stages = [s for s in (stages or S.ORDER) if s in S.STAGES]
+    need = {}
+    for st in stages:
+        for c, k in S.demand(st).items():
+            srcs = S.sources(st, c)
+            if len(srcs) != 1:
+                raise ValueError(f"stage {st}, {c}: the supply check needs one source per category, not {srcs}")
+            e = need.setdefault(srcs[0], {"demand": {}, "repeat_ok": []})
+            e["demand"][st] = e["demand"].get(st, 0) + k * S.stage(st)["block"]
+            if c in S.stage(st).get("repeat_ok", ()):
+                e["repeat_ok"].append(st)
+    out = {}
+    for src, e in sorted(need.items()):
+        if src not in cats_man:
+            raise ValueError(f"source category {src} is not in {data}/budgie_mix/manifest.json")
+        docs = free_docs(cats_man[src]["files"], {}, blocked)
+        have = int((docs[:, 2] - docs[:, 1]).sum())
+        total, first = 0, None
+        for st in stages:
+            total += e["demand"].get(st, 0)
+            if first is None and total > have:
+                first = st
+        out[src] = {"supply": have, "demand": e["demand"], "short": max(0, total - have), "short_from": first,
+                    "repeat_ok": e["repeat_ok"], "complete": cats_man[src].get("complete", True)}
+        log(f"  {src:24s} needs {total / 1e9:8.3f}B of {have / 1e9:8.3f}B ({total / max(have, 1):5.2f})"
+            + (f"  SHORT {(total - have) / 1e9:.3f}B from stage {first}" if total > have else "")
+            + (f"  (repeat allowed in {e['repeat_ok']})" if e["repeat_ok"] else ""))
+    return out
+
+
 def build(stage, data=DATA, root=ROOT, seed=SEED, allow_repeat=False, dry=False, rebuild=False):
     """Build (or with dry, only plan) a stage's pool. Returns the pool.json dict."""
     from .retokenize import check_out
@@ -171,22 +228,13 @@ def build(stage, data=DATA, root=ROOT, seed=SEED, allow_repeat=False, dry=False,
             raise SystemExit(f"{consumers}: FIM of a masked source")
         if pending and any(f.get("old_path") in pending for f in files):
             raise SystemExit(f"{consumers}: the long blocklist is not mapped for some of their files yet (finalize)")
-        docs = []
-        for fi, f in enumerate(files):
-            d = np.load(f["path"] + ".docs.npy")
-            keep = d[:, 1] <= int(f.get("holdout_start", f["num_tokens"]))
-            keep &= ~overlaps(d, seen.get(f["path"]))
-            if f["path"] in blocked:
-                keep &= ~np.isin(d[:, 0], blocked[f["path"]])
-            docs.append(np.column_stack([np.full(int(keep.sum()), fi), d[keep]]))
-        docs = np.concatenate(docs).astype(np.int64) if docs else np.zeros((0, 3), np.int64)
-        chunks = free_chunks(docs, np.random.default_rng([seed, g]))
-        supply = int((chunks[:, 2] - chunks[:, 1]).sum()) if len(chunks) else 0
+        chunks = free_chunks(free_docs(files, seen, blocked), np.random.default_rng([seed, g]))
+        held = int((chunks[:, 2] - chunks[:, 1]).sum()) if len(chunks) else 0
         want = {c: need[c] * B for c in consumers}
-        scale = min(1.0, supply / max(1, sum(want.values())))
-        if scale < 1.0 and not allow_repeat:
+        scale = min(1.0, held / max(1, sum(want.values())))
+        if scale < 1.0 and not allow_repeat and not all(c in st.get("repeat_ok", ()) for c in consumers):
             raise SystemExit(f"stage {stage}: {consumers} need {sum(want.values()) / 1e9:.3f}B tokens, their sources {srcs} "
-                             f"hold {supply / 1e9:.3f}B outside held-out tails and other pools (--allow-repeat wraps)")
+                             f"hold {held / 1e9:.3f}B outside held-out tails and other pools (--allow-repeat wraps)")
         at = [0, 0]
         for c in sorted(consumers):
             tokens = want[c] if scale >= 1.0 else max(B, int(want[c] * scale) // B * B)
@@ -196,10 +244,10 @@ def build(stage, data=DATA, root=ROOT, seed=SEED, allow_repeat=False, dry=False,
                 raise SystemExit(f"{c}: less than one {B}-token block available")
             pool["categories"][c] = {
                 "index": names.index(c), "sources": list(srcs), "runs": file_name(c), "blocks": need[c],
-                "tokens": got, "supply": supply, "repeat": round(need[c] * B / got, 4),
+                "tokens": got, "supply": held, "repeat": round(need[c] * B / got, 4),
                 "files": [f["path"] for f in files], "file_tokens": [f["num_tokens"] for f in files],
                 "masks": [f.get("mask") for f in files]}
-            log(f"  {c:16s} {need[c]:>10,} blocks {need[c] * B / 1e9:7.3f}B of {supply / 1e9:7.3f}B free in {list(srcs)}"
+            log(f"  {c:16s} {need[c]:>10,} blocks {need[c] * B / 1e9:7.3f}B of {held / 1e9:7.3f}B free in {list(srcs)}"
                 + (f"  REPEAT x{need[c] * B / got:.2f}" if got < need[c] * B else ""))
     if dry:
         return pool
@@ -224,7 +272,12 @@ def main(argv=None):
     ap.add_argument("--allow-repeat", action="store_true", help="wrap a category whose sources are too small")
     ap.add_argument("--rebuild", action="store_true", help="replace this stage's existing pool")
     ap.add_argument("--dry", action="store_true", help="report only, write nothing")
+    ap.add_argument("--supply", action="store_true", help="demand of every stage together against the sources "
+                    "(writes nothing; --stage is ignored)")
     a = ap.parse_args(argv)
+    if a.supply:
+        supply(data=a.data)
+        return
     build(a.stage, a.data, a.root, a.seed, a.allow_repeat, a.dry, a.rebuild)
 
 

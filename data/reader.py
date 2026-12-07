@@ -8,7 +8,9 @@ pools; docs/data.md).
 
 The pool is a fixed sequence of blocks (each `block` tokens of one category). A trainer reads n blocks per step (any n,
 so the batch can grow during the stage) as n * block / L windows of length L, and rank r of W takes the r-th contiguous
-share of those windows. Its position is the number of blocks read, the same at every window length; nothing is random
+share of those windows. A window longer than a block is L / block consecutive blocks of one category (their tokens are
+contiguous in the category's stream); the pool lays the phases of such lengths out that way (stages.block_categories).
+Its position is the number of blocks read, the same at every window length; nothing is random
 except FIM, which is seeded by (seed, block, window within the block), so a resumed run reads exactly what it would have
 read. Returns token ids as uint32 (Budgie 2 ids reach 140,374), the loss mask (1 = the token takes loss; all ones for
 categories without masks) and each window's category index (pool.names). A window starts wherever its category's stream
@@ -67,9 +69,9 @@ class StagePool:
         if not phases or phases[0][0] != 0 or any(a[1] != b[0] for a, b in zip(phases, phases[1:])) \
                 or any(a >= b for a, b, _ in phases):
             raise ValueError(f"window schedule {phases} does not tile the pool from block 0")
-        bad = [L for _, _, L in phases if self.block % L]
+        bad = [L for _, _, L in phases if self.block % L and L % self.block]
         if bad:
-            raise ValueError(f"window lengths {bad} do not divide the {self.block}-token block")
+            raise ValueError(f"window lengths {bad} neither divide the {self.block}-token block nor are multiples of it")
         self.phases = phases
 
     def seq_len_at(self, block):
@@ -104,11 +106,16 @@ class StagePool:
         return np.concatenate(ids).astype(np.uint32), (np.concatenate(masks) if has_mask else None)
 
     def window(self, g, sub=0, seq_len=None):
-        """(ids uint32 [seq_len], mask uint8 [seq_len] or None, category index) of window `sub` of block g."""
+        """(ids uint32 [seq_len], mask uint8 [seq_len] or None, category index) of window `sub` of block g, or, for a
+        seq_len longer than a block, of the window that starts at block g (sub 0)."""
         L = seq_len or self.block
-        if self.block % L or not 0 <= sub < self.block // L:
-            raise ValueError(f"window {sub} of length {L} is not in a {self.block}-token block")
         j = int(self.blocks[g])
+        if L > self.block:
+            k = L // self.block
+            if L % self.block or sub or g + k > len(self.blocks) or (self.blocks[g:g + k] != j).any():
+                raise ValueError(f"a {L}-token window at block {g} (sub {sub}) is not {k} blocks of one category")
+        elif self.block % L or not 0 <= sub < self.block // L:
+            raise ValueError(f"window {sub} of length {L} is not in a {self.block}-token block")
         c = self.cats[j]
         ids, mask = self._tokens(c, int(self.nth[g]) * self.block + sub * L, L)
         if c["fim"]:
@@ -120,12 +127,14 @@ class StagePool:
         windows of blocks first_block ... first_block + n_blocks - 1 cut at seq_len (default: the schedule's length at
         first_block)."""
         L = seq_len or self.seq_len_at(first_block)
-        per = self.block // L
-        if self.block % L:
-            raise ValueError(f"seq_len {L} does not divide the block ({self.block})")
-        rows = n_blocks * per
+        per, span = max(1, self.block // L), max(1, L // self.block)      # windows per block, blocks per window
+        if self.block % L and L % self.block:
+            raise ValueError(f"seq_len {L} neither divides the block ({self.block}) nor is a multiple of it")
+        if n_blocks % span:
+            raise ValueError(f"{n_blocks} blocks are not whole {L}-token windows")
+        rows = n_blocks // span * per
         if rows % world:
-            raise ValueError(f"{n_blocks} blocks of {per} windows do not split over {world} ranks")
+            raise ValueError(f"{n_blocks} blocks as {rows} windows do not split over {world} ranks")
         if first_block + n_blocks > len(self.blocks):
             raise IndexError(f"blocks up to {first_block + n_blocks} asked for, the pool has {len(self.blocks)}")
         n = rows // world
@@ -134,7 +143,7 @@ class StagePool:
         cats = np.empty(n, np.int64)
         for k in range(n):
             r = rank * n + k
-            ids[k], m, cats[k] = self.window(first_block + r // per, r % per, L)
+            ids[k], m, cats[k] = self.window(first_block + r // per * span, r % per, L)
             if m is not None:
                 mask[k] = m
         return ids, mask, cats

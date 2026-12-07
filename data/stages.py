@@ -15,13 +15,84 @@ The table is plain data (STAGES), so a stage is retuned by editing numbers here.
                 the same name). "fim:<source>" reads <source>'s tokens and rearranges every window (fim.py).
     fim_spm_rate  share of FIM documents in SPM order (the rest PSM)
 
-Stage 1 is Budgie 1's stage 1 (3.0B tokens at 1,024, easy text first, finephrase 94% at the end; docs/data.md).
-"mixed_10b" is the earlier proposal (10B of the high-quality categories, 1,024 -> 4,096), kept but not trained on.
+    repeat_ok   categories pools.py may start over when their sources hold fewer tokens than the stage reads
+
+A block is 4,096 tokens in every stage. A window is a slice of one block, or, for a phase whose windows are longer than a
+block, `seq_len // block` consecutive blocks of ONE category (block_categories assigns such phases in units of that size),
+so short phases keep a fine category mix and long ones still read contiguous text.
+
+The stages are Budgie 1's (docs/stages.md): stage 1 is written out below; stages 2 to 14 are built from
+budgie1_plan.py (generated from Budgie 1's config.py): the same tokens per window length and the same mix at the same
+point of every length phase, in Budgie 2 steps (step_tokens), without the 1,048,576-token phases (MAX_LEN). Stage 10 is
+checkpoint averaging and stage 13 DPO: neither has a pool. "mixed_10b" is an earlier proposal (10B of the high-quality
+categories, 1,024 -> 4,096), kept but not trained on.
 """
 
 import bisect
+import pathlib
+import sys
+
+if __package__ in (None, ""):          # run as a script: the repository root is the package budgie2 (without its model)
+    import types
+    _root = pathlib.Path(__file__).resolve().parents[1]
+    if "budgie2" not in sys.modules:
+        sys.modules["budgie2"] = types.ModuleType("budgie2")
+        sys.modules["budgie2"].__path__ = [str(_root)]
+    __package__ = "budgie2.data"
 
 import numpy as np
+
+from .budgie1_plan import PLAN
+
+BLOCK = 4096
+RANKS = 3                       # the step tables below are for the three V100s (rows per rank must be whole)
+MAX_LEN = 524_288               # "skip 1M context" (user, 2026-12-07): Budgie 1's 1,048,576-token phases are left out,
+                                # their tokens with them (stages 11, 12a, 12b)
+ORDER = ("1", "2", "2b", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12a", "12b", "13", "14")
+PLAN_STAGES = ("2", "2b", "3", "4", "5", "6", "7", "8", "9", "11", "12a", "12b", "14")   # built from budgie1_plan
+
+
+def step_tokens(seq_len):
+    """Tokens per optimizer step (all RANKS together) at a window length, stages 2 on: 98,304 at 1,024 and 147,456
+    (36 x 4,096) above, as in stage 1; where that is not whole rows on every rank, the largest multiple of RANKS rows
+    under it (32,768: one row per rank, 98,304); where RANKS rows exceed it, RANKS x seq_len (65,536 and longer)."""
+    if seq_len == 1024:
+        return 96 * 1024
+    row = RANKS * seq_len
+    return 147_456 // row * row or row
+
+
+def plan_phases(name):
+    """[(seq_len, steps, tokens per step, Budgie 1 tokens, knots)] of a stage of budgie1_plan: Budgie 1's tokens at each
+    window length (up to MAX_LEN) rounded to whole Budgie 2 steps."""
+    return [(n, max(1, round(tokens / step_tokens(n))), step_tokens(n), tokens, knots)
+            for n, tokens, knots in PLAN[name] if n <= MAX_LEN]
+
+
+def budgie1_tokens(name):
+    """Budgie 1's tokens of a stage without the phases over MAX_LEN."""
+    return sum(p[3] for p in plan_phases(name))
+
+
+def step_at(name, budgie1_position):
+    """The Budgie 2 step at which a stage has trained what Budgie 1 had after `budgie1_position` tokens of it (linear
+    inside each length phase)."""
+    done, step = 0, 0
+    for _, steps, _, tokens, _ in plan_phases(name):
+        if budgie1_position <= done + tokens:
+            return step + round(max(0, budgie1_position - done) / tokens * steps)
+        done, step = done + tokens, step + steps
+    return step
+
+
+def _from_plan(name, **extra):
+    seq_lens, points, at = [], [], 0
+    for n, steps, per_step, _, knots in plan_phases(name):
+        tokens = steps * per_step
+        seq_lens.append((at / 1e9, n))
+        points += [((at + u * tokens) / 1e9, mix) for u, mix in knots]
+        at += tokens
+    return {"block": BLOCK, "seq_lens": seq_lens, "points": points, "fim_spm_rate": 0.5, **extra}
 
 # Stage 1 is Budgie 1's stage 1 (hsa-transformers config.py, STAGE1_1BLOCK_PLAN.md; user decision 2026-12-07 "copy the
 # budgie 1 staged plan"): 3.0B tokens at 1,024. Easy text only to 0.10 of the stage, code and FineMath ramp in to 0.20,
@@ -102,13 +173,20 @@ EVAL_SOURCES = ("tinystories", "simplestories", "babylm", "simplewiki", "finephr
                 "finemath", "wiki", "books")
 
 
+for _name in PLAN_STAGES:
+    STAGES[_name] = _from_plan(_name)
+STAGES["14"]["repeat_ok"] = ("sft_identity",)      # 0.34M tokens of templated identity chats, read ~2.4 times (Budgie 1
+                                                    # allowed the same: POOL_REPEAT_OK)
+
+
 def stage(name):
     if name not in STAGES:
         raise KeyError(f"stage {name!r}: not in data/stages.py (one of {sorted(STAGES)})")
     st = STAGES[name]
     for _, n in st["seq_lens"]:
-        if st["block"] % n:
-            raise ValueError(f"stage {name}: window length {n} does not divide the block ({st['block']})")
+        if st["block"] % n and n % st["block"]:
+            raise ValueError(f"stage {name}: window length {n} neither divides the block ({st['block']}) nor is a "
+                             f"multiple of it")
     return st
 
 
@@ -166,41 +244,59 @@ def block_categories(name):
     """uint8 [num_blocks]: the category index (into categories()) of every block of the stage, in order.
 
     Deterministic, so a pool holds exactly the blocks the stage reads and a resumed run needs no random replay: each
-    category's k-th block goes where its running quota (the integral of its weight over the blocks so far) passes
-    k - 1/2, and the blocks of all categories are put in that order. Counts per category are the quotas rounded
-    (largest remainder, so they add up to num_blocks); blocks of a category are spread evenly, never clumped."""
-    cats, n, B = categories(name), num_blocks(name), stage(name)["block"]
+    category's k-th unit goes where its running quota (the integral of its weight over the units so far) passes
+    k - 1/2, and the units of all categories are put in that order. Counts per category are the quotas rounded
+    (largest remainder, so they add up); units of a category are spread evenly, never clumped.
+
+    A unit is one block, or, in phases whose windows are longer than a block, the seq_len // block consecutive blocks
+    of one window; stretches of phases with the same unit are laid out together."""
+    B = stage(name)["block"]
+    stretches = []                                            # [first block, end block, blocks per unit]
+    for a, b, L in phases(name):
+        k = max(1, L // B)
+        if (b - a) % k:
+            raise ValueError(f"stage {name}: blocks {a}-{b} are not whole {L}-token windows")
+        if stretches and stretches[-1][2] == k:
+            stretches[-1][1] = b
+        else:
+            stretches.append([a, b, k])
+    return np.concatenate([np.repeat(_spread(name, a, (b - a) // k, k), k) for a, b, k in stretches])
+
+
+def _spread(name, first, n, k):
+    """uint8 [n]: the category of each of n units of k blocks starting at block `first` (block_categories)."""
+    cats, B = categories(name), stage(name)["block"]
     if len(cats) > 255:
         raise ValueError("more than 255 categories in a stage")
-    mid = (np.arange(n) + 0.5) * B / 1e9                      # each block's position (billions of tokens)
+    mid = (first + (np.arange(n) + 0.5) * k) * B / 1e9        # each unit's position (billions of tokens)
     pts = stage(name)["points"]
     xs = np.asarray([x for x, _ in pts])
     w = np.zeros((len(cats), n))
-    # piecewise-linear weights, normalised per block (vectorised weights_at)
+    # piecewise-linear weights, normalised per unit (vectorised weights_at)
     seg = np.clip(np.searchsorted(xs, mid, side="right") - 1, 0, len(pts) - 1)
-    for k in range(len(pts)):
-        rows = np.flatnonzero(seg == k)
+    for i in range(len(pts)):
+        rows = np.flatnonzero(seg == i)
         if not len(rows):
             continue
-        a = pts[k][1]
-        if k == len(pts) - 1:
+        a = pts[i][1]
+        if i == len(pts) - 1:
             for j, c in enumerate(cats):
                 w[j, rows] = a.get(c, 0.0)
             continue
-        x0, (x1, b) = pts[k][0], pts[k + 1]
+        x0, (x1, b) = pts[i][0], pts[i + 1]
         t = (mid[rows] - x0) / (x1 - x0) if x1 > x0 else np.zeros(len(rows))
         for j, c in enumerate(cats):
             w[j, rows] = (1 - t) * a.get(c, 0.0) + t * b.get(c, 0.0)
     w /= w.sum(0, keepdims=True)
-    quota = np.cumsum(w, 1)                                   # [C, n] blocks owed after each block
+    quota = np.cumsum(w, 1)                                   # [C, n] units owed after each unit
     exact = quota[:, -1]
     count = np.floor(exact).astype(np.int64)
     short = n - int(count.sum())
     count[np.argsort(-(exact - count), kind="stable")[:short]] += 1
     times, owner = [], []
     for j in range(len(cats)):
-        k = np.arange(count[j]) + 0.5
-        times.append(np.searchsorted(quota[j], np.minimum(k, exact[j]), side="left") + k / (count[j] + 1) * 1e-3)
+        m = np.arange(count[j]) + 0.5
+        times.append(np.searchsorted(quota[j], np.minimum(m, exact[j]), side="left") + m / (count[j] + 1) * 1e-3)
         owner.append(np.full(count[j], j, np.uint8))
     order = np.argsort(np.concatenate(times), kind="stable")
     return np.concatenate(owner)[order]
