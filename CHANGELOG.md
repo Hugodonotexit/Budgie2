@@ -31,7 +31,7 @@
   it, `KD_TAIL_LOGITS` 11M logits per chunk = 128 rows of the 87k-row cluster) separately: one host sync per cluster instead of
   per cluster per chunk, worst-case transient 0.95 -> 0.24 GiB. Whole 4-block micro-batch of 16 x 1,024 tokens with KD and a
   real teacher's top-k mix (V100): 5,672 -> 5,409 ms (-4.7%); the trainer's `fwd+bwd` on the three V100s 5.68 -> 5.36 s
-  (-5.5%), on one V100 5.74 -> 5.47 s; 7 x 4 x 2,048 5,081 -> 4,997 ms. Details and the rest of the KD cost: docs/training.md.
+  (-5.5%), on one V100 5.74 -> 5.47 s; 7 x 4 x 2,048 5,064 -> 4,978 ms, 10 x 1 x 4,096 3,829 -> 3,777 ms. Details and the rest of the KD cost: docs/training.md.
 - The window log shows the CUDA allocator's retries (`ALLOCATOR RETRIES n`, `alloc_retries` in metrics.jsonl, summed over the ranks).
 - `tools/bench_head.py`, `tools/bench_kd_step.py`.
 

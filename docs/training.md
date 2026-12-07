@@ -118,7 +118,8 @@ for the EMA weights.
   | 4 x 16 x 1,024, KD alpha 0.5 | 5,672 / 5,695 ms | 5,409 / 5,423 ms (-4.7%) |
   | 4 x 16 x 1,024, no KD | 5,116 / 5,125 ms | 5,045 ms |
   | 4 x 16 x 1,024, KD, top-k near the target (few tail hits) | 5,570 / 5,577 / 5,533-5,585 ms | 5,165 / 5,182 / 5,111-5,174 ms (-7.8%) |
-  | 7 x 4 x 2,048, KD | 5,081 ms | 4,997 ms |
+  | 7 x 4 x 2,048, KD (all rows scored) | 5,064 / 5,063 ms | 4,978 / 4,979 ms (-1.7%) |
+  | 10 x 1 x 4,096, KD (the row scored) | 3,829 ms | 3,777 ms (-1.4%) |
   | trainer, 3 V100s, 4 x 1,024, 49k tokens, KD: `fwd+bwd` mean of steps 2-13 | 5.67 / 5.68 s | 5.36 s (-5.5%) |
   | trainer, one V100, 16 rows x 1,024, KD | 5.74 s | 5.47 s (-4.7%) |
 
