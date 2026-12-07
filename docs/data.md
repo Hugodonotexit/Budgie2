@@ -124,7 +124,7 @@ python data/retokenize.py                              # everything
 python data/retokenize.py --trees text --categories babylm --out /tmp/x --workers 8     # a trial
 python data/retokenize.py --finalize-only
 python data/verify.py --categories babylm --docs 200   # sampled documents vs Budgie 1, plus whole-file scans
-python data/stages.py --stage 1 --manifest /home/hugo/dolma_data/budgie_mix/manifest.json
+python data/stages.py --stage 1 --manifest /home/hugo/dolma_data/budgie2/budgie_mix/manifest.json
 python data/pools.py --stage 1 --dry                   # demand vs supply, writes nothing
 python data/pools.py --supply                          # all stages together, writes nothing
 python data/pools.py --stage 1
@@ -156,8 +156,8 @@ BabyLM is 2.2% short and that much of it is read twice. The trainer reads the fi
 
 **Read-once across stages.** A pool takes only documents no other pool under the same root holds. Build the pools in
 stage order and no stage reads what another did; `python data/pools.py --supply` adds up every stage's demand per source
-beforehand ([stages.md](stages.md) has the result: only `babylm`, `sft_synth` by 0.2% and, by design, `sft_identity`
-are short). A stage may list categories it may repeat (`repeat_ok`); anything else short needs `--allow-repeat`.
+beforehand ([stages.md](stages.md) has the result: only `babylm` and, by `repeat_ok` in stage 14, `sft_synth` and
+`sft_identity` are short). A stage may list categories it may repeat (`repeat_ok`); anything else short needs `--allow-repeat`.
 
 "mixed_10b" (10B of the high-quality categories, 1,024 -> 4,096; the 2026-12-06 proposal) is still in the table but
 no stage trains on it:

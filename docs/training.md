@@ -328,7 +328,7 @@ step bit for bit; tests/test_train.py checks it over two gloo ranks), then the o
 A stage (`train_config.Stage`) is data: length phases `[(steps, seq_len)]`, `tokens_per_step` and a `batch_ramp`
 `[(step, tokens)]`, a `growth` table `[(step, blocks)]`, `drop_path` points `[(step, p_max)]`, the category `mix`
 (interpolated over the stage) or a `pool_dir`, `lr` points (piecewise linear: warm-up, constant, decay), KD block,
-`csa_dense_steps`, `init_from` (with `init_optimizer_state` / `init_optimizer_from`), model fields (`rope_from_step`),
+`csa_dense_steps`, `init_from` (with `init_optimizer_state` / `init_optimizer_from` / `init_from_unfinished`), model fields (`rope_from_step`),
 `keep_checkpoints` / `save_interval`. The stages themselves are in [stages.md](stages.md). Everything the trainer does at a step is a function of the step number
 (and the checkpoint it resumed from), so a resumed run takes the uninterrupted run's path exactly; tests/test_train.py
 checks bit-identical weights, EMA and loss scale after resuming across a growth and a length change, with stochastic

@@ -28,7 +28,7 @@ plan stops inside stage 5 (see "What can run today").
 | 12a (pre-SFT) | 10 | 2k - 512k | 4.49B | 29,301 | warm-up to 2e-5, cosine -> 5e-6 | 11 | **8k+ blocked** | 13.7 |
 | 12b (SFT) | 10 | 2k - 512k | 3.18B | 20,775 | warm-up to 1e-5, cosine -> 1e-6 | 12a | **8k+ blocked** | 9.7 |
 | 13 (DPO) | 10 | pairs | | | 1e-6 -> 2e-7 | 12b | **no trainer** | |
-| 14 (safety) | 10 | 4k, 32k | 0.16B | 1,205 | warm-up to 3e-6, cosine -> 1e-6 | 13 | **32k blocked**; needs 13 | 0.5 |
+| 14 (safety) | 10 | 4k, 32k | 0.22B | 1,671 | warm-up to 3e-6, cosine -> 1e-6 | 13 | **32k blocked**; needs 13 | 0.7 |
 
 78.7B tokens in all. The day figures are **extrapolations**, not measurements (see "Time"); for blocked phases they are
 what the phase would cost at the same speed if it fitted.
@@ -42,8 +42,13 @@ what the phase would cost at the same speed if it fitted.
        python data/pools.py --stage 2 --dry     # one stage, writes nothing
        python data/pools.py --stage 2
 
-2. Launch as stage 1 is launched (docs/training.md), with `BUDGIE2_STAGE` and **without the `stage.kd.*` overrides**
-   (distillation is stage 1's; later stages pin alpha to 0, so a copied command cannot restart it):
+   **Before building stage 5's pool**, decide about long documents ("What Budgie 1 did that is not here", first row):
+   a pool cannot be changed under a run that started on it.
+
+2. Launch as stage 1 is launched (docs/training.md), with `BUDGIE2_STAGE` and **without the `stage.kd.*` overrides**.
+   Distillation is stage 1's: later stages pin alpha to 0 and then build no teacher client, so a copied
+   `stage.kd.enabled` / `addresses` / `row_fraction` does nothing (an override of `stage.kd.alpha_points` would turn it
+   on again):
 
        BUDGIE2_STAGE=2 BUDGIE2_LOCK_WAIT=1 \
        BUDGIE2_TRAIN_OVERRIDES='{"compile": true, "compile_mode": "max-autotune-no-cudagraphs", "model_config": {"engram_offload": true}}' \
@@ -55,9 +60,16 @@ what the phase would cost at the same speed if it fitted.
 **Chaining.** A stage whose output directory (`/home/hugo/ai/budgie2-stage<name>`) has no checkpoint starts from the
 newest checkpoint of the stage before it, with that run's optimizer moments, Engram moments and loss scale, as Budgie 1
 carried its optimizer state (`init_from: "stage:<name>"`, which means that stage's **default** output directory; a run
-that used another one needs `"stage.init_from": "<checkpoint dir>"`). It warns when that checkpoint is short of the
-stage's last step. A growth at step 0 then appends the new block (`stack_zero`: the grown model computes what the old
-one did) and the LR ramps up over 200 steps. The weight EMA starts anew in every stage.
+that used another one needs `"stage.init_from": "<checkpoint dir>"`). A growth at step 0 then appends the new block
+(`stack_zero`: the grown model computes what the old one did) and the LR ramps up over 200 steps. The weight EMA starts
+anew in every stage.
+
+**An unfinished stage is refused.** `"stage:<name>"` (as weights or as optimizer source) fails when that stage's newest
+checkpoint is short of its last step in the table, because the depth and LR chain would be off (a stage 3 that died
+before its midpoint would hand 4 blocks to stage 4). So a stage queued with `BUDGIE2_LOCK_WAIT=1` does not start from a
+run that gave up or was stopped. To go on from a short checkpoint on purpose (stage 5 stopping before its 16k phase, or
+a stage run with a shortened `stage.phases`): `"stage.init_from_unfinished": true`. A checkpoint directory given by path
+is taken as it is.
 
 ## Stage by stage
 
@@ -177,7 +189,7 @@ Pool `/home/hugo/dolma_data/budgie2/stages/6`: 1,771,188 blocks, 32 categories: 
 
 ### Stage 7
 
-18,890 steps, 3.90B tokens. Blocks: 10. Starts from: `stage:6`, with its optimizer state.
+18,890 steps, 3.90B tokens. Blocks: 10. Starts from: `stage:6`, with its optimizer state. Saves every 200 steps.
 
 | length | steps | tokens/step (rows per rank) | tokens | blocks | LR (schedule) | est. peak GiB | est. days | status |
 |---|---|---|---|---|---|---|---|---|
@@ -197,7 +209,7 @@ Pool `/home/hugo/dolma_data/budgie2/stages/7`: 953,328 blocks, 29 categories: `a
 
 ### Stage 8
 
-11,730 steps, 2.65B tokens. Blocks: 10. Starts from: `stage:7`, with its optimizer state.
+11,730 steps, 2.65B tokens. Blocks: 10. Starts from: `stage:7`, with its optimizer state. Saves every 50 steps.
 
 | length | steps | tokens/step (rows per rank) | tokens | blocks | LR (schedule) | est. peak GiB | est. days | status |
 |---|---|---|---|---|---|---|---|---|
@@ -236,7 +248,8 @@ Pool `/home/hugo/dolma_data/budgie2/stages/9`: 2,760,744 blocks, 23 categories: 
 
 ### Stage 11
 
-2,734 steps, 1.55B tokens. Blocks: 10. Starts from: `stage:10`, optimizer state from `stage:9`.
+2,734 steps, 1.55B tokens. Blocks: 10. Starts from: `stage:10`, optimizer state from `stage:9`. Saves every 25 steps and
+keeps 30 checkpoints (5 with optimizer state), about 200 GiB (estimate).
 
 | length | steps | tokens/step (rows per rank) | tokens | blocks | LR (schedule) | est. peak GiB | est. days | status |
 |---|---|---|---|---|---|---|---|---|
@@ -252,7 +265,7 @@ Pool `/home/hugo/dolma_data/budgie2/stages/11`: 378,528 blocks, 13 categories: `
 
 ### Stage 12a
 
-29,301 steps, 4.49B tokens. Blocks: 10. Starts from: `stage:11`, with its optimizer state.
+29,301 steps, 4.49B tokens. Blocks: 10. Starts from: `stage:11`, with its optimizer state. Saves every 250 steps.
 
 | length | steps | tokens/step (rows per rank) | tokens | blocks | LR (schedule) | est. peak GiB | est. days | status |
 |---|---|---|---|---|---|---|---|---|
@@ -274,7 +287,7 @@ Pool `/home/hugo/dolma_data/budgie2/stages/12a`: 1,095,192 blocks, 31 categories
 
 ### Stage 12b
 
-20,775 steps, 3.18B tokens. Blocks: 10. Starts from: `stage:12a`, with its optimizer state.
+20,775 steps, 3.18B tokens. Blocks: 10. Starts from: `stage:12a`, with its optimizer state. Saves every 250 steps.
 
 | length | steps | tokens/step (rows per rank) | tokens | blocks | LR (schedule) | est. peak GiB | est. days | status |
 |---|---|---|---|---|---|---|---|---|
@@ -296,18 +309,18 @@ Pool `/home/hugo/dolma_data/budgie2/stages/12b`: 776,520 blocks, 32 categories: 
 
 ### Stage 14
 
-1,205 steps, 0.16B tokens. Blocks: 10. Starts from: `stage:13`, with its optimizer state.
+1,671 steps, 0.22B tokens. Blocks: 10. Starts from: `stage:13`, with its optimizer state. Saves every 100 steps.
 
 | length | steps | tokens/step (rows per rank) | tokens | blocks | LR (schedule) | est. peak GiB | est. days | status |
 |---|---|---|---|---|---|---|---|---|
-| 4,096 | 876 | 147,456 (12) | 0.129B | 10 | warm-up to 2.992e-6, -> 1.198e-6 | 13.3 | 0.39 | runnable (needs stage 13 or the override below) |
-| 32,768 | 329 | 98,304 (1) | 0.032B | 10 | 1.198e-6 -> 1e-6 | 35.2 | 0.10 | **blocked** (memory) |
+| 4,096 | 1,215 | 147,456 (12) | 0.179B | 10 | warm-up to 2.996e-6, -> 1.198e-6 | 13.3 | 0.55 | runnable (needs stage 13 or the override below) |
+| 32,768 | 456 | 98,304 (1) | 0.045B | 10 | 1.198e-6 -> 1e-6 | 35.2 | 0.14 | **blocked** (memory) |
 
 Mix (%) at the start: sft_synth 32.3, sft_safety 20, sft_guard 7.2, fineweb_edu 7.02, pes2o 3.51, fineweb_edu_long 2.81, wiki 2.81, megawika 2.46, books 2.11, code_l2 2.11, code_l3 2.11, cp_books 2.11, finephrase 2.11, web_hq 2.11, fim:code_l2 2, fim:code_l3 2, cc_math 1.4, finemath 1.4, arxiv 1.05, code_web 0.9, sft_identity 0.5.
 
 Mix (%) at the end: sft_synth 32.3, sft_safety 20, code_repos 7.7, sft_guard 7.2, books 5.89, cp_books 4.43, fineweb_edu 4.26, fim:code_repos 4, wiki 2.13, cc_math 1.77, code_l3 1.77, finemath 1.77, finephrase 1.77, web_hq 1.77, textbooks 1.06, arxiv 0.709, code_web 0.54, sft_identity 0.5, sft_code_agentic 0.355, pes2o 0.0638.
 
-Pool `/home/hugo/dolma_data/budgie2/stages/14`: 39,432 blocks, 25 categories: `arxiv`, `books`, `cc_math`, `code_l2`, `code_l3`, `code_repos`, `code_web`, `cp_books`, `fim:code_l2`, `fim:code_l3`, `fim:code_repos`, `finemath`, `finephrase`, `fineweb_edu`, `fineweb_edu_long`, `megawika`, `pes2o`, `sft_code_agentic`, `sft_guard`, `sft_identity`, `sft_safety`, `sft_synth`, `textbooks`, `web_hq`, `wiki`.
+Pool `/home/hugo/dolma_data/budgie2/stages/14`: 54,684 blocks, 25 categories: `arxiv`, `books`, `cc_math`, `code_l2`, `code_l3`, `code_repos`, `code_web`, `cp_books`, `fim:code_l2`, `fim:code_l3`, `fim:code_repos`, `finemath`, `finephrase`, `fineweb_edu`, `fineweb_edu_long`, `megawika`, `pes2o`, `sft_code_agentic`, `sft_guard`, `sft_identity`, `sft_safety`, `sft_synth`, `textbooks`, `web_hq`, `wiki`.
 
 ## Stage 10: averaging (no training)
 
@@ -318,7 +331,7 @@ keep their optimizer state), written every 250 steps as in Budgie 1 (`Stage.save
     python train/average.py last /home/hugo/ai/budgie2-stage9 --n 16 --out /home/hugo/ai/budgie2-stage10
 
 Stage 11 loads that directory (weights only) and takes optimizer state and loss scale from stage 9's last checkpoint
-(`init_optimizer_from: "stage:9"`). Disk for the 16: about 140 GiB (estimate: 5 full checkpoints at the 18 GiB measured
+(`init_optimizer_from: "stage:9"`, which is refused if stage 9 has not finished; `average.py` itself does not check). Disk for the 16: about 140 GiB (estimate: 5 full checkpoints at the 18 GiB measured
 for 10 blocks, 11 weights-only ones at ~4.4 GiB). Budgie 1 also swept n = 1, 2, 4, 8, 16 on part of the eval set before
 choosing; `average.py` writes averages but has no sweep or evaluation, so 16 is taken as the user said. If the extra
 checkpoints of a SIGTERM stop fall among the last 16, they take part.
@@ -338,7 +351,7 @@ checkpoints of a SIGTERM stop fall among the last 16, they take part.
 
 | Budgie 1 | Budgie 2 |
 |---|---|
-| long categories (books, code_repos, papers, ...): a long window drawn **inside one document** at least that long | pools read runs of consecutive documents, so a long window may hold several. Needed before the long phases: long-document pools |
+| long categories: every window drawn **inside one document** at least that long, **from stage 5 on, at every length** (stage 5: `fineweb_edu_long`, `books`, `cp_books`, `pes2o`, `arxiv`, `megawika`; later stages also `code_repos`, `textbooks`, in varying sets) | pools read runs of consecutive documents, so a window may hold several. This already affects stage 5's runnable 4k and 8k phases and the early phases of 6 - 9: decide before building the stage 5 pool (long-document pools, or accept it) |
 | `synth_256k` / `synth_512k` / `synth12_*`: each window one built retrieval task | read as a stream: windows are not aligned to the tasks, which cuts them. Needed with the above |
 | long-context mode (chunked layers, activation offload) and data-parallel rows up to 1M | none (see below); 1M removed by the user |
 | scalable-softmax logit scale on the global layers (stage 11 on) | no such layers in Budgie 2; left out |
@@ -346,7 +359,8 @@ checkpoints of a SIGTERM stop fall among the last 16, they take part.
 | growth freeze (only the new block trains for 1,000 - 9,000 steps) | not copied: `stack_zero` growth preserves the function, as in stage 1. The trainer has it (`stage.growth_freeze_steps`) |
 | LR re-warm of 100 steps after a growth | 200 (user) |
 | long eval lines, position buckets, per-length evals | one eval at 2,048 tokens |
-| eval / save intervals of 25 - 250 steps in the long stages | the trainer's 500 (stage 9 saves every 250 for the average) |
+| eval intervals of 100 - 250 steps in the long stages | the trainer's 500 |
+| save every 200 (stage 7), 50 (8), 250 (9, 12a, 12b), 25 keeping 30 (11), 100 (14) steps | the same numbers of Budgie 2 steps (`Stage.save_interval`, `keep_checkpoints`); the other stages save every 500 and keep 10 |
 | stage 15 (RL; a plan document only, not in config.py) | not ported |
 
 ## What can run today
@@ -367,7 +381,8 @@ So **stages 1 - 4 can run end to end; stage 5 runs to step 51,061 and cannot do 
 12b run only up to their 4k phase (stages 6 - 8 only the first 3,990 steps), stage 11 not at all, stage 14 its 4k phase.
 At a shape that does not fit, the planner raises `MemoryError`; `run_stage.sh` retries and gives up. Because each stage
 starts from the one before, the chain past stage 5 needs one of: the missing long-context support, or a decision to cut
-the long phases (an override of `stage.phases` and its pool, which changes the plan).
+the long phases (an override of `stage.phases` and its pool, which changes the plan). Either way a stage that stopped
+short is taken only with `"stage.init_from_unfinished": true` on the stage after it.
 
 What would be needed:
 
@@ -405,11 +420,11 @@ last stage runs short. `python data/pools.py --supply` (2026-12-07, held-out tai
 | source | holds | all stages read | short |
 |---|---|---|---|
 | babylm | 0.145B | 0.148B | 3.2M tokens (2.2%), stage 1: its pool is built with that repeat |
-| sft_synth | 52.07M | 52.17M | 0.10M (0.2%), stage 14: build its pool with `--allow-repeat` (Budgie 1 sized the stage by the whole category, held-out tail included) |
-| sft_identity | 0.33M | 0.81M | by design (templated identity chats, read ~2.4 times; `repeat_ok`) |
+| sft_synth | 52.07M | 72.35M | 20.3M, stage 14: read ~1.39 times (`repeat_ok`; "Where the port had to decide") |
+| sft_identity | 0.33M | 1.13M | by design (templated identity chats, read ~3.4 times; `repeat_ok`) |
 
 Everything else holds enough; the tightest are `sft_12b`, `sft_agentic_12a` / `12b` (98% read, one stage each),
-`simplestories` (91%), `tinystories` and `sft_guard` (90%), `arxiv` and `s2b_fineweb_edu` (88%). All categories of all stages exist in
+`simplestories` and `sft_guard` (91%), `tinystories` (90%), `sft_safety` (89%), `arxiv` and `s2b_fineweb_edu` (88%). All categories of all stages exist in
 `budgie2/budgie_mix/manifest.json`.
 
 ## Where the port had to decide
@@ -429,12 +444,15 @@ Budgie 1 did not map one to one onto Budgie 2 here:
   12a / 12b's SFT ramps stop just short of 65% / 80%); the LR cosines of 11, 12a and 12b are re-spanned over the shorter
   stage so they still end on Budgie 1's final LR.
 * **Warm-ups** of 11, 12a, 12b and 14 keep Budgie 1's length in tokens (100 / 300 / 100 / 50 steps of 131,072).
-* **Stage 14's length** follows from reading `sft_synth` once at its text share: 0.16B. With image input Budgie 1's was
-  0.22B (the share was smaller).
+* **Stage 14** has Budgie 1's pooled budget, 0.224B (0.179B at 4k, 0.045B at 32k). Budgie 1 sized it by reading
+  `sft_synth` **once** at 23.3% of the tokens, with image input on. Here the image shares are text, as in stages 9 - 12b,
+  so the image chat's share is general SFT again: `sft_synth` is 32.3% and is read ~1.39 times. The budget (the user's
+  "same as Budgie 1") and reading it once cannot both hold without changing Budgie 1's mix. The other choice is a
+  0.162B stage that reads it once. **Open for the user**; nothing is built, and stage 14 is far off.
 * **YaRN** x8 over 128k as Budgie 1, from stage 8's first 128k step (`Stage.rope_from_step`) and in every later stage.
   Budgie 2's context is 512k, which x4 over 128k would already cover, and the first design had x8 from 64k
   (design.md); the factor and base are one dictionary (`train_config.ROPE_1M`).
 * **Pools** keep 4,096-token blocks in every stage; a longer window is several consecutive blocks of one category, so the
   short phases keep a fine mix.
-* **Stage 9's save interval** is 250 as Budgie 1's, so the 16 averaged checkpoints are the stage's end;
-  its other settings are the trainer's.
+* **Save intervals** are Budgie 1's step numbers. A Budgie 2 step holds more tokens than Budgie 1's one-card step at
+  long lengths, so a checkpoint there covers more data. Stage 9's 250 makes the 16 averaged checkpoints the stage's end.

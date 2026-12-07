@@ -11,14 +11,21 @@
 - `data/stages.py` pool definitions for every stage (from `data/budgie1_plan.py`, written by
   `tools/port_budgie1_plan.py`); windows longer than a pool block (consecutive blocks of one category);
   `repeat_ok`; `pools.py --supply`.
-- Stage fields `init_optimizer_from`, `rope_from_step` (YaRN switched on inside a stage), `keep_checkpoints`,
-  `save_interval`. `tests/test_stages.py`.
+- Stage fields `init_optimizer_from`, `init_from_unfinished`, `rope_from_step` (YaRN switched on inside a stage),
+  `keep_checkpoints`, `save_interval` (Budgie 1's save intervals in stages 7 - 14; stage 11 keeps 30).
+  `tests/test_stages.py`.
 
 ### Fixed (stage chaining, 2026-12-07)
 
 - `init_from: "stage:<name>"` read the running stage's `BUDGIE2_OUTPUT_DIR` (which `run_stage.sh` always exports) and
   overrides as the other stage's: it is now that stage's default output directory.
 - A start from `init_from` with optimizer state did not carry the host Engram store's moments.
+- `"stage:<name>"` now **refuses** a stage that has not reached its last step (it only warned), unless
+  `stage.init_from_unfinished`.
+- Stage 14 had 0.162B tokens; it now has Budgie 1's pooled 0.224B (`sft_synth` read ~1.39 times).
+- A stage whose KD alpha is 0 throughout builds no teacher client, even with `stage.kd.enabled`.
+- `load_config` raised `TypeError` when an override named a field the environment also set (`output_dir` under
+  `run_stage.sh`): the override wins.
 
 ### Fixed (correctness review, 2026-12-07)
 

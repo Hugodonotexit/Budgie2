@@ -519,9 +519,14 @@ class Trainer:
         if sampler_state is not None:
             self.sampler.load_state_dict(sampler_state)
         self.eval_windows, self.eval_sources = self._eval_set() if cfg.eval_interval or cfg.eval_at_start else (None, None)
+        # alpha 0 at every point (the ported stages): no teacher is ever asked, so none is connected to, even when a
+        # launch command copied from stage 1 enables distillation
+        kd_unused = all(alpha <= 0 for _, alpha in st.kd.alpha_points)
         self.kd_client = (distill.make_client(st.kd, self.model.config.vocab_size)
-                          if st.kd.enabled and not self.kd_state["stopped"] else None)
-        if st.kd.enabled:
+                          if st.kd.enabled and not kd_unused and not self.kd_state["stopped"] else None)
+        if st.kd.enabled and kd_unused:
+            self.log(f"distillation: enabled, but alpha is 0 throughout stage {st.name}: no teacher client")
+        elif st.kd.enabled:
             self.log(f"distillation: alpha {list(st.kd.alpha_points)}, client {st.kd.client}"
                      + (f" {list(st.kd.addresses)}" if st.kd.addresses else "")
                      + (", STOPPED at step %s" % self.kd_state["stopped_at"] if self.kd_state["stopped"] else ""))
@@ -757,7 +762,8 @@ class Trainer:
     def _source(self, src):
         """The directory of an init_from / init_optimizer_from value. "stage:<name>": the newest checkpoint of that
         stage's default output directory (this run's environment and overrides do not apply to it), or the directory
-        itself when it holds a bare model (stage 10's average)."""
+        itself when it holds a bare model (stage 10's average). A checkpoint short of that stage's last step is refused
+        unless stage.init_from_unfinished."""
         if not src.startswith("stage:"):
             return src
         name = src.split(":", 1)[1]
@@ -772,7 +778,10 @@ class Trainer:
         if name in STAGES:
             done, want = int(path.rsplit("-", 1)[1]), STAGES[name].steps
             if done < want:
-                self.log(f"WARNING: {src} is {path}, step {done:,} of that stage's {want:,}: it has not finished")
+                short = f"{src} is {path}, step {done:,} of that stage's {want:,}: it has not finished"
+                if not self.stage.init_from_unfinished:
+                    raise RuntimeError(f"{short} (to start from it all the same: stage.init_from_unfinished true)")
+                self.log(f"WARNING: {short}")
         return path
 
     def _init_dir(self):
@@ -925,7 +934,7 @@ class Trainer:
         """Distillation ends for good once the student's eval CE has been at or below the teacher's for stop_patience
         evals in a row (KDConfig). Every rank decides the same: eval_ce is all-reduced, the teacher's CE broadcast."""
         kd = self.stage.kd
-        if not kd.enabled or self.kd_state["stopped"] or not kd.stop_on_teacher_ce:
+        if self.kd_client is None or not kd.enabled or self.kd_state["stopped"] or not kd.stop_on_teacher_ce:
             return
         if self.kd_state["teacher_ce"] is None:
             value = torch.tensor([float("nan")], dtype=torch.float64, device=self.rt.device)

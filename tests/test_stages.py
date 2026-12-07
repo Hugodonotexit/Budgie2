@@ -84,7 +84,7 @@ def test_only_the_1m_phases_are_gone():
     assert gone["11"] == 192 * 1_048_576 and gone["12a"] == 61 * 1_048_576 and gone["12b"] == 41 * 1_048_576
     totals = {name: STAGES[name].total_tokens() / 1e9 for name in PORTED}
     want = {"2": 6.0, "2b": 6.0, "3": 9.41, "4": 9.89, "5": 9.89, "6": 7.25, "7": 3.90, "8": 2.65, "9": 11.31,
-            "11": 1.55, "12a": 4.49, "12b": 3.18, "14": 0.16}
+            "11": 1.55, "12a": 4.49, "12b": 3.18, "14": 0.224}
     assert totals == pytest.approx(want, abs=0.006)
 
 
@@ -114,8 +114,11 @@ def test_chaining_kd_and_per_stage_settings():
         assert not st.kd.enabled and all(alpha == 0.0 for _, alpha in st.kd.alpha_points)
     assert STAGES["1"].csa_dense_steps == 1000 and STAGES["1"].kd.alpha_points == ((0, 1.0), (10_000, 0.0))
     assert not STAGES["1"].kd.enabled
-    assert STAGES["9"].keep_checkpoints == 16 and STAGES["9"].save_interval == 250
-    assert all(STAGES[n].keep_checkpoints is None for n in CHAIN if n != "9")
+    # Budgie 1's save intervals; stage 9 keeps 16 for the average, stage 11 keeps 30 as Budgie 1 did
+    assert {n: STAGES[n].save_interval for n in CHAIN if STAGES[n].save_interval} == {
+        "7": 200, "8": 50, "9": 250, "11": 25, "12a": 250, "12b": 250, "14": 100}
+    assert {n: STAGES[n].keep_checkpoints for n in CHAIN if STAGES[n].keep_checkpoints} == {"9": 16, "11": 30}
+    assert not any(STAGES[n].init_from_unfinished for n in CHAIN)
     assert load_config("9").keep_checkpoints == 10 and load_config("9").keep_full_checkpoints == 5
 
 
@@ -158,6 +161,47 @@ def test_lr_schedules():
     for name in CHAIN:
         steps = [s for s, _ in STAGES[name].lr]
         assert steps == sorted(set(steps)) and steps[-1] <= STAGES[name].steps
+
+
+def test_stage_14_has_budgie1s_pooled_budget():
+    """Budgie 1 planned and pooled stage 14 with image input on (0.224B); Budgie 2 keeps those tokens per length and reads
+    the image shares as text, so sft_synth (read once there) repeats."""
+    (_, short, _), (_, long, _) = PLAN["14"]
+    assert (short, long) == (1367 * 131_072, 342 * 131_072)
+    assert [(p.seq_len, p.steps) for p in STAGES["14"].phases] == [(4096, 1215), (32_768, 456)]
+    assert set(stages.STAGES["14"]["repeat_ok"]) == {"sft_identity", "sft_synth"}
+    for _, mix in stages.stage("14")["points"]:
+        assert mix["sft_synth"] == pytest.approx(0.323, abs=1e-6) and not any(c.startswith("img_") for c in mix)
+
+
+def test_load_config_output_dir_in_both_places(monkeypatch, tmp_path):
+    """run_stage.sh always exports BUDGIE2_OUTPUT_DIR: an override of the same field wins instead of a TypeError."""
+    for env, value in (("BUDGIE2_OUTPUT_DIR", str(tmp_path / "env")), ("BUDGIE2_DATA_DIR", str(tmp_path / "d")),
+                       ("BUDGIE2_COMPILE", "0")):
+        monkeypatch.setenv(env, value)
+    monkeypatch.delenv("BUDGIE2_TRAIN_OVERRIDES", raising=False)
+    cfg = load_config("2")
+    assert (cfg.output_dir, cfg.data_dir, cfg.compile) == (str(tmp_path / "env"), str(tmp_path / "d"), False)
+    cfg = load_config("2", {"output_dir": str(tmp_path / "ov"), "data_dir": str(tmp_path / "e"), "compile": True})
+    assert (cfg.output_dir, cfg.data_dir, cfg.compile) == (str(tmp_path / "ov"), str(tmp_path / "e"), True)
+    with pytest.raises(KeyError, match="stage"):
+        load_config("2", {"stage": "3"})
+
+
+def test_no_teacher_client_when_alpha_is_zero_throughout(shards, tmp_path, monkeypatch):
+    """The stage-1 launch overrides copied to a later stage: distillation enabled, alpha pinned to 0, so no client (no
+    teacher address or key needed) and the stop rule stays out of the way."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    def no_client(*args):
+        raise AssertionError("a teacher client was built")
+    monkeypatch.setattr(train.distill, "make_client", no_client)
+    out = tmp_path / "o"
+    tr = train.main("smoke", synthetic.tiny_overrides(
+        shards, str(out), steps=2, seq_len=32, eval_interval=1,
+        **{"stage.kd.enabled": True, "stage.kd.alpha_points": [[0, 0.0]], "stage.kd.stop_on_teacher_ce": True}))
+    assert tr.step == 2 and tr.kd_client is None
+    assert "alpha is 0 throughout" in open(out / "train.log").read()
 
 
 def test_stage_one_is_unchanged_and_matches_the_generated_plan():
@@ -381,10 +425,21 @@ def test_stage_names_average_and_optimizer_source(shards, tmp_path, monkeypatch)
     base = dict(real_pattern_model(), num_blocks=2, engram_layers=[0, 6, 13])
     run_stage(shards, str(tmp_path / "stage9"), 2, base=base, save_interval=1, **{"stage.keep_checkpoints": 2})
     assert len(checkpointing.checkpoint_dirs(str(tmp_path / "stage9"))) == 2
+    warned = []
+    probe = types.SimpleNamespace(log=warned.append, stage=types.SimpleNamespace(init_from_unfinished=True))
     with monkeypatch.context() as m:             # run_stage.sh exports the RUNNING stage's output directory
         m.setenv("BUDGIE2_OUTPUT_DIR", str(tmp_path / "next"))
-        found = train.Trainer._source(types.SimpleNamespace(log=lambda msg: None), "stage:9")
-    assert found == checkpointing.latest(str(tmp_path / "stage9"))
+        found = train.Trainer._source(probe, "stage:9")
+    assert found == checkpointing.latest(str(tmp_path / "stage9")) and "has not finished" in warned[0]
+    # that run stopped at step 2 of stage 9's table: refused, as the weights and as the optimizer source
+    with pytest.raises(RuntimeError, match="has not finished.*init_from_unfinished"):
+        run_stage(shards, str(tmp_path / "early"), 2, init="stage:9", base=base)
+    probe.stage.init_from_unfinished = False
+    with pytest.raises(RuntimeError, match="has not finished"):
+        train.Trainer._source(probe, "stage:9")
+    with monkeypatch.context() as m:             # at the stage's last step it is taken without a word
+        m.setitem(STAGES, "9", dataclasses.replace(STAGES["9"], phases=(type(STAGES["9"].phases[0])(2, 32),)))
+        assert train.Trainer._source(probe, "stage:9") == found and len(warned) == 1
     with pytest.raises(FileNotFoundError, match="average of stage 9 first"):
         run_stage(shards, str(tmp_path / "next"), 2, init="stage:10", base=base)
     with pytest.raises(FileNotFoundError, match="stage:12b"):
@@ -392,8 +447,11 @@ def test_stage_names_average_and_optimizer_source(shards, tmp_path, monkeypatch)
     average_last(str(tmp_path / "stage9"), 2, str(tmp_path / "stage10"))
     with pytest.raises(FileNotFoundError, match="no optimizer"):
         run_stage(shards, str(tmp_path / "next"), 2, init="stage:10", base=base)
+    with pytest.raises(RuntimeError, match="has not finished"):
+        run_stage(shards, str(tmp_path / "next"), 2, init="stage:10", base=base,
+                  **{"stage.init_optimizer_from": "stage:9"})
     tr = run_stage(shards, str(tmp_path / "next"), 2, init="stage:10", base=base,
-                   **{"stage.init_optimizer_from": "stage:9"})
+                   **{"stage.init_optimizer_from": "stage:9", "stage.init_from_unfinished": True})
     assert max(st["t"] for st in tr.opt.state.values()) == 4
     log = open(tmp_path / "next" / "train.log").read()
     assert f"weights from {tmp_path / 'stage10'}" in log and "optimizer state and loss scale from" in log

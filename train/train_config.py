@@ -11,6 +11,9 @@ the environment except through `load_config`, which applies, in order:
     BUDGIE2_TRAIN_OVERRIDES  a JSON object (or the path of a JSON file) of TrainConfig fields; "stage.<field>" keys set
                              fields of the stage, "stage.kd.<field>" of its KD block
 
+A later source wins: an override of output_dir, data_dir or compile beats the environment variable. (run_stage.sh watches
+BUDGIE2_OUTPUT_DIR for its log and crash count: move a run it launches with that variable, not with an override.)
+
 A stage is data: its length phases, its tokens per step (and a batch ramp), its depth (a growth table), its category
 mix over the stage (interpolated), its LR points (piecewise linear: warm-up, constant, decay are just points), its
 stochastic-depth schedule, where it starts from, and its distillation block. Adding a stage is adding an entry to
@@ -88,6 +91,8 @@ class Stage:
     init_from: None (a fresh model), a checkpoint directory, or "stage:<name>" (the newest checkpoint of that stage's
         default output directory, default_output_dir, or that directory itself where it is a bare model such as an
         average). Only used when the stage's own output directory has no checkpoint to resume.
+    init_from_unfinished: allow "stage:<name>" (init_from or init_optimizer_from) to take a checkpoint short of that
+        stage's last step; otherwise the start is refused (the depth and LR chain would be off).
     init_optimizer_state: take the optimizer moments (the Engram store's too) and loss scale from init_from (else they
         start fresh).
     init_optimizer_from: with init_optimizer_state, take them from this checkpoint (or "stage:<name>") instead: for a
@@ -113,6 +118,7 @@ class Stage:
     growth_warmup_steps: int = 0
     drop_path: tuple = ()
     init_from: str | None = None
+    init_from_unfinished: bool = False
     init_optimizer_state: bool = False
     init_optimizer_from: str | None = None
     pool_dir: str | None = None
@@ -366,13 +372,15 @@ def _rope_start(name):
     raise ValueError(f"stage {name} has no phase of {ROPE_1M['original_max_position_embeddings']} tokens")
 
 
-STAGES.update({n: _ported(n) for n in ("2", "2b", "3", "4", "5", "6", "7")})
+# save_interval / keep_checkpoints below are Budgie 1's (its steps); the other stages use TrainConfig's 500 and 10.
+STAGES.update({n: _ported(n) for n in ("2", "2b", "3", "4", "5", "6")})
+STAGES["7"] = _ported("7", save_interval=200)
 # YaRN x8 over 128k from stage 8's first 128k step on, and in every later stage from its first step (Budgie 1).
-STAGES["8"] = _ported("8", model={"rope_extension": ROPE_1M}, rope_from_step=_rope_start("8"))
+STAGES["8"] = _ported("8", model={"rope_extension": ROPE_1M}, rope_from_step=_rope_start("8"), save_interval=50)
 # Stage 9 (CPT) keeps its last 16 checkpoints, 250 steps apart as in Budgie 1: stage 10 averages them.
 STAGES["9"] = _ported("9", model={"rope_extension": ROPE_1M}, keep_checkpoints=16, save_interval=250)
-for _n in ("11", "12a", "12b", "14"):
-    STAGES[_n] = _ported(_n, model={"rope_extension": ROPE_1M})
+for _n, _save, _keep in (("11", 25, 30), ("12a", 250, None), ("12b", 250, None), ("14", 100, None)):
+    STAGES[_n] = _ported(_n, model={"rope_extension": ROPE_1M}, save_interval=_save, keep_checkpoints=_keep)
 # Stage 11 starts from the average (stage 10: weights only) with stage 9's last optimizer state and loss scale.
 STAGES["11"] = dataclasses.replace(STAGES["11"], init_optimizer_from="stage:9")
 
@@ -582,7 +590,7 @@ def load_config(stage=None, overrides=None):
         node[last] = v
     _set_fields(st, nested, "stage")
     plain = {k: (_tuples(v) if isinstance(v, list) else v) for k, v in raw.items() if not k.startswith("stage.")}
-    unknown = sorted(set(plain) - {f.name for f in dataclasses.fields(TrainConfig)})
+    unknown = sorted(set(plain) - {f.name for f in dataclasses.fields(TrainConfig) if f.name != "stage"})
     if unknown:
         raise KeyError(f"overrides: TrainConfig has no field(s) {unknown}")
-    return TrainConfig(**top, **plain)
+    return TrainConfig(**{**top, **plain})

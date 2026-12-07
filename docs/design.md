@@ -89,7 +89,8 @@ In rough order of need:
    every KDA layer), CUDA-graph capture of the layer stack (`cuda_graphs`, off by default: 1.8x for a one-row micro-batch
    but no recompute, so below the planned step), and selective recompute with the micro-batch planned per shape
    (`train/recompute.py`: stage 1 ran at 8.5k / 4.9k / 3.15k tokens/s at 4 x 1,024 / 7 x 2,048 / 10 x 4,096, about 7.4 days
-   for the 22,000-step schedule; after the fused kernels / optimizer / head-loss pass 11.3k / 6.0k / 3.8k, about 6.05 days). Host activation offload was measured slower than recompute and dropped. What is left is
+   for the 22,000-step schedule then planned; after the fused kernels / optimizer / head-loss pass 11.3k / 6.0k / 3.8k,
+   about 6.05 days. That schedule is superseded by the staged plan; time estimates are in [stages.md](stages.md)). Host activation offload was measured slower than recompute and dropped. What is left is
    the layers themselves (KDA, CSA, HCA kernels) and CPU-bound launch overhead at small micro-batches.
 3. **Teacher servers and the stop rule.** The 3060 on this machine serves Qwen3.5-0.8B-4B; Qwen4-35B-A3B needs an sm70
    llama.cpp build on `second`. The stop rule needs the teacher's held-out CE (`teacher_server.py ce --ids eval_set.npy`,

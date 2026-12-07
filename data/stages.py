@@ -175,8 +175,10 @@ EVAL_SOURCES = ("tinystories", "simplestories", "babylm", "simplewiki", "finephr
 
 for _name in PLAN_STAGES:
     STAGES[_name] = _from_plan(_name)
-STAGES["14"]["repeat_ok"] = ("sft_identity",)      # 0.34M tokens of templated identity chats, read ~2.4 times (Budgie 1
-                                                    # allowed the same: POOL_REPEAT_OK)
+# Stage 14's repeats. sft_identity: 0.34M tokens of templated identity chats, read ~3.4 times (Budgie 1 allowed the same:
+# POOL_REPEAT_OK). sft_synth: Budgie 1 read it once, but its 0.224B stage gave 9% of the tokens to image chat; Budgie 2
+# keeps the 0.224B and has no image trainer, so that share is general SFT again (sft_synth) and it is read ~1.39 times.
+STAGES["14"]["repeat_ok"] = ("sft_identity", "sft_synth")
 
 
 def stage(name):
