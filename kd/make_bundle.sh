@@ -17,5 +17,7 @@ dir=$1
 mkdir -p "$dir/kd" "$dir/tokenizer"
 cp "$root"/kd/*.py "$root"/kd/serve_teacher.sh "$dir/kd/"
 cp "$root/vocab_map.py" "$root/configuration_budgie2.py" "$dir/"
+cp "$root/kd/windows/start_teacher.bat" "$dir/"                 # the Windows PC's launcher (CRLF, kept as is)
+chmod +x "$dir/start_teacher.bat"      # Samba refuses to let Windows run a share file without the execute bit
 cp "$root/tokenizer/student_to_qwen.npy" "$root/tokenizer/qwen_to_student.npy" "$dir/tokenizer/"
 echo "teacher bundle in $dir ($(du -sh "$dir" | cut -f1))"

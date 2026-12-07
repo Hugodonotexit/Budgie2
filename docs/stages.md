@@ -45,10 +45,10 @@ what the phase would cost at the same speed if it fitted.
    **Before building stage 5's pool**, decide about long documents ("What Budgie 1 did that is not here", first row):
    a pool cannot be changed under a run that started on it.
 
-2. Launch as stage 1 is launched (docs/training.md), with `BUDGIE2_STAGE` and **without the `stage.kd.*` overrides**.
-   Distillation is stage 1's: later stages pin alpha to 0 and then build no teacher client, so a copied
-   `stage.kd.enabled` / `addresses` / `row_fraction` does nothing (an override of `stage.kd.alpha_points` would turn it
-   on again):
+2. Launch as stage 1 is launched (docs/training.md), with `BUDGIE2_STAGE`. **Distillation runs in every stage**
+   (since 2026-12-08): keep the `stage.kd.*` overrides and alpha stays at `KD_ALPHA_FLOOR` (0.3) from the stage's first step
+   to its last, except at steps whose rows are longer than `stage.kd.max_seq_len` (4,096: what the teacher servers read),
+   where no teacher is asked. Without `stage.kd.enabled` the stage trains without distillation:
 
        BUDGIE2_STAGE=2 BUDGIE2_LOCK_WAIT=1 \
        BUDGIE2_TRAIN_OVERRIDES='{"compile": true, "compile_mode": "max-autotune-no-cudagraphs", "model_config": {"engram_offload": true}}' \

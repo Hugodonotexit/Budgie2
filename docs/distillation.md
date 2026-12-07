@@ -252,6 +252,11 @@ it.
 
 ## Alpha schedule and stop rule
 
+**What the trainer does (since 2026-12-08)** is set by `stage.kd` (docs/training.md, "Distillation"), not by the class
+below: alpha ramps 1 -> 0.3 over stage 1's first 10,000 steps and stays at 0.3 (`train_config.KD_ALPHA_FLOOR`) there and in
+every later stage, the stop rule is off, and steps with rows over 4,096 tokens ask no teacher. Statements elsewhere in this
+file that distillation ends at step 10,000 describe the plan before that.
+
 `KDSchedule(ramp_tokens, teacher_ce, margin=0, patience=2, min_tokens=0)`:
 
 * `alpha(tokens) = 1 - tokens / ramp_tokens`, clamped to [0, 1]: pure distillation at the start, the next-token loss

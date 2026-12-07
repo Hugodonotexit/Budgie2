@@ -601,3 +601,72 @@ def test_pool_outage_costs_one_wait_not_one_per_request():
         later = time.monotonic() - t0
         assert not out["valid"].any() and pool.stats()["rows_dropped"] == 18
         assert first >= 0.4 and later < 0.25
+
+
+def test_tune_socket_sets_keepalive_and_user_timeout():
+    import socket
+    from budgie2.kd.teacher_server import tune_socket
+    with socket.socket() as sock:
+        tune_socket(sock, (7, 3, 2), 45.0)
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            got = [sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, n)) for n in ("TCP_KEEPIDLE", "TCP_KEEPINTVL", "TCP_KEEPCNT")]
+            assert got == [7, 3, 2]
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 45000
+
+
+def test_stall_limit_follows_the_members_rate_and_is_capped():
+    pool = TeacherPool([], b"k", stall_seconds=300.0, stall_floor=45.0, stall_factor=8.0, stall_unmeasured=120.0)
+    cv = threading.Condition()
+    member = type("M", (), {"rate": None, "pending": {}, "cv": cv})()
+    assert pool.stall_limit(member) == 120.0                            # not measured yet
+    member.rate = 1000.0
+    member.pending = {0: np.zeros((4, 1024), np.int32)}                 # 4096 tokens: 4.1 s of work -> 33 s -> the floor
+    assert pool.stall_limit(member) == 45.0
+    member.pending = {i: np.zeros((8, 1024), np.int32) for i in range(10)}   # 82k tokens: 8 * 82 s, capped at 300
+    assert pool.stall_limit(member) == 300.0
+    member.rate = 2000.0
+    member.pending = {i: np.zeros((8, 1024), np.int32) for i in range(3)}    # 24.6k tokens: 8 * 12.3 s = 98 s
+    assert abs(pool.stall_limit(member) - 8 * 24576 / 2000.0) < 1e-9
+
+
+def test_pool_gives_a_hung_server_s_rows_to_the_others_within_the_stall_limit():
+    """A server that accepts, says hello and then never answers (a frozen machine whose TCP connection stays open): its
+    rows are re-sent to the working one after stall_unmeasured seconds, not after stall_seconds (300)."""
+    release = threading.Event()
+
+    def hung(ids):
+        release.wait(60)
+        return fake_teacher(ids)
+
+    good, stuck = start_server(teacher=slow_teacher(1e-5), name="good"), start_server(teacher=hung, name="stuck")
+    with TeacherPool([good.address, stuck.address], b"test-key", retry=0.05, stall_seconds=300.0,
+                     stall_floor=0.5, stall_unmeasured=1.0) as pool:
+        ids = np.arange(8 * 50).reshape(8, 50)
+        t0 = time.time()
+        out = pool.result(pool.submit(ids))
+        elapsed = time.time() - t0
+        assert (out["ids"][..., 0] == ids).all() and out["valid"].all() and (out["teacher"] == 0).all()
+        assert 0.8 < elapsed < 15                                       # waited about stall_unmeasured, not minutes
+    release.set()
+    good.close(), stuck.close()
+
+
+def test_serve_writes_a_ready_line_and_survives_an_unwritable_event_file(tmp_path, capsys):
+    from budgie2.kd.teacher_server import append_event, run_until_interrupted
+    append_event(str(tmp_path / "pc.log"), "ready: serving x on port 1")
+    append_event(str(tmp_path / "pc.log"), "again")
+    lines = (tmp_path / "pc.log").read_text().splitlines()
+    assert len(lines) == 2 and lines[0].endswith("ready: serving x on port 1")
+    append_event(str(tmp_path / "no" / "dir.log"), "x")                  # unwritable: reported, not raised
+    assert "cannot write" in capsys.readouterr().out
+    append_event(None, "x")
+    server = TeacherServer(fake_teacher, ("127.0.0.1", 0), b"test-key", name="loop")
+    runner = threading.Thread(target=run_until_interrupted, args=(server,), daemon=True)
+    runner.start()
+    with TeacherClient(server.address, b"test-key", retry=0.05, timeout=20) as client:
+        assert client(np.zeros((1, 2), np.int64))["ids"].shape == (1, 2, 2)
+    server.close()
+    runner.join(10)
+    assert not runner.is_alive()

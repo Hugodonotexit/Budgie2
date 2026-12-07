@@ -20,7 +20,7 @@ from budgie2.data import pools, reader, stages
 from budgie2.data.budgie1_plan import PLAN
 from budgie2.train import checkpointing, data, growth, synthetic, train
 from budgie2.train.average import average_last
-from budgie2.train.train_config import ROPE_1M, STAGES, default_output_dir, load_config, piecewise
+from budgie2.train.train_config import KD_ALPHA_FLOOR, ROPE_1M, STAGES, default_output_dir, load_config, piecewise
 
 PORTED = stages.PLAN_STAGES
 CHAIN = ("1", "2", "2b", "3", "4", "5", "6", "7", "8", "9", "11", "12a", "12b", "14")
@@ -111,8 +111,10 @@ def test_chaining_kd_and_per_stage_settings():
     for name in PORTED:
         st = STAGES[name]
         assert st.init_optimizer_state and st.csa_dense_steps == 0 and not st.drop_path
-        assert not st.kd.enabled and all(alpha == 0.0 for _, alpha in st.kd.alpha_points)
-    assert STAGES["1"].csa_dense_steps == 1000 and STAGES["1"].kd.alpha_points == ((0, 1.0), (10_000, 0.0))
+        # off until a launch enables it; then the floor from the first step to the last, and no stop rule
+        assert not st.kd.enabled and st.kd.alpha_points == ((0, KD_ALPHA_FLOOR),) and not st.kd.stop_on_teacher_ce
+    assert STAGES["1"].csa_dense_steps == 1000 and STAGES["1"].kd.alpha_points == ((0, 1.0), (10_000, KD_ALPHA_FLOOR))
+    assert KD_ALPHA_FLOOR == 0.3 and not STAGES["1"].kd.stop_on_teacher_ce
     assert not STAGES["1"].kd.enabled
     # Budgie 1's save intervals; stage 9 keeps 16 for the average, stage 11 keeps 30 as Budgie 1 did
     assert {n: STAGES[n].save_interval for n in CHAIN if STAGES[n].save_interval} == {

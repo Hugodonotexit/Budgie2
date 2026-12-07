@@ -3,12 +3,15 @@ C compiler (skipped without gcc or the llama.cpp checkout). The model itself is 
 (docs/distillation.md: `teacher_server.py ppl` and `bench`), not here: it needs 36 GB of GGUF and minutes to load."""
 
 import ctypes
+import os
 import pathlib
 import shutil
 import subprocess
+import types
 
 import pytest
 
+from budgie2.kd import teacher_llamacpp as T
 from budgie2.kd.teacher_llamacpp import DEFAULT_LIB, BuftOverride, ContextParams, ModelParams
 
 INCLUDE = pathlib.Path(DEFAULT_LIB).parents[2] / "include"
@@ -76,3 +79,66 @@ def test_llamacpp_teacher_on_english_text():
     both = in_top.any(-1) & valid
     picked = (in_top * out["logp"].float()).sum(-1)
     assert torch.allclose(picked[both], out["target_logp"][both], atol=2e-2)     # fp16 top-k against fp32 target
+
+
+# ---- the Windows build of llama.cpp, checked from Linux (2026-12-08) ----
+
+
+@pytest.mark.skipif(not (shutil.which("x86_64-w64-mingw32-gcc") and (INCLUDE / "llama.h").exists()), reason="needs mingw-w64 and llama.h")
+def test_struct_layouts_match_llama_h_under_the_windows_abi(tmp_path):
+    """Compile-time asserts (nothing is run): the 64-bit Windows data model (LLP64, MSVC-compatible layout) puts every
+    field where the ctypes mirrors put it."""
+    lines = ["#include <stddef.h>", "#include <stdbool.h>", '#include "llama.h"']
+    for cname, struct in STRUCTS.items():
+        lines.append(f'_Static_assert(sizeof(struct {cname}) == {ctypes.sizeof(struct)}, "size of {cname}");')
+        for field, _ in struct._fields_:
+            lines.append(f'_Static_assert(offsetof(struct {cname}, {field}) == {getattr(struct, field).offset}, "{cname}.{field}");')
+    (tmp_path / "layout.c").write_text("\n".join(lines) + "\n")
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-c", "-I", str(INCLUDE), "-I", str(GGML_INCLUDE), str(tmp_path / "layout.c"),
+                    "-o", str(tmp_path / "layout.o")], check=True)
+
+
+def _fake(commit, model=None, context=None):
+    return types.SimpleNamespace(commit=commit, llama_model_default_params=model, llama_context_default_params=context)
+
+
+def test_check_build_refuses_other_commits_and_shifted_defaults(monkeypatch):
+    monkeypatch.delenv(T.CHECK_ENV, raising=False)
+    with pytest.raises(RuntimeError, match="not 7258196"):
+        T.check_build(_fake("deadbee"), "x/llama.dll")
+    monkeypatch.setenv(T.CHECK_ENV, "0")
+    T.check_build(_fake("deadbee"), "x/llama.dll")                     # the escape hatch
+    monkeypatch.delenv(T.CHECK_ENV)
+    good_m, good_c = T.ModelParams(**{**dict.fromkeys([f for f, _ in T.ModelParams._fields_], 0), **T.MODEL_DEFAULTS}), \
+        T.ContextParams(**{**dict.fromkeys([f for f, _ in T.ContextParams._fields_], 0), **T.CONTEXT_DEFAULTS})
+    T.check_build(_fake("7258196bf", lambda: good_m, lambda: good_c), "x/llama.dll")          # the official release
+    T.check_build(_fake("unknown", lambda: good_m, lambda: good_c), "x/llama.dll")      # a source copy without git history
+    T.check_build(_fake("", lambda: good_m, lambda: good_c), "x/llama.dll")
+    good_m.lazy_mode = 0                                               # a field moved: a neighbour's value lands here
+    with pytest.raises(RuntimeError, match="lazy_mode"):
+        T.check_build(_fake("7258196bf", lambda: good_m, lambda: good_c), "x/llama.dll")
+
+
+def test_ensure_backends_loads_from_the_library_folder_only_when_none_are_registered():
+    class G:
+        def __init__(self, n): self.n, self.path = n, None
+        def ggml_backend_reg_count(self): return self.n
+        def ggml_backend_load_all_from_path(self, p): self.path = p
+    g = G(2); T.ensure_backends(g, "/x"); assert g.path is None
+    g = G(0)
+    with pytest.raises(RuntimeError, match="no ggml backend library"):
+        T.ensure_backends(g, "/x")
+    assert g.path == b"/x"
+
+
+@pytest.mark.skipif(not os.path.exists(T.DEFAULT_LIB), reason="needs the Linux build")
+def test_windows_branch_on_dll_named_copies_of_the_linux_build(tmp_path, monkeypatch):
+    """The Windows code path of load_library (PATH, KMP, DLL names llama.dll / ggml.dll / ggml-base.dll) against links
+    named like the release's files."""
+    src = pathlib.Path(T.DEFAULT_LIB).parent
+    for dll, so in (("llama.dll", "libllama.so"), ("ggml.dll", "libggml.so"), ("ggml-base.dll", "libggml-base.so")):
+        os.symlink(src / so, tmp_path / dll)
+    monkeypatch.delenv("KMP_DUPLICATE_LIB_OK", raising=False)
+    lib = T.load_library(str(tmp_path / "llama.dll"), platform="win32")
+    assert lib.commit.startswith(T.LLAMA_COMMIT) and lib.cpu_buffer_type
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(tmp_path) and os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"

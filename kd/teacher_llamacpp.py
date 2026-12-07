@@ -19,7 +19,9 @@ the second half of each chunk scored) through the same evaluation path, to check
 """
 
 import ctypes
+import glob
 import os
+import sys
 import time
 
 import numpy as np
@@ -37,6 +39,18 @@ EXPERTS_REGEX = r"\.ffn_(up|down|gate|gate_up)_(ch|)exps"
 PROCESS_DECODE = 1                    # enum llama_process_type
 N_POS = 4                             # GGML_MROPE_SECTIONS: positions per entry for M-RoPE models (text uses the first)
 LOG_WARN = 3                          # enum ggml_log_level
+LLAMA_TAG, LLAMA_COMMIT = "b13023", "7258196"      # the llama.cpp build the layouts below mirror (release b13023)
+CHECK_ENV = "BUDGIE2_LLAMA_CHECK"     # "0": skip the build check (the commit is then only logged)
+# What llama_model_default_params() / llama_context_default_params() return in that build: a layout that differs
+# (a field added, removed, reordered, or a different ABI) shifts these values, which check_build compares.
+MODEL_DEFAULTS = {"n_gpu_layers": -1, "split_mode": 1, "load_mode": -1, "lazy_mode": 1, "main_gpu": 0,
+                  "vocab_only": False, "check_tensors": False, "use_extra_bufts": True, "no_host": False,
+                  "no_alloc": False, "load_mtp": False}
+CONTEXT_DEFAULTS = {"n_ctx": 512, "n_batch": 2048, "n_ubatch": 512, "n_seq_max": 1, "rope_scaling_type": -1,
+                    "pooling_type": -1, "attention_type": -1, "flash_attn_type": -1, "yarn_ext_factor": -1.0,
+                    "yarn_attn_factor": -1.0, "yarn_beta_fast": -1.0, "yarn_beta_slow": -1.0, "type_k": 1, "type_v": 1,
+                    "embeddings": False, "offload_kqv": True, "no_perf": True, "op_offload": True, "swa_full": True,
+                    "kv_unified": False}
 
 c_bool, c_int, c_i32, c_u32, c_float, c_size, c_ptr = (ctypes.c_bool, ctypes.c_int, ctypes.c_int32, ctypes.c_uint32,
                                                        ctypes.c_float, ctypes.c_size_t, ctypes.c_void_p)
@@ -80,6 +94,7 @@ SIGNATURES = {
     "llama_model_default_params": (ModelParams, []),
     "llama_context_default_params": (ContextParams, []),
     "llama_model_load_from_file": (c_ptr, [ctypes.c_char_p, ModelParams]),
+    "llama_model_load_from_splits": (c_ptr, [ctypes.POINTER(ctypes.c_char_p), c_size, ModelParams]),
     "llama_init_from_model": (c_ptr, [c_ptr, ContextParams]),
     "llama_model_free": (None, [c_ptr]),
     "llama_free": (None, [c_ptr]),
@@ -103,17 +118,93 @@ SIGNATURES = {
 }
 
 
-def load_library(path=None):
-    """libllama.so with the signatures above, and ggml_backend_cpu_buffer_type from libggml-cpu.so next to it."""
-    path = path or os.environ.get(LIB_ENV) or DEFAULT_LIB
-    lib = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+def _lib_names(win):
+    """(llama, ggml, ggml-base) library file names: llama.dll, ggml.dll, ggml-base.dll (the official Windows
+    release, a GGML_BACKEND_DL build) or libllama.so, libggml.so, libggml-base.so."""
+    return ("llama.dll", "ggml.dll", "ggml-base.dll") if win else ("libllama.so", "libggml.so", "libggml-base.so")
+
+
+def load_library(path=None, platform=None):
+    """libllama (the file BUDGIE2_LLAMA_LIB / `path` names) with the signatures above; lib.cpu_buffer_type is the CPU
+    buffer type (ggml_backend_cpu_buffer_type, which lives in libggml-base next to it on both platforms), lib.base the
+    libggml-base handle. A build whose backends are separate libraries (the Windows release; ggml's GGML_BACKEND_DL) has
+    none registered yet: they are loaded from the same folder (ggml_backend_load_all_from_path), not from the folder of
+    python.exe and the current directory, which is where ggml's own search would look. Raises RuntimeError when
+    check_build finds a build other than LLAMA_COMMIT."""
+    win = (platform or sys.platform) == "win32"
+    path = os.path.abspath(path or os.environ.get(LIB_ENV) or DEFAULT_LIB)
+    folder = os.path.dirname(path)
+    names = _lib_names(win)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{path} (the llama.cpp library; set {LIB_ENV})")
+    keep = []                                              # handles that must outlive this call
+    # Windows: winmode=0 is the classic DLL search, PATH included, so a source build finds the CUDA toolkit's cudart / cublas
+    # as llama-cli.exe does (Python's default search for a loaded DLL's dependencies skips PATH). Ignored on Linux.
+    how = {"mode": ctypes.RTLD_GLOBAL, **({"winmode": 0} if win else {})}
+    if win:
+        # ggml loads each backend DLL with a plain LoadLibraryW, whose dependencies (cudart64_*.dll, cublas*.dll, ggml-base.dll,
+        # libomp.dll) are looked up in python.exe's folder, system32, the current directory and PATH, never next to the
+        # DLL: PATH covers that. add_dll_directory and the preload cover ctypes' own loads and a modified search order.
+        os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            keep.append(os.add_dll_directory(folder))
+        # LLVM's OpenMP runtime (libomp.dll, ggml's) next to torch's Intel one aborts at load without this.
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+        for pattern in ("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll"):
+            for dep in sorted(glob.glob(os.path.join(folder, pattern))):
+                keep.append(ctypes.CDLL(dep, winmode=0))
+    base = ctypes.CDLL(os.path.join(folder, names[2]), **how)
+    base.ggml_backend_cpu_buffer_type.restype, base.ggml_backend_cpu_buffer_type.argtypes = c_ptr, []
+    base.ggml_commit.restype = ctypes.c_char_p
+    lib = ctypes.CDLL(path, **how)
+    ggml = ctypes.CDLL(os.path.join(folder, names[1]), **how)
+    ggml.ggml_backend_reg_count.restype, ggml.ggml_backend_reg_count.argtypes = c_size, []
+    ggml.ggml_backend_load_all_from_path.restype, ggml.ggml_backend_load_all_from_path.argtypes = None, [ctypes.c_char_p]
+    lib._keep, lib.base, lib.ggml = keep, base, ggml
+    lib.commit = (base.ggml_commit() or b"").decode()
+    check_build(lib, path)                                 # before any struct is passed or returned by value
     for name, (res, args) in SIGNATURES.items():
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = res, args
-    cpu = ctypes.CDLL(os.path.join(os.path.dirname(path), "libggml-cpu.so"), mode=ctypes.RTLD_GLOBAL)
-    cpu.ggml_backend_cpu_buffer_type.restype, cpu.ggml_backend_cpu_buffer_type.argtypes = c_ptr, []
-    lib.cpu_buffer_type = cpu.ggml_backend_cpu_buffer_type()
+    lib.cpu_buffer_type = base.ggml_backend_cpu_buffer_type()
+    ensure_backends(ggml, folder)
     return lib
+
+
+def ensure_backends(ggml, folder):
+    """Registers the backends of a build whose backends are separate libraries (none are registered after loading
+    libllama): llama_backend_init would search python.exe's folder and the current directory, so they are loaded from
+    `folder` first. A statically linked build (the Linux one) has them registered already and nothing happens."""
+    if not ggml.ggml_backend_reg_count():
+        ggml.ggml_backend_load_all_from_path(folder.encode())
+        if not ggml.ggml_backend_reg_count():
+            raise RuntimeError(f"no ggml backend library (ggml-cpu-*.dll, ggml-cuda.dll) in {folder}")
+
+
+def check_build(lib, path):
+    """Refuses a libllama other than the build the struct layouts above mirror (LLAMA_TAG, commit LLAMA_COMMIT):
+    1. ggml_commit() (the commit in ggml-base, "7258196bf" in the official release, "7258196" in a local build) must
+       start with LLAMA_COMMIT; "unknown" (a build from a source copy without git history) passes this step and relies on
+       the next one; 2. the two default-parameter structs the library returns must hold the values of that
+       build (MODEL_DEFAULTS, CONTEXT_DEFAULTS), which shifts when a field is added, removed or moved or the ABI
+       differs. BUDGIE2_LLAMA_CHECK=0 skips both (the commit is still logged). The first check comes first because
+       a library whose struct is larger than ours would write past the buffer ctypes gives it."""
+    ok_commit = lib.commit.startswith(LLAMA_COMMIT)
+    unknown = lib.commit in ("", "unknown")                # a build from a source copy without git history
+    print(f"llama.cpp {path}: ggml commit {lib.commit or '?'} (expected {LLAMA_COMMIT}, {LLAMA_TAG})", flush=True)
+    if os.environ.get(CHECK_ENV) == "0":
+        return
+    if not ok_commit and not unknown:
+        raise RuntimeError(f"{path} is llama.cpp commit {lib.commit}, not {LLAMA_COMMIT} ({LLAMA_TAG}), "
+                           f"whose struct layouts kd/teacher_llamacpp.py mirrors; build that commit "
+                           f"(or {CHECK_ENV}=0 at your own risk)")
+    lib.llama_model_default_params.restype, lib.llama_model_default_params.argtypes = ModelParams, []
+    lib.llama_context_default_params.restype, lib.llama_context_default_params.argtypes = ContextParams, []
+    for what, struct, want in (("llama_model_params", lib.llama_model_default_params(), MODEL_DEFAULTS),
+                               ("llama_context_params", lib.llama_context_default_params(), CONTEXT_DEFAULTS)):
+        bad = {k: (getattr(struct, k), v) for k, v in want.items() if getattr(struct, k) != v}
+        if bad:
+            raise RuntimeError(f"{path}: {what} defaults differ from the mirrored layout (field: got, expected): {bad}")
 
 
 @LOG_CALLBACK
@@ -135,9 +226,12 @@ class LlamaCpp:
 
     def __init__(self, gguf, lib=None, n_ctx=4096, n_batch=1024, n_ubatch=512, n_gpu_layers=-1, cpu_moe=0,
                  cpu_tensors=("per_layer_token_embd",), n_threads=None, flash_attn=-1, verbose=False):
-        if not os.path.exists(gguf):
-            raise FileNotFoundError(gguf)
+        paths = [g for g in gguf.split(";") if g] if isinstance(gguf, str) else list(gguf)
+        for p in paths:
+            if not os.path.exists(p):
+                raise FileNotFoundError(p)
         self.lib = lib = load_library(lib)
+        self.paths = paths
         if not verbose:
             lib.llama_log_set(_quiet_log, None)
         lib.llama_backend_init()
@@ -152,7 +246,11 @@ class LlamaCpp:
         mp = lib.llama_model_default_params()
         mp.n_gpu_layers = n_gpu_layers
         mp.tensor_buft_overrides = ctypes.cast(self._overrides, c_ptr) if patterns else None
-        self.model = lib.llama_model_load_from_file(gguf.encode(), mp)
+        if len(paths) == 1:               # a split model: llama.cpp derives the other shards' names from this one's
+            self.model = lib.llama_model_load_from_file(paths[0].encode(), mp)
+        else:                             # the shards in order, wherever they are (no sibling naming, no symlinks)
+            shards = (ctypes.c_char_p * len(paths))(*[p.encode() for p in paths])
+            self.model = lib.llama_model_load_from_splits(shards, len(paths), mp)
         if not self.model:
             raise RuntimeError(f"llama.cpp could not load {gguf}")
         cp = lib.llama_context_default_params()
@@ -232,7 +330,7 @@ class LlamaCppTeacher:
         self.maps = maps or load_maps()
         if self.llama.n_vocab > self.maps.qwen_rows:
             raise ValueError(f"{gguf} has {self.llama.n_vocab} tokens; the maps cover {self.maps.qwen_rows}")
-        self.name = os.path.basename(gguf).split("-0000")[0].removesuffix(".gguf")
+        self.name = os.path.basename(self.llama.paths[0]).split("-0000")[0].removesuffix(".gguf")
 
     def __call__(self, student_ids):
         """Budgie ids [B, T] -> the dict of torch tensors on map_device (as Teacher.__call__)."""

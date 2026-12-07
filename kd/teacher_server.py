@@ -52,7 +52,7 @@ import socket
 import threading
 import time
 from multiprocessing import AuthenticationError
-from multiprocessing.connection import Client, Listener, wait
+from multiprocessing.connection import Client, Connection, Listener, answer_challenge, deliver_challenge, wait
 
 import numpy as np
 
@@ -170,6 +170,18 @@ class TeacherError(RuntimeError):
     """The server failed a request (the message says why)."""
 
 
+def tune_socket(sock, keepalive=(10, 5, 3), user_timeout=60.0):
+    """Keepalive probes (idle s, interval s, count) and, where the platform has it, TCP_USER_TIMEOUT on a socket, so that a
+    peer that vanished without a FIN or RST breaks the connection in about idle + interval * count seconds instead of
+    never (a blocked send or recv then raises OSError)."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    idle, interval, count = keepalive
+    for name, value in (("TCP_KEEPIDLE", idle), ("TCP_KEEPINTVL", interval), ("TCP_KEEPCNT", count),
+                        ("TCP_USER_TIMEOUT", int(user_timeout * 1000))):
+        if hasattr(socket, name):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), int(value))
+
+
 class TeacherClient:
     """A connection to one teacher server.
 
@@ -180,11 +192,18 @@ class TeacherClient:
     up without the caller noticing more than the delay. result() raises TimeoutError after `timeout` s (None: wait
     forever) and TeacherError if the server failed the request.
 
+    A server that dies without closing its connection (power cut, cable, a frozen machine) is noticed by TCP keepalive
+    probes (`keepalive` = idle s, interval s, count: 10, 5, 3 = about 25 s) and TCP_USER_TIMEOUT (`user_timeout`, s: unsent
+    data unacknowledged that long drops the connection); a connect to a machine that is off gives up after
+    `connect_timeout` s instead of the operating system's two minutes. Then the thread reconnects as for any drop.
+
     For the pool: `connected`, the server's `name`, `rate`, a running average of its tokens/s from the compute times it
     reports (None until the first answer), and `last_progress`, when it last answered (or became busy, or connected)."""
 
-    def __init__(self, address, authkey=None, depth=2, retry=2.0, timeout=900.0):
+    def __init__(self, address, authkey=None, depth=2, retry=2.0, timeout=900.0, connect_timeout=5.0, keepalive=(10, 5, 3),
+                 user_timeout=60.0):
         self.address, self.authkey = tuple(address), authkey or authkey_from_env()
+        self.connect_timeout, self.keepalive, self.user_timeout = connect_timeout, keepalive, user_timeout
         self.depth, self.retry, self.timeout = int(depth), float(retry), timeout
         self.cv = threading.Condition()
         self.pending = collections.OrderedDict()   # ticket -> ids, until answered
@@ -253,10 +272,28 @@ class TeacherClient:
         """Teacher outputs for ids [B, T], waiting for them."""
         return self.result(self.submit(ids))
 
+    def _open(self):
+        """What Client(address, authkey) does (the same handshake order), with a connect timeout and keepalive on the socket."""
+        sock = socket.create_connection(self.address, timeout=self.connect_timeout)
+        sock.settimeout(None)
+        try:
+            tune_socket(sock, self.keepalive, self.user_timeout)
+            conn = Connection(sock.detach())
+        except BaseException:
+            sock.close()
+            raise
+        try:
+            answer_challenge(conn, self.authkey)
+            deliver_challenge(conn, self.authkey)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
     def _connect(self):
         while not self.closed:
             try:
-                conn = Client(self.address, authkey=self.authkey)
+                conn = self._open()
                 if not conn.poll(30):
                     raise EOFError("no hello from the server")
                 kind, info = conn.recv()
@@ -357,7 +394,7 @@ class TeacherPool:
     measured ones), so all blocks take about as long. result() collects the blocks into one teacher result and adds
     "teacher" [B] int16, the index in `members` of the server that scored each row (-1: none).
 
-    A server that drops out (its connection breaks, or it has work and has not answered for stall_seconds: a hung
+    A server that drops out (its connection breaks, or it has work and has not answered for stall_limit() seconds: a hung
     process or machine) loses its unanswered blocks to the servers still up; one that comes back, or a new one added
     with add(), gets rows from the next request on. If no server is up for wait_for_teacher seconds, the rows still
     unscored come back with valid False, so the trainer goes on with the next-token loss alone; so do rows that
@@ -365,10 +402,11 @@ class TeacherPool:
     different k are padded to the largest)."""
 
     def __init__(self, addresses, authkey=None, depth=2, retry=2.0, wait_for_teacher=60.0, stall_seconds=300.0,
-                 max_errors=3):
+                 max_errors=3, stall_floor=45.0, stall_factor=8.0, stall_unmeasured=120.0):
         self.authkey = authkey or authkey_from_env()
         self.depth, self.retry = int(depth), float(retry)
         self.wait_for_teacher, self.stall_seconds, self.max_errors = wait_for_teacher, stall_seconds, max_errors
+        self.stall_floor, self.stall_factor, self.stall_unmeasured = stall_floor, stall_factor, stall_unmeasured
         self.members = []
         self.rows_served = []                      # rows scored by each member, for logging
         self.rows_dropped = 0                      # rows that got no teacher at all
@@ -428,10 +466,19 @@ class TeacherPool:
     def _stalled(self, m):
         if not m.connected:
             return True
-        if time.monotonic() - m.last_progress > self.stall_seconds:
+        if time.monotonic() - m.last_progress > self.stall_limit(m):
             m.reset()                              # it stopped answering: reconnect it from scratch
             return True
         return False
+
+    def stall_limit(self, m):
+        """Seconds a member may hold work without answering before it counts as hung: stall_factor times the time its
+        outstanding tokens take at its measured rate (at least stall_floor; stall_unmeasured before it has answered
+        once), never more than stall_seconds. A dead machine thus costs a minute or so, not the full five."""
+        with m.cv:
+            tokens = sum(ids.size for ids in m.pending.values())
+        wait_s = max(self.stall_floor, self.stall_factor * tokens / m.rate) if m.rate else self.stall_unmeasured
+        return min(self.stall_seconds, wait_s)
 
     def result(self, request):
         ids, parts = request["ids"], request["parts"]
@@ -656,6 +703,7 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to serve other machines")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--name", default=None, help="what clients log for this server (default: model and host)")
+    p.add_argument("--event-file", default=None, help="serve: append a line here when the server starts listening")
     p.add_argument("--batch", type=int, default=4, help="bench: rows per call")
     p.add_argument("--seq", type=int, default=4096, help="bench: tokens per row")
     p.add_argument("--reps", type=int, default=3, help="bench: timed calls")
@@ -705,8 +753,29 @@ def main(argv=None):
     name = a.name or f"{teacher.name}@{socket.gethostname()}"
     server = TeacherServer(teacher.numpy, (a.host, a.port), authkey, name=name)
     print(f"serving {name} on {server.address}", flush=True)
+    append_event(a.event_file, f"ready: serving {name} on port {server.address[1]}")
+    run_until_interrupted(server)
+
+
+def append_event(path, text):
+    """One timestamped line appended to `path` (None: nothing), e.g. a file on another machine's share; a path that cannot be
+    written is reported and ignored (serving goes on)."""
+    if path:
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+        except OSError as exc:
+            print(f"cannot write {path}: {exc}", flush=True)
+
+
+def run_until_interrupted(server):
+    """serve_forever() until Ctrl-C. It runs on a thread of its own: on Windows a blocking accept() is not interrupted by
+    Ctrl-C, a main thread that sleeps in short joins is."""
+    thread = threading.Thread(target=server.serve_forever, daemon=True, name="teacher-accept")
+    thread.start()
     try:
-        server.serve_forever()
+        while thread.is_alive():
+            thread.join(0.5)
     except KeyboardInterrupt:
         server.close()
 

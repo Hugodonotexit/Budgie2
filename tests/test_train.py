@@ -715,6 +715,31 @@ def test_offloaded_engram_in_the_trainer_resumes_exactly(shards, tmp_path, monke
         assert torch.equal(a, b) and a.abs().sum() > 0, key
 
 
+def test_engram_moments_survive_a_change_of_the_number_of_ranks(shards, tmp_path, monkeypatch):
+    """A checkpoint written by 3 ranks resumed on 4 (here: its trainer state says 2 ranks, the run has 1): the optimizer
+    shards are re-balanced, and the Engram moments (a full replica on every rank) must still come back, not restart at
+    zero. The resumed run does no step (steps = the checkpoint's), so what it holds is what it loaded."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    kw = dict(steps=3, seq_len=32, save_interval=3, micro_tokens=1024, mix=[[0.0, {"web": 1.0}]],
+              model_config=dict(synthetic.TINY_MODEL, num_blocks=2, engram_offload=True),
+              **{"stage.phases": [[3, 32]], "stage.tokens_per_step": 128})
+    _run(shards, str(tmp_path / "full"), **kw)
+    ck = checkpoint_dirs(str(tmp_path / "full"))[-1]
+    os.makedirs(tmp_path / "res")
+    shutil.copytree(ck, tmp_path / "res" / os.path.basename(ck))
+    path = os.path.join(tmp_path, "res", os.path.basename(ck), "trainer_state.pt")
+    ts = torch.load(path, map_location="cpu", weights_only=False)
+    assert ts["world"] == 1
+    ts["world"] = 2
+    torch.save(ts, path)
+    saved = torch.load(os.path.join(ck, "rank0.pt"), map_location="cpu", weights_only=False)["engram"]
+    res = _run(shards, str(tmp_path / "res"), **kw)
+    assert res.step == 3
+    for key in ("exp_avg", "exp_avg_sq", "steps"):
+        a = getattr(res.engram.store, key)
+        assert a.abs().sum() > 0 and torch.equal(a, saved[key]), key
+
+
 def test_old_checkpoints_lose_their_optimizer_state(shards, tmp_path, monkeypatch):
     """keep_checkpoints 3, keep_full_checkpoints 2 over 5 saves: three directories, the oldest of them weights only. It
     still averages with the others, the newest still resumes, and resuming from the stripped one fails with the reason."""
@@ -804,9 +829,11 @@ def test_eval_set_drawn_without_a_barrier_race(shards, tmp_path):
 
 def test_eval_and_kd_stop_rule(shards, tmp_path):
     """The stub teacher's CE (-log 0.7) is far below a fresh model's: with teacher_ce set above the student's, the
-    first eval stops distillation for good."""
+    first eval stops distillation for good. (No stage uses the rule since 2026-12-08: it is switched on here, with a plan
+    that ends at 0 as it requires.)"""
     tr = _run(shards, str(tmp_path / "o"), steps=2, eval_interval=1, eval_windows=4, ema_decay=0.0,
-              **{"stage.kd.enabled": True, "stage.kd.client": "stub", "stage.kd.teacher_ce": 100.0})
+              **{"stage.kd.enabled": True, "stage.kd.client": "stub", "stage.kd.teacher_ce": 100.0,
+                 "stage.kd.stop_on_teacher_ce": True, "stage.kd.alpha_points": [[0, 1.0], [6000, 0.0]]})
     assert tr.kd_state["stopped"] and tr.kd_state["stopped_at"] == 1
     lines = [json.loads(x) for x in open(tmp_path / "o" / "metrics.jsonl")]
     assert any(r["kind"] == "eval" for r in lines) and any(r["kind"] == "train" for r in lines)

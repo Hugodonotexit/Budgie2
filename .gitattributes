@@ -2,3 +2,5 @@
 *.safetensors filter=lfs diff=lfs merge=lfs -text
 *.bin filter=lfs diff=lfs merge=lfs -text
 *.gguf filter=lfs diff=lfs merge=lfs -text
+# the Windows launcher is stored as written: CRLF line endings
+kd/windows/*.bat -text

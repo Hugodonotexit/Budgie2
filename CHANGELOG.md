@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-08: distillation in every stage, adaptive rows, a Windows teacher, a fourth card
+
+* Alpha never drops below 0.3 (`KD_ALPHA_FLOOR`): stage 1 ramps 1 -> 0.3 by step 10,000 and holds, later stages start
+  there; the stop rule is off; rows over `kd.max_seq_len` (4,096) ask no teacher.
+* `kd.row_fraction: "auto"`: each rank sets how many rows it sends from how long it waits (`distill.AutoRows`).
+  Tested on CPU only.
+* `kd/windows/start_teacher.bat`: a Qwen4 Q4 teacher on a Windows PC from the share; `--event-file`; llama.cpp library
+  loading and a build check that work on Windows.
+* A teacher that dies without closing its connection is dropped by TCP keepalive; the hung-server limit follows the
+  server's speed instead of a flat 300 s.
+* Resume on a different number of cards keeps the Engram tables' optimizer moments (they restarted at zero).
+
 ## 2026-12-07: stage 1 launched
 
 * Stage 1 (Budgie 1's: 3.0B tokens at 1,024, 1 -> 2 blocks midway) started on the three V100s; launch settings and first

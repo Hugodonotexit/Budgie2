@@ -465,8 +465,10 @@ class Trainer:
                 owners = ts.get("owners")
                 engram_state = ranks[rt.rank].get("engram")
             else:
+                engram_state = ranks[min(ranks)].get("engram")   # a full replica on every rank: any rank's will do
                 self.log(f"resume: checkpoint written by {ts['world']} ranks, this run has {rt.world}: optimizer shards "
-                         f"are re-balanced; the random windows of each rank change (a stage pool's do not)")
+                         f"are re-balanced; the random windows of each rank change (a stage pool's do not)"
+                         + (f"; the Engram moments come from rank {min(ranks)}'s copy" if engram_state is not None else ""))
             del ranks
         elif opt_dir:
             ts = torch.load(os.path.join(opt_dir, checkpointing.TRAINER_STATE), map_location="cpu", weights_only=False)
@@ -522,12 +524,16 @@ class Trainer:
         # alpha 0 at every point (the ported stages): no teacher is ever asked, so none is connected to, even when a
         # launch command copied from stage 1 enables distillation
         kd_unused = all(alpha <= 0 for _, alpha in st.kd.alpha_points)
+        self.auto_rows = (distill.AutoRows(st.kd.auto_wait_target, st.kd.auto_max_fraction, self.kd_state.get("rows"))
+                          if st.kd.row_fraction == "auto" else None)
         self.kd_client = (distill.make_client(st.kd, self.model.config.vocab_size)
                           if st.kd.enabled and not kd_unused and not self.kd_state["stopped"] else None)
         if st.kd.enabled and kd_unused:
             self.log(f"distillation: enabled, but alpha is 0 throughout stage {st.name}: no teacher client")
         elif st.kd.enabled:
-            self.log(f"distillation: alpha {list(st.kd.alpha_points)}, client {st.kd.client}"
+            rows = (f"adaptive (wait target {st.kd.auto_wait_target:g} s, at most {st.kd.auto_max_fraction:g} of a batch)"
+                    if self.auto_rows is not None else f"{st.kd.row_fraction:g} of each batch")
+            self.log(f"distillation: alpha {list(st.kd.alpha_points)}, rows {rows}, up to {st.kd.max_seq_len} tokens, client {st.kd.client}"
                      + (f" {list(st.kd.addresses)}" if st.kd.addresses else "")
                      + (", STOPPED at step %s" % self.kd_state["stopped_at"] if self.kd_state["stopped"] else ""))
         self.ckpt = checkpointing.AsyncCheckpointer(cfg.output_dir, rt.rank, rt.world,
@@ -744,8 +750,8 @@ class Trainer:
     # ------------------------------------------------------------------ helpers
     def alpha(self, step):
         kd = self.stage.kd
-        if not kd.enabled or self.kd_state["stopped"]:
-            return 0.0
+        if not kd.enabled or self.kd_state["stopped"] or self.stage.seq_len_at(step) > kd.max_seq_len:
+            return 0.0                                    # (rows longer than the teachers can read are never asked about)
         return distill.alpha_at(kd.alpha_points, step)
 
     def _barrier(self):
@@ -813,8 +819,10 @@ class Trainer:
     def _draw(self, step):
         """Step `step`'s rows (prefetch thread), with the teacher's targets requested when distillation is on."""
         b = self.sampler.batch(step)
-        b.kd = (distill.request(self.kd_client, b.ids, self.stage.kd.row_fraction, step)
-                if self.kd_client is not None and self.alpha(step) > 0 else None)
+        b.kd = None
+        if self.kd_client is not None and self.alpha(step) > 0:
+            b.kd = (distill.request(self.kd_client, b.ids, self.stage.kd.row_fraction, step) if self.auto_rows is None
+                    else distill.request(self.kd_client, b.ids, rows=self.auto_rows.pick(step, len(b.ids))))
         return b
 
     def _next_batch(self, step):
@@ -864,6 +872,9 @@ class Trainer:
         kd = distill.unpack(batch.kd.result()) if alpha > 0 else None     # blocks while the teachers are behind
         t_kd = time.time() - t_kd
         rows, seq_len = batch.ids.shape
+        if self.auto_rows is not None and kd is not None:
+            self.auto_rows.observe(t_kd, rows)
+            self.kd_state["rows"] = self.auto_rows.rows       # in the checkpoint: a resume goes on from here
         micro = self.micro_rows(rows, seq_len, model.config.num_blocks)
         n_micro = rows // micro
         torch._foreach_zero_([p.grad for p in self.all_params])

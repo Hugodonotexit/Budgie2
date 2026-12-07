@@ -109,13 +109,15 @@ def make_client(kd_cfg, vocab_size):
     raise AttributeError(f"{kd_cfg.client} has no make_client, TeacherPool or (for one address) TeacherClient")
 
 
-def request(client, ids, fraction=1.0, step=0):
+def request(client, ids, fraction=1.0, step=0, rows=None):
     """Ask `client` for the targets of ids [B, T] (int64 numpy): a handle with .result(). With fraction < 1
     (KDConfig.row_fraction: the teachers cannot keep up with every row) only ceil(fraction * B) consecutive rows are
     sent, starting where the previous step's stopped so every row position takes its turn (the KD component's
-    kd_rows); the other rows come back with valid False and train on the next-token loss alone."""
+    kd_rows); the other rows come back with valid False and train on the next-token loss alone. `rows` (distinct row
+    indices) names the rows to send instead (AutoRows)."""
     B = len(ids)
-    rows = np.arange(B) if fraction >= 1.0 else (step * (n := min(B, math.ceil(fraction * B))) + np.arange(n)) % B
+    if rows is None:
+        rows = np.arange(B) if fraction >= 1.0 else (step * (n := min(B, math.ceil(fraction * B))) + np.arange(n)) % B
     if not len(rows):
         return _Done(_no_targets(B, ids.shape[1], 1))
     sub = ids if len(rows) == B else ids[rows]
@@ -131,6 +133,44 @@ def _no_targets(B, T, k):
     """A result with no scored position."""
     return (np.zeros((B, T, k), np.int64), np.full((B, T, k), -np.inf, np.float32), np.zeros((B, T), np.float32),
             np.zeros((B, T), bool))
+
+
+class AutoRows:
+    """KDConfig.row_fraction "auto": how many of this rank's rows each step sends to the teachers.
+
+    A step's request goes out while the step before it trains, so a step waits when the teachers need longer than a step
+    for its rows. This is feedback on that wait and nothing else: every WINDOW steps, if the mean wait (each step's clipped
+    at CLIP s, so that one stall does not outweigh twenty steps) is above `wait_target`, the row count shrinks by 15%; if it
+    is under half the target, it grows by a quarter of a row. `rows` is a float (None until the first observation: an eighth
+    of the batch); steps alternate between its floor and ceiling. A teacher joining, leaving or slowing down, a new batch
+    size, depth or card count all show up in the wait. At least one row a step, at most max_fraction of the batch. Each rank
+    decides for itself: the loss is weighted per token, so ranks may score different numbers of rows."""
+    WINDOW, CLIP, DOWN, UP = 10, 1.0, 0.85, 0.25
+
+    def __init__(self, wait_target, max_fraction, rows=None):
+        self.wait_target, self.max_fraction, self.rows = wait_target, max_fraction, rows
+        self.waits = []
+
+    def count(self, B):
+        """The (fractional) rows a step of B rows asks about."""
+        rows = B / 8 if self.rows is None else self.rows
+        return min(max(rows, 1.0), max(self.max_fraction * B, 1.0), B)
+
+    def pick(self, step, B):
+        """The row indices of `step`: consecutive, starting where the previous step's ended, so every row takes its turn."""
+        rows = self.count(B)
+        first = math.floor(step * rows)
+        return (first + np.arange(math.floor((step + 1) * rows) - first)) % B
+
+    def observe(self, wait, B):
+        """`wait`: seconds a step of B rows waited for the teachers' answer."""
+        self.waits.append(min(wait, self.CLIP))
+        if len(self.waits) < self.WINDOW:
+            return
+        mean, self.waits = sum(self.waits) / len(self.waits), []
+        rows = self.count(B)
+        self.rows = rows * self.DOWN if mean > self.wait_target else rows + self.UP if mean < self.wait_target / 2 else rows
+        self.rows = self.count(B)
 
 
 class _Rows:

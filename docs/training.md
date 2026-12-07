@@ -413,15 +413,24 @@ at start-up and after a growth, not in the first step (~1.1 s). Standalone, one 
 
 ### Distillation (distill.py, the KD component's kd/)
 
-`stage.kd`: `enabled`, `alpha_points` (stage 1: 1 -> 0 linearly by step 10,000), `stop_on_teacher_ce` with
+`stage.kd`: `enabled`, `alpha_points` (stage 1: 1 -> 0.3 linearly by step 10,000, then held; every later stage: 0.3,
+`KD_ALPHA_FLOOR`), `max_seq_len` (4,096: longer rows are not sent and train on CE alone), `stop_on_teacher_ce` (off in
+every stage since 2026-12-08, and rejected with a plan that ends above 0) with
 `teacher_ce` (or the teacher CE measured through the pool on the eval windows: `distill.teacher_ce`), `stop_patience`, `client` (default `budgie2.kd.teacher_server`:
 its `TeacherPool(addresses)` splits each request over the teacher servers by speed), `addresses`, `row_fraction` (share of
-each batch's rows sent to the teachers: `kd_row_fraction`, teacher tokens/s over the trainer's), `cache_dir` / `cache_fallback` /
+each batch's rows sent to the teachers: a number, or `"auto"`, below), `cache_dir` / `cache_fallback` /
 `live_fraction` (an offline cache, kd/cache.py). The shared secret is `BUDGIE2_KD_AUTHKEY`. The trainer asks a
 step ahead from its prefetch thread with the rows exactly as the student sees them (so it works across growth and
-length changes: the teacher sees token ids only). Once the student's eval CE reaches the teacher's, distillation stops
-for good (alpha 0, the teachers are no longer asked; the decision is saved in checkpoints). `client: "stub"` runs the
-interface without a teacher (tests, dry runs).
+length changes: the teacher sees token ids only). With the stop rule on, distillation stops for good once the student's
+eval CE reaches the teacher's. `client: "stub"` runs the interface without a teacher (tests, dry runs).
+
+**Adaptive rows** (`row_fraction: "auto"`, distill.AutoRows). Each rank starts at an eighth of its rows and, every 10
+steps, cuts the count by 15% if the mean wait for the teachers was above `auto_wait_target` (0.05 s; each step's wait
+counts at most 1 s) or adds a quarter of a row if it was under half of it; at least 1 row a step, at most
+`auto_max_fraction` (0.25) of the batch. It needs no knowledge of the teachers: one joining, leaving or slowing down, a
+fourth card or a deeper model all show up in the wait. The count is saved in checkpoints. Which rows are scored depends
+on timing, so a resumed run is not bit-identical to an uninterrupted one; a numeric `row_fraction` behaves as before.
+Tested on CPU with a simulated pool and the stub teacher; **not yet run on the GPUs with real teachers.**
 
 ## Recommended stage-1 schedule
 

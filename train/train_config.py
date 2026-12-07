@@ -23,6 +23,7 @@ STAGES. docs/stages.md has the whole plan (Budgie 1's stages, ported).
 import dataclasses
 import json
 import math
+import numbers
 import os
 import pathlib
 from dataclasses import dataclass, field
@@ -39,32 +40,71 @@ class Phase:
     seq_len: int
 
 
+KD_ALPHA_FLOOR = 0.3   # lowest KD weight of any stage; the effective weight is alpha x the scored share of rows
+
+
 @dataclass
 class KDConfig:
     """Distillation from Qwen3.5 teachers (docs/tokenizer.md, distill.py). The loss is (1 - alpha) CE + alpha KD, KD the
     forward KL from the teacher's next-token distribution (mapped onto Budgie's vocabulary, top-k + the rest's mass) to
     the student's, at temperature 1.
 
-    alpha follows `alpha_points` [(step, alpha)], linear in between and held past the ends (1 -> 0 over the early part
-    of stage 1). The stop rule ends distillation for good (alpha 0 from then on, the teachers are no longer asked) once
-    the student's held-out CE at an eval is at or below the teacher's on the same windows for `stop_patience` evals in a
-    row; `teacher_ce` gives that number, or None to ask the KD client (client.teacher_ce(windows)).
+    alpha follows `alpha_points` [(step, alpha)], linear in between and held past the ends (stage 1: 1 -> KD_ALPHA_FLOOR
+    over its first 10,000 steps; every later stage: the floor throughout). At steps whose rows are longer than
+    `max_seq_len` no teacher is asked and alpha counts as 0. The stop rule (off in every stage; it needs a plan that
+    ends at 0) ends distillation for good (alpha 0 from then on, the teachers are no longer asked) once the student's
+    held-out CE at an eval is at or below the teacher's on the same windows for `stop_patience` evals in a row;
+    `teacher_ce` gives that number, or None to ask the KD client (client.teacher_ce(windows)).
+
+    `row_fraction`: the share of each batch's rows sent to the teachers. A number is fixed and exact. "auto" lets
+    distill.AutoRows set it from how long the steps wait for the teachers (the auto_* fields): which rows are scored then
+    depends on timing, so a resumed run is not bit-identical to an uninterrupted one.
 
     The teachers: `addresses`, one "host:port" per teacher server (kd/teacher_server.py); with more than one, the
     client is the KD component's TeacherPool, which splits every request across the servers by their speed."""
     enabled: bool = False
-    alpha_points: tuple = ((0, 1.0), (6000, 0.0))
-    stop_on_teacher_ce: bool = True
+    alpha_points: tuple = ((0, 1.0), (6000, KD_ALPHA_FLOOR))
+    stop_on_teacher_ce: bool = False
     teacher_ce: float | None = None
     stop_patience: int = 1
     client: str = "budgie2.kd.teacher_server"   # module with make_client(cfg), TeacherPool or TeacherClient; "stub" = tests
     addresses: tuple = ()
     top_k: int = 64                 # the stub's k (a real teacher server decides its own)
-    row_fraction: float = 1.0       # the share of each batch's rows sent to the teachers (kd.teacher_server.kd_row_fraction:
-                                    # teacher tokens/s over the trainer's); the other rows train on CE alone. 1 = all
+    row_fraction: float | str = 1.0  # the share of each batch's rows sent to the teachers (kd.teacher_server.kd_row_fraction:
+                                    # teacher tokens/s over the trainer's); the other rows train on CE alone. 1 = all;
+                                    # "auto" = adaptive
+    max_seq_len: int = 4096         # longest row a teacher server reads (its n_ctx): longer rows are never asked about
+    auto_wait_target: float = 0.05  # "auto": seconds per step the trainer may wait for the teachers, on average
+    auto_max_fraction: float = 0.25  # "auto": at most this share of a batch's rows (but at least one row)
     cache_dir: str | None = None    # an offline teacher cache (kd/cache.py) read before asking the teachers
     cache_fallback: str | None = None   # "live" (default: uncached rows go to the teachers) or "none"
     live_fraction: float = 1.0      # share of uncached rows sent to the live teachers
+
+
+def validate_kd(kd, stage_name):
+    """Raise ValueError for a KD block the trainer cannot run as written."""
+    def number(x):
+        return isinstance(x, numbers.Real) and not isinstance(x, bool)
+
+    def bad(why):
+        raise ValueError(f"stage {stage_name}: stage.kd.{why}")
+
+    if kd.row_fraction != "auto" and not (number(kd.row_fraction) and 0 <= kd.row_fraction <= 1):
+        bad(f"row_fraction must be a number in [0, 1] or \"auto\", not {kd.row_fraction!r}")
+    if not (isinstance(kd.max_seq_len, int) and kd.max_seq_len >= 1):
+        bad(f"max_seq_len must be an int >= 1, not {kd.max_seq_len!r}")
+    if not (number(kd.auto_max_fraction) and 0 < kd.auto_max_fraction <= 1):
+        bad(f"auto_max_fraction must be in (0, 1], not {kd.auto_max_fraction!r}")
+    if not (number(kd.auto_wait_target) and kd.auto_wait_target >= 0):
+        bad(f"auto_wait_target must be >= 0, not {kd.auto_wait_target!r}")
+    points = kd.alpha_points
+    if not points or any(len(p) != 2 or not (number(p[0]) and number(p[1]) and 0 <= p[1] <= 1) for p in points):
+        bad(f"alpha_points must be (step, alpha in [0, 1]) pairs, not {points!r}")
+    if any(b[0] <= a[0] for a, b in zip(points, points[1:])):
+        bad(f"alpha_points must have ascending steps, not {points!r}")
+    if kd.stop_on_teacher_ce and points[-1][1] != 0:
+        bad(f"stop_on_teacher_ce with a plan that ends at alpha {points[-1][1]}: the stop rule would zero alpha; remove "
+            "the override")
 
 
 @dataclass
@@ -220,8 +260,8 @@ def wsd(peak, warmup, steps, decay_fraction=0.2, final_ratio=0.1):
 #   steps  15,750 - 31,017   2 blocks, grown midway by tokens (stack_zero: the grown model computes the same function)
 # 3.0B tokens at 1,024, 49k per step for the first 1,000 steps, then 98k. LR as Budgie 1: warm-up to 4e-4 over 1,000
 # steps, then stage 1's slice of its stages 1-8 cosine (3.97e-4 at the end); the Muon group runs at 5x (GROUPS). No drop
-# path (Budgie 1 had none). Distillation (alpha 1 -> 0 by step 10,000) is switched on by the launch overrides; CSA dense
-# for the first 1,000 steps (the indexer warm-up). Stages 2 on follow below.
+# path (Budgie 1 had none). Distillation (alpha 1 -> KD_ALPHA_FLOOR by step 10,000, then held) is switched on by the launch
+# overrides; CSA dense for the first 1,000 steps (the indexer warm-up). Stages 2 on follow below.
 _S1_STEPS = 31_017
 _S1_TOKENS = 36 * 4096          # 147,456: 12 rows of 4096 per GPU on 3 GPUs (the smoke stage's)
 
@@ -233,7 +273,8 @@ STAGES = {
                mix=tuple((f, dict(m)) for f, m in data_stages.S1_SCHEDULE),
                lr=((0, 0.0), (1_000, 4e-4), (_S1_STEPS, 3.968e-4)),
                pool_dir="/home/hugo/dolma_data/budgie2/stages/1",    # read-once block pool (data/stages.py): its mix, not `mix`
-               csa_dense_steps=1000, kd=KDConfig(enabled=False, alpha_points=((0, 1.0), (10_000, 0.0)))),
+               csa_dense_steps=1000,
+               kd=KDConfig(enabled=False, alpha_points=((0, 1.0), (10_000, KD_ALPHA_FLOOR)), stop_on_teacher_ce=False)),
     # A few steps on whatever the data root holds; for trying a launch end to end (mix replaced by the override).
     "smoke": Stage(name="smoke", phases=(Phase(20, 4096),), tokens_per_step=_S1_TOKENS,
                    mix=((0.0, {"finephrase": 1.0}),), lr=((0, 1e-4),)),
@@ -358,8 +399,9 @@ def _ported(name, **extra):
                  growth_freeze_steps=0, growth_warmup_steps=200, mix=_mix_by_step(name, phases),
                  lr=_lr_points(name, _LR[name]), init_from=f"stage:{_INIT[name]}", init_optimizer_state=True,
                  pool_dir=f"{_POOLS}/{name}",
-                 # distillation is stage 1's: even a launch command that switches it on again gets alpha 0 here
-                 kd=KDConfig(alpha_points=((0, 0.0),), stop_on_teacher_ce=False), **extra)
+                 # off until the launch enables it with teacher addresses; then the floor from the first step to the last
+                 # (at the steps whose rows the teachers can read: KDConfig.max_seq_len)
+                 kd=KDConfig(alpha_points=((0, KD_ALPHA_FLOOR),), stop_on_teacher_ce=False), **extra)
 
 
 def _rope_start(name):
@@ -589,6 +631,7 @@ def load_config(stage=None, overrides=None):
             node = node.setdefault(p, {})
         node[last] = v
     _set_fields(st, nested, "stage")
+    validate_kd(st.kd, st.name)
     plain = {k: (_tuples(v) if isinstance(v, list) else v) for k, v in raw.items() if not k.startswith("stage.")}
     unknown = sorted(set(plain) - {f.name for f in dataclasses.fields(TrainConfig) if f.name != "stage"})
     if unknown:
