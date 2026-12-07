@@ -15,14 +15,15 @@ pipeline; no weights or data.
 > Triton kernels for CSA / HCA ([docs/csa-kernels.md](docs/csa-kernels.md)), the Engram host-memory store
 > ([docs/engram-offload.md](docs/engram-offload.md)), the Qwen embedding init ([docs/embedding-init.md](docs/embedding-init.md))
 > and Budgie 1's pretrained vision tower ([docs/vision.md](docs/vision.md)). Nothing has been trained beyond smoke runs;
-> the corpus is retokenized (540 GB, verified 2026-12-07) and the stage-1 pool built. Stage 1 runs at 11.3k / 6.0k / 3.8k tokens/s on three V100s (KD off, 49k-token steps; about 6 days for the 22,000 steps, [docs/training.md](docs/training.md)) ([docs/gpu-validation.md](docs/gpu-validation.md)). Open: faster
+> the corpus is retokenized (540 GB, verified 2026-12-07) and the stage-1 pool built. Measured on three V100s: 11.3k / 6.0k / 3.8k tokens/s at 4 / 7 / 10 blocks with 1k / 2k / 4k rows (KD off, 49k-token steps, [docs/training.md](docs/training.md), [docs/gpu-validation.md](docs/gpu-validation.md)).
+> The stage plan is Budgie 1's without 1M context ([docs/stages.md](docs/stages.md)): stage 1 is 3.0B tokens at 1,024, 1 -> 2 blocks; with today's trainer the plan can run up to stage 5's 16k phase. Open: faster
 > layer kernels, long-context and image stages in the trainer, decoding speed
 > ([docs/design.md](docs/design.md#open-work)). Budgie 1 is discontinued (2026-12-06); Budgie 2 takes over its hardware.
 
 ## The model
 
 `Budgie2Config()`: **2.21 B parameters**, hidden size 1280, 10 blocks of 10 layers, vocabulary 140,375 (Qwen3.5's tokenizer trimmed to English), context 512k
-(trained shorter and stretched to 512k with YaRN x8, from 64k).
+(trained shorter and stretched with YaRN; the stage plan switches Budgie 1's x8 over 128k on in stage 8).
 
 | Kind | Layers | What it is | Heads | Cache per sequence |
 |---|---|---|---|---|
@@ -198,8 +199,8 @@ python data/pools.py --stage 1                   # stage 1's block pool (run_ret
 ```
 
 Training runs one stage of the stage table (`train/train_config.py`) on the three V100s, with the trainer's own loop
-(no DDP wrapper), plain Muon + AdamW on fp16 weights, depth growth 4 -> 7 -> 10 blocks, and an optional distillation
-term ([docs/training.md](docs/training.md)):
+(no DDP wrapper), NorMuon + AdamW on fp16 weights, depth growth from 1 to 10 blocks over stages 1 - 7, and an optional
+distillation term in stage 1 ([docs/training.md](docs/training.md); every stage: [docs/stages.md](docs/stages.md)):
 
 ```bash
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2,3

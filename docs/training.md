@@ -11,7 +11,7 @@ It resumes from the newest checkpoint in its output directory (default `/home/hu
 
 | file | what |
 |---|---|
-| `train_config.py` | `TrainConfig` (every knob) and `STAGES`, the stage table; `load_config` applies the env switches |
+| `train_config.py` | `TrainConfig` (every knob) and `STAGES`, the stage table ([stages.md](stages.md)); `load_config` applies the env switches |
 | `train.py` | the loop: per-step shape (depth, length, micro-batches, freeze, drop mask), forward/backward, all-reduce, step, eval, logs |
 | `optim.py`, `muon.py` | parameter groups, Muon + AdamW on fp16 weights with stochastic rounding, ZeRO-1, loss scaler, gradient all-reduce |
 | `fused_optim.py` | fused Triton kernels of the weight update (AdamW, Muon apply, Muon momentum, each with the stochastic rounding inside) |
@@ -328,7 +328,8 @@ step bit for bit; tests/test_train.py checks it over two gloo ranks), then the o
 A stage (`train_config.Stage`) is data: length phases `[(steps, seq_len)]`, `tokens_per_step` and a `batch_ramp`
 `[(step, tokens)]`, a `growth` table `[(step, blocks)]`, `drop_path` points `[(step, p_max)]`, the category `mix`
 (interpolated over the stage) or a `pool_dir`, `lr` points (piecewise linear: warm-up, constant, decay), KD block,
-`csa_dense_steps`, `init_from`, model fields. Everything the trainer does at a step is a function of the step number
+`csa_dense_steps`, `init_from` (with `init_optimizer_state` / `init_optimizer_from`), model fields (`rope_from_step`),
+`keep_checkpoints` / `save_interval`. The stages themselves are in [stages.md](stages.md). Everything the trainer does at a step is a function of the step number
 (and the checkpoint it resumed from), so a resumed run takes the uninterrupted run's path exactly; tests/test_train.py
 checks bit-identical weights, EMA and loss scale after resuming across a growth and a length change, with stochastic
 depth and the stub teacher on.
@@ -423,6 +424,10 @@ for good (alpha 0, the teachers are no longer asked; the decision is saved in ch
 interface without a teacher (tests, dry runs).
 
 ## Recommended stage-1 schedule
+
+> **Superseded (2026-12-07):** stage 1 is now Budgie 1's stage 1 (3.0B tokens at 1,024, 1 -> 2 blocks midway) and the
+> depth reaches 10 blocks in stage 7: [stages.md](stages.md). The table and reasoning below are the earlier 4 -> 7 -> 10
+> proposal; its step times are still the measurements to extrapolate from.
 
 `STAGES["1"]` in train_config.py, sized from the step times measured on merged main (2026-12-07, all three phases on the three V100s, alone on
 them, KD off):

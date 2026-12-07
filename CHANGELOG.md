@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Added (the stage plan, 2026-12-07)
+
+- **Stages 1 - 14 are Budgie 1's staged plan** ([docs/stages.md](docs/stages.md)): stage 1 (3.0B tokens at 1,024, 1 -> 2
+  blocks) and stages 2, 2b, 3 - 9, 11, 12a, 12b, 14 with Budgie 1's tokens per window length, mixes and LR schedules,
+  the depth plan 1 -> 10 blocks over stages 1 - 7, no 1M phases; stage 10 is averaging stage 9's last 16 checkpoints,
+  stage 13 (DPO) has no trainer. Not all of it can run: from stage 5's 16k phase on, rows do not fit a 16 GB card.
+- `data/stages.py` pool definitions for every stage (from `data/budgie1_plan.py`, written by
+  `tools/port_budgie1_plan.py`); windows longer than a pool block (consecutive blocks of one category);
+  `repeat_ok`; `pools.py --supply`.
+- Stage fields `init_optimizer_from`, `rope_from_step` (YaRN switched on inside a stage), `keep_checkpoints`,
+  `save_interval`. `tests/test_stages.py`.
+
+### Fixed (stage chaining, 2026-12-07)
+
+- `init_from: "stage:<name>"` read the running stage's `BUDGIE2_OUTPUT_DIR` (which `run_stage.sh` always exports) and
+  overrides as the other stage's: it is now that stage's default output directory.
+- A start from `init_from` with optimizer state did not carry the host Engram store's moments.
+
 ### Fixed (correctness review, 2026-12-07)
 
 - The LR re-warm after a growth was **squared** when there is no freeze (stage 1): the loop over (growth step, end of the

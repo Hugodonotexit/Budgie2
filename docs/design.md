@@ -31,7 +31,7 @@ lossless).
 | Sparse + compressed | DeepSeek-V4's CSA (4:1, top 512) and HCA (128:1) | chosen over an NSA-style compressed + selected layer (Budgie 1's `sparse_global`) because V4's shared K = V entry and learned indexer cut both cache and selection cost |
 | Context | 512k (`max_position_embeddings` 524,288) | 2026-12-05: cut from 1M, which is rarely needed; the 1M design cost 1.84 GiB of cache per sequence, 512k cost 0.97 (2.83 with MQA's 4 KV heads) |
 | Long exact layer | MQA, window 131,072 at dilation 4 (reach 512k, the whole context), 4 KV heads of 64 | replaced the MLA first proposed (exact recall of single tokens at long range); the window was 262,144 (reach 1M) until the context was cut. 1 KV head (256 B per token) until 2026-12-06: one 64-dim value per token, shared by all 24 query heads, was too thin for exact long-range recall. KV heads cost cache and a small K/V projection, not attention FLOPs (those follow the 24 query heads); an MQA checkpoint could also become GQA by copying its KV head |
-| Positions | partial RoPE (32 dims) on CSA / HCA / MQA, YaRN x8 from 64k to 512k on those only | NoPE long layers would make YaRN a no-op; SWA's full RoPE never needs stretching |
+| Positions | partial RoPE (32 dims) on CSA / HCA / MQA, YaRN on those only (planned as x8 from 64k to 512k; the stage plan of 2026-12-07 takes Budgie 1's x8 over 128k, [stages.md](stages.md)) | NoPE long layers would make YaRN a no-op; SWA's full RoPE never needs stretching |
 | KV sharing | blocks 2, 4, ... read the MQA K/V and CSA entries of the block before | halves the long-range cache; Budgie 1's mechanism |
 | KDA arithmetic | fp16 matmul operands, fp32 log decay / solve / state / accumulators (on by default on GPU) | 16-bit decay factors round to 1 for long half-lives; the rest in fp16 costs ~5e-4 (CPU emulation) and runs on tensor cores |
 | KDA cache state | fp16 + one fp32 scale per (head, key row) | 7.5e-4 relative RMS output error after 64k decoded tokens (tests/test_kda.py); halves the fixed cache |
@@ -77,15 +77,14 @@ Decisions taken while building them: tokenizer = Qwen3.5's, trimmed; KD = forwar
 1 -> 0, from a pool of Qwen3.5 teachers (0.8B-4B on the 3060 / laptop cards, Qwen4-35B-A3B through llama.cpp on a V100),
 rows the teachers cannot keep up with train on CE alone; memory scheme = fp16 weights with stochastic rounding (no
 master copy), ZeRO-1 optimizer shards, recompute-all activation checkpointing at the largest micro-batch that fits,
-Engram tables in host RAM; stage 1 grows 4 -> 7 -> 10 blocks (`stack_zero`) while the window goes 1,024 -> 2,048 -> 4,096.
+Engram tables in host RAM; the depth grows from 1 to 10 blocks (`stack_zero`) over stages 1 - 7 of Budgie 1's plan
+([stages.md](stages.md)).
 
 In rough order of need:
 
-1. **Retokenize the corpus.** Done 2026-12-07 (7,773 files, 540 GB, verified: 0 problems; `./run_retokenize.sh`), the stage-1 pool is
-   built. The pool is 10 B tokens while the trainer's stage 1 reads 2.8 B (22,000 steps = blocks 0-684,000 of its 2,441,406):
-   reconciled by `Stage.pool_phases` (the pool's window schedule is derived from the trainer's step tables, not pool.json's
-   proposal) and `data.check_pool` (startup: the stage may not run past the pool, whole blocks, the prefix is mix-representative
-   within 5%; measured 0.00%). The demand the pool reserves from the sources is still 3.6x what stage 1 reads.
+1. **Retokenize the corpus.** Done 2026-12-07 (7,773 files, 540 GB, verified: 0 problems; `./run_retokenize.sh`), the stage-1
+   pool is built (3.0B tokens, Budgie 1's stage 1). The pools of the later stages are built when they are needed, in
+   stage order.
 2. **Speed.** Merged and measured ([gpu-validation.md](gpu-validation.md)): the fused KDA kernels (fused gate used by
    every KDA layer), CUDA-graph capture of the layer stack (`cuda_graphs`, off by default: 1.8x for a one-row micro-batch
    but no recompute, so below the planned step), and selective recompute with the micro-batch planned per shape
@@ -96,9 +95,10 @@ In rough order of need:
    llama.cpp build on `second`. The stop rule needs the teacher's held-out CE (`teacher_server.py ce --ids eval_set.npy`,
    then `stage.kd.teacher_ce`): the pool client has no `teacher_ce` of its own. Measure the real trainer / teacher
    speeds to set `stage.kd.row_fraction`.
-4. **Later stages in the trainer.** Only stage 1 and `smoke` are in the stage table: long context (YaRN, 16k-512k with
-   context parallelism or per-layer checkpointing), image stages (tower + projector groups, `add_vision(tower_weights=)`),
-   SFT / DPO, and the matching data stages.
+4. **What the later stages need** ([stages.md](stages.md)). The tables are there; missing are long-context training (rows
+   over 4k do not fit at 9 - 10 blocks, over 16k nowhere past 5 blocks; the intended route is a fourth V100 and tensor
+   parallel, plus splitting a row inside the layers), long-document pools, image stages (tower + projector groups,
+   `add_vision(tower_weights=)`) and a DPO trainer.
 5. **Indexer warm-up schedule.** `csa_dense_steps` (1,000 in stage 1) is a guess; check the indexer loss at its end.
 6. **Decoding speed.** The KDA state update is one fused Triton kernel (`kda_decode.py`, untimed); the rest is eager, and
    Budgie 1's CUDA-graph decoder would need porting to the new cache. CSA / HCA cached decoding and chunked prefill with a
