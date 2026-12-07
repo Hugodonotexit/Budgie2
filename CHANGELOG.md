@@ -27,12 +27,11 @@
 - **KD loss**: `train.head_terms` sends every position through each head computation once (CE of the unscored rows, CE of the
   scored rows with weight 1 - alpha, KD of the scored rows, on gathered rows) instead of three passes over all rows
   (`Budgie2ForCausalLM._distill_loss` is kept as the reference; the same loss and gradients, tests/test_kd.py in float64), and
-  `head.kd_loss` chunks the first cluster (`KD_CHUNK` 512 rows) and every tail cluster (`KD_TAIL_CHUNK` 128 rows that have a
-  top-k token in it) separately: 13.3k -> 2.4k launches, one host sync per cluster instead of per cluster per chunk, and the
-  worst-case transient 0.95 -> 0.24 GiB. Whole 4-block micro-batch of 16 x 1,024 tokens with KD (forward + backward, V100):
-  5,570 -> 5,165 ms on one card, 5,533-5,585 -> 5,111-5,174 ms on the three cards at once (-7.8%); 7 blocks x 4 x 2,048 5,031 ->
-  4,821 ms, 10 x 1 x 4,096 3,802 -> 3,707 ms; losses equal to 5 digits. The trainer's own step time did not change in three 3-card runs and two one-card runs
-  (see docs/training.md).
+  `head.kd_loss` chunks the first cluster (`KD_CHUNK` 512 rows) and every tail cluster (the rows that have a top-k token in
+  it, `KD_TAIL_LOGITS` 11M logits per chunk = 128 rows of the 87k-row cluster) separately: one host sync per cluster instead of
+  per cluster per chunk, worst-case transient 0.95 -> 0.24 GiB. Whole 4-block micro-batch of 16 x 1,024 tokens with KD and a
+  real teacher's top-k mix (V100): 5,672 -> 5,409 ms (-4.7%); the trainer's `fwd+bwd` on the three V100s 5.68 -> 5.36 s
+  (-5.5%), on one V100 5.74 -> 5.47 s; 7 x 4 x 2,048 5,081 -> 4,997 ms. Details and the rest of the KD cost: docs/training.md.
 - The window log shows the CUDA allocator's retries (`ALLOCATOR RETRIES n`, `alloc_retries` in metrics.jsonl, summed over the ranks).
 - `tools/bench_head.py`, `tools/bench_kd_step.py`.
 
