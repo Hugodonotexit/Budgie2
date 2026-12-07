@@ -39,6 +39,12 @@ TOKEN_KIB = 80.0                 # per token of the micro-batch on top of the la
                                  # targets (stage-1 run on the 3 V100s, 2026-12-07, KD on: 4 blocks x 1,024 at 16 rows peaked at
                                  # 12.6-12.7 GiB against the 11.4 estimated without this term, and 7 blocks x 2,048 at 6 rows,
                                  # which the estimate put at 14.5 of the 14.7 budget, ran out of memory in its first forward)
+                                 # That fit was made with distillation on and the old KD loss, whose transient moved by up to ~1 GiB from
+                                 # batch to batch (one 512-row chunk with every top-k token in the 87k-row last cluster: +0.95 GiB, a
+                                 # typical one +0.2). The KD loss now has chunks of 512 first-cluster rows and 128 tail rows (head.py):
+                                 # at most +0.24 GiB, and a whole 4 blocks x 16 x 1,024 micro-batch peaks at 10.85 GiB with and without
+                                 # KD (tools/bench_kd_step.py), so KD needs no term of its own here (a flat +0.5 GiB would put the 10 x
+                                 # 4,096 plan, estimated 14.2 of 14.7 GiB, over the budget).
 # Cost model for the time per token: a layer's forward + backward costs BASE_US per token (4 blocks x 1,024 tokens, 16
 # rows, recompute all: 5.1 s per 16,384 tokens), each recomputed layer adds its FORWARD_US, and every micro-batch pays
 # LAUNCH_MS per layer in launches (one row without recompute: 0.7 s per micro-step against 1.4 s for four rows: ~0.47 s

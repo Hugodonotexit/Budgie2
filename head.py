@@ -1,5 +1,7 @@
 """The output head: an adaptive softmax tied to the input tables."""
 
+import functools
+
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
@@ -9,11 +11,19 @@ from .configuration_budgie2 import Budgie2Config
 from .embeddings import AdaptiveInput
 
 LOSS_CHUNK = 2048  # tokens whose vocabulary logits exist at the same time when computing the loss
-KD_CHUNK = 512     # rows of the distillation loss at a time: a row with a top-k token in the last cluster needs [rows, 87,127]
-                   # logits in fp32 plus the soft-cap's saved tensors. Measured on the CPU in fp32 (peak RSS, 4,096 rows
-                   # through kd_loss + backward): 4.5 GB over the baseline at 2,048 rows per chunk, 1.5 GB at 512, same loss and
-                   # gradients (tests/test_kd.py). The first backward after the 4 -> 7 growth with KD on ran out of memory at
-                   # 13.1 GiB allocated in this loss's recompute (real stage-1 run, 2026-12-07, 4 rows of 2,048 per micro-batch).
+KD_CHUNK = 512     # rows of the distillation loss's first-cluster part at a time: [rows, 12,291] fp32 logits plus the soft-cap's saved tensors
+KD_TAIL_LOGITS = 11_000_000   # logits of a tail cluster's part at a time (rows x cluster width): 128 rows of the 87,127-row last
+                   # cluster, 390 of the 28,672-row second, 900 of the 12,288-row first. A row with a top-k token in the last cluster
+                   # needs [rows, 87,127] logits in fp32 plus the soft-cap's saved tensors, ~2 MiB per row. The two parts are separate
+                   # chunk loops (a row's tail logits are built only for the rows that have a top-k token in that cluster), each
+                   # recomputed in backward, so the peak is bounded by one chunk of either, whatever the batch holds. Before
+                   # (2026-12-07) one loop of 512 rows did both: +0.2 GiB for a typical batch and +0.95 GiB for one whose top-k
+                   # tokens all fall in the last cluster (GPU, fp16, 2,047 rows through kd_loss + backward), 24 chunks of ~470
+                   # launches and a host sync per cluster per chunk (330 ms for 12k rows); and the first backward after the
+                   # 4 -> 7 growth with KD on ran out of memory at 13.1 GiB allocated in that loss's recompute (real stage-1
+                   # run, 2026-12-07, 4 rows of 2,048 per micro-batch, chunks of 2,048 rows). A real teacher's top-8 tokens are
+                   # rare ones often (92 / 81 / 36% of the rows have one in cluster 1 / 2 / 3), so the tail chunks are numerous and
+                   # their size, not the first cluster's, sets the launches: sized by columns, not rows (tools/bench_head.py kd).
 
 
 class AdaptiveSoftmaxHead(nn.Module):
@@ -121,13 +131,6 @@ class AdaptiveSoftmaxHead(nn.Module):
                 yield rows, h.index_select(0, rows) @ table.proj[i - 1].weight, table.tok[i].weight, local
             start += counts[i]
 
-    def _fused_loss(self, h, rank, table):
-        """Mean negative log-likelihood by Liger's fused linear cross entropy, which never builds the logits. Same value
-        and gradients as the chunked loss below."""
-        valid = rank >= 0
-        total = sum(linear_cross_entropy(x, w, t, self.softcap, "sum") for _, x, w, t in self._fused_parts(h, valid, rank.clamp_min(0), table))
-        return total / valid.sum().clamp_min(1)
-
     def _token_nll_fused(self, h, valid, tgt, table):
         """_token_nll by the same fused kernel, per token (no gradient): no [tokens, vocabulary] logits at all."""
         nll = torch.zeros(h.shape[0], dtype=torch.float32, device=h.device)
@@ -152,14 +155,20 @@ class AdaptiveSoftmaxHead(nn.Module):
         nll = torch.cat([self._token_nll(h[s:s + LOSS_CHUNK], rank[s:s + LOSS_CHUNK], table)[0] for s in range(0, h.shape[0], LOSS_CHUNK)])
         return nll, rank
 
-    def loss(self, hidden, labels, table: AdaptiveInput):
-        """Mean next-token negative log-likelihood; labels < 0 (-100) are ignored. Token chunks are
-        recomputed in backward instead of keeping their vocabulary logits."""
-        h = hidden[:, :-1].reshape(-1, hidden.shape[-1])
-        tgt = labels[:, 1:].reshape(-1).to(h.device)
-        rank = torch.where(tgt >= 0, table.rank_of[tgt.clamp_min(0)], torch.full_like(tgt, -1))
+    def next_token_ranks(self, labels, table: AdaptiveInput):
+        """The frequency rank of every next-token target, flat [B * (T - 1)] (-1 where the label is ignored): row b * (T - 1) + t
+        is the target of position t of sequence b."""
+        tgt = labels[:, 1:].reshape(-1).to(table.rank_of.device)
+        return torch.where(tgt >= 0, table.rank_of[tgt.clamp_min(0)], torch.full_like(tgt, -1))
+
+    def nll_sum(self, h, rank, table: AdaptiveInput):
+        """Summed negative log-likelihood and number of counted rows of hidden states h [N, d] against target ranks
+        [N] (-1 ignored), with gradients; the numerator and denominator of `loss`. Token chunks are recomputed in
+        backward instead of keeping their vocabulary logits (or, with the fused kernel, never have any)."""
         if use("loss", h):
-            return self._fused_loss(h, rank, table)
+            valid = rank >= 0
+            total = sum(linear_cross_entropy(x, w, t, self.softcap, "sum") for _, x, w, t in self._fused_parts(h, valid, rank.clamp_min(0), table))
+            return total, valid.sum()
         total, count = h.new_zeros((), dtype=torch.float32), rank.new_zeros(())
         for start in range(0, h.shape[0], LOSS_CHUNK):
             args = (h[start:start + LOSS_CHUNK], rank[start:start + LOSS_CHUNK])
@@ -168,11 +177,17 @@ class AdaptiveSoftmaxHead(nn.Module):
             else:
                 nll, n = self._nll(*args, table)
             total, count = total + nll, count + n
+        return total, count
+
+    def loss(self, hidden, labels, table: AdaptiveInput):
+        """Mean next-token negative log-likelihood; labels < 0 (-100) are ignored. Token chunks are
+        recomputed in backward instead of keeping their vocabulary logits."""
+        total, count = self.nll_sum(hidden[:, :-1].reshape(-1, hidden.shape[-1]), self.next_token_ranks(labels, table), table)
         return total / count.clamp_min(1)
 
     def _row_nll_fused(self, h, rank, table):
         """Summed negative log-likelihood of ONE sequence (h [T, d], rank [T]) by Liger's fused linear cross entropy: a
-        scalar, the numerator of _fused_loss. Liger works out the gradient inside its forward pass when its input needs
+        scalar, the numerator of nll_sum. Liger works out the gradient inside its forward pass when its input needs
         one, and backward only scales it by the incoming gradient: one call per sequence is what lets each sequence be
         weighted differently (DPO: d loss / d log-likelihood is different for every sequence)."""
         valid = rank >= 0
@@ -225,32 +240,48 @@ class AdaptiveSoftmaxHead(nn.Module):
         x = x.to(torch.promote_types(x.dtype, torch.float32))
         return self.softcap * torch.tanh(x / self.softcap) if self.softcap else x
 
-    def _rank_log_probs(self, h, rank, rows_ok, table):
-        """Student log-probabilities [n, k] of the tokens of frequency ranks `rank` [n, k], from hidden states h [n, d],
-        with gradients: the token's cluster log-probability plus, in a tail cluster, its log-probability inside the
-        cluster, soft-capped as in the NLL. A tail cluster's logits are built only for the rows (rows_ok [n] True)
-        that have one of their k tokens in it; most rows' top-k tokens all sit in the first, frequent cluster."""
-        cuts = self.cuts
+    def _kd_head_part(self, h, rank, table):
+        """The first-cluster part of the student's log-probabilities of the tokens of frequency ranks `rank` [n, k] for
+        hidden states h [n, d]: log P(token) for a token of the first cluster, log P(its cluster) for a tail token."""
         head = h @ table.tok[0].weight.t()
         if self.cluster_vectors is not None:
             head = torch.cat([head, h @ self.cluster_vectors.t()], -1)
         head = self._cap_wide(head)
-        cluster, head_idx = self._clusters(rank)
-        lp = head.gather(1, head_idx) - torch.logsumexp(head, -1, keepdim=True)
+        _, head_idx = self._clusters(rank)
+        return head.gather(1, head_idx) - torch.logsumexp(head, -1, keepdim=True)
+
+    def _kd_tail_part(self, h, rank, i, table):
+        """Tail cluster i's part of the log-probabilities [m, k]: log P(token | cluster) where the token is in the
+        cluster, 0 elsewhere, for the rows (hidden states h [m, d], ranks [m, k]) that have a token in it."""
+        cuts = self.cuts
+        logits = self._cap_wide((h @ table.proj[i - 1].weight) @ table.tok[i].weight.t())
+        local = (rank - cuts[i]).clamp(0, cuts[i + 1] - cuts[i] - 1)
+        inside = logits.gather(1, local) - torch.logsumexp(logits, -1, keepdim=True)
+        return torch.where((rank >= cuts[i]) & (rank < cuts[i + 1]), inside, torch.zeros_like(inside))
+
+    def _rank_log_probs(self, h, rank, rows_ok, table):
+        """Student log-probabilities [n, k] of the tokens of frequency ranks `rank` [n, k], from hidden states h [n, d],
+        with gradients: the token's cluster log-probability plus, in a tail cluster, its log-probability inside the
+        cluster, soft-capped as in the NLL. The first cluster's part runs over chunks of KD_CHUNK rows; a tail cluster's
+        logits are built only for the rows (rows_ok [n] True) that have one of their k tokens in it (most rows' top-k
+        tokens all sit in the first, frequent cluster), KD_TAIL_LOGITS / the cluster's width of them at a time. Every
+        chunk is recomputed in backward instead of kept."""
+        grad = torch.is_grad_enabled() and h.requires_grad
+        run = (lambda fn, *a: checkpoint(fn, *a, use_reentrant=False)) if grad else (lambda fn, *a: fn(*a))
+        lp = torch.cat([run(self._kd_head_part, h[s:s + KD_CHUNK], rank[s:s + KD_CHUNK], table)
+                        for s in range(0, h.shape[0], KD_CHUNK)])
+        cluster, _ = self._clusters(rank)
         for i in range(1, len(table.tok)):
-            hit = cluster == i
-            rows = torch.nonzero((hit & rows_ok[:, None]).any(1)).squeeze(1)
-            if rows.numel() == 0:
-                continue
-            logits = self._cap_wide((h.index_select(0, rows) @ table.proj[i - 1].weight) @ table.tok[i].weight.t())
-            local = (rank.index_select(0, rows) - cuts[i]).clamp(0, cuts[i + 1] - cuts[i] - 1)
-            inside = logits.gather(1, local) - torch.logsumexp(logits, -1, keepdim=True)
-            lp = lp.index_add(0, rows, torch.where(hit.index_select(0, rows), inside, torch.zeros_like(inside)))
+            rows = torch.nonzero(((cluster == i) & rows_ok[:, None]).any(1)).squeeze(1)       # one host sync per cluster
+            step = max(1, KD_TAIL_LOGITS // (self.cuts[i + 1] - self.cuts[i]))
+            for s in range(0, rows.numel(), step):
+                r = rows[s:s + step]
+                lp = lp.index_add(0, r, run(functools.partial(self._kd_tail_part, i=i, table=table), h.index_select(0, r), rank.index_select(0, r)))
         return lp
 
-    def _kd_sum(self, h, rank, logp, logp_rest, valid, table):
-        """Summed distillation cross-entropy of a chunk of rows (see kd_loss) and its number of valid rows."""
-        lp = self._rank_log_probs(h, rank, valid, table)
+    def _kd_sum(self, lp, logp, logp_rest, valid):
+        """Summed distillation cross-entropy of rows from the student's log-probabilities lp [n, k] of the teacher's k
+        tokens (see kd_loss), and the number of valid rows."""
         logp, logp_rest = logp.to(lp.dtype), logp_rest.to(lp.dtype)
         # Invalid rows may hold anything; give them zero teacher mass so nothing non-finite reaches the gradient.
         p = torch.where(valid[:, None], logp.exp(), torch.zeros_like(logp))
@@ -274,18 +305,10 @@ class AdaptiveSoftmaxHead(nn.Module):
 
         h [N, d] hidden states; topk_ids [N, k] Budgie token ids (distinct within a row), topk_logp [N, k] and
         logp_rest [N] the teacher's log-probabilities of them and of the rest (-inf: no rest), valid [N] bool. fp32
-        math, in chunks of KD_CHUNK rows recomputed in backward."""
+        math, in chunks (KD_CHUNK, KD_TAIL_LOGITS) recomputed in backward."""
         rank = table.rank_of[topk_ids.to(h.device).long().clamp(0, table.rank_of.numel() - 1)]
-        args = [x.to(h.device) for x in (rank, topk_logp, logp_rest, valid.bool())]
-        total, count = h.new_zeros((), dtype=torch.float32), args[3].new_zeros((), dtype=torch.long)
-        fn = lambda *a: self._kd_sum(*a, table)
-        for start in range(0, h.shape[0], KD_CHUNK):
-            chunk = [h[start:start + KD_CHUNK]] + [x[start:start + KD_CHUNK] for x in args]
-            if torch.is_grad_enabled() and h.requires_grad:
-                ce, n = checkpoint(fn, *chunk, use_reentrant=False)
-            else:
-                ce, n = fn(*chunk)
-            total, count = total + ce, count + n
+        rank, logp, logp_rest, valid = (x.to(h.device) for x in (rank, topk_logp, logp_rest, valid.bool()))
+        total, count = self._kd_sum(self._rank_log_probs(h, rank, valid, table), logp, logp_rest, valid)
         return total / count.clamp_min(1)
 
     @staticmethod

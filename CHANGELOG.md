@@ -35,6 +35,24 @@
 - **EMA copy** pinned and double-buffered on a side stream (`WeightEMA.guard()` before the optimizer's write): the training
   thread no longer waits for a ~1 GB/s pageable copy every 10 steps (172 -> 10 ms at 4 blocks, 1,210 -> 16 ms at 10, standalone);
   average and checkpoint identical to the synchronous copy (`tests/test_ema_pinned.py`).
+### Faster (speed investigation, 2026-12-07)
+
+- **Head loss** (`kernels.py`, the lean Liger fused linear cross entropy): chunks of at least 512 tokens (Liger's own size was one
+  token per chunk for the 87,127-row last cluster: ~1,400 launches) and a weight zero-padded to a multiple of 8 rows inside the
+  call (first cluster 12,288 + 3, last 87,127: aligned GEMMs). The pad rows are not parameters, are never in the loss
+  (the kernel reads V columns), get exactly zero gradient and are sliced off. 105 -> 28 ms and 1,420 -> 176 launches for the
+  head of 16 x 1,024 tokens (V100); same loss and gradients (tests/test_kernels.py against float64). `BUDGIE2_FLCE_ALIGNED=0`
+  switches it off.
+- **KD loss**: `train.head_terms` sends every position through each head computation once (CE of the unscored rows, CE of the
+  scored rows with weight 1 - alpha, KD of the scored rows, on gathered rows) instead of three passes over all rows
+  (`Budgie2ForCausalLM._distill_loss` is kept as the reference; the same loss and gradients, tests/test_kd.py in float64), and
+  `head.kd_loss` chunks the first cluster (`KD_CHUNK` 512 rows) and every tail cluster (the rows that have a top-k token in
+  it, `KD_TAIL_LOGITS` 11M logits per chunk = 128 rows of the 87k-row cluster) separately: one host sync per cluster instead of
+  per cluster per chunk, worst-case transient 0.95 -> 0.24 GiB. Whole 4-block micro-batch of 16 x 1,024 tokens with KD and a
+  real teacher's top-k mix (V100): 5,672 -> 5,409 ms (-4.7%); the trainer's `fwd+bwd` on the three V100s 5.68 -> 5.36 s
+  (-5.5%), on one V100 5.74 -> 5.47 s; 7 x 4 x 2,048 5,064 -> 4,978 ms, 10 x 1 x 4,096 3,829 -> 3,777 ms. Details and the rest of the KD cost: docs/training.md.
+- The window log shows the CUDA allocator's retries (`ALLOCATOR RETRIES n`, `alloc_retries` in metrics.jsonl, summed over the ranks).
+- `tools/bench_head.py`, `tools/bench_kd_step.py`.
 
 ### Added
 

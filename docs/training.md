@@ -47,7 +47,20 @@ Loss of a micro-batch: `(1 - alpha) * CE + alpha * KD + indexer_loss_weight * CS
 softmax's (Liger's fused kernel on a GPU), KD the forward cross-entropy to the teacher's top-k + rest distribution
 (`head.kd_loss`, else distill.py's chunked fallback), alpha 0 when distillation is off. Positions the teacher did not
 score (rows outside `stage.kd.row_fraction`, a dead teacher pool, Budgie-only ids) keep their plain next-token loss at
-every alpha, as in the model's own `_distill_loss`: N CE_all - alpha K CE_kd + alpha K KD over N for K scored positions of N.
+every alpha, as in the model's own `_distill_loss`, which is the reference: N CE_all - alpha K CE_kd + alpha K KD over N for K
+scored positions of N, three passes through the head, the second one over every row again (a masked label still costs the
+first cluster's GEMMs). The trainer's `train.head_terms` computes the same loss and gradients (tests/test_kd.py, float64) with
+every position going through each head computation once: CE of the unscored rows (weight 1), CE of the scored rows (weight
+1 - alpha; logged only, no gradient, at alpha 1) and KD of the scored rows (weight alpha), each on its own gathered rows
+(one stable sort, no extra host sync). Positions that are all scored are not split.
+
+The fused head loss (kernels.py, `_patch_liger_flce_forward`) chunks tokens at least 512 at a time and zero-pads the weight
+of a cluster whose row count is not a multiple of 8 (the first cluster 12,288 + 3, the last 87,127) inside the call, so the
+GEMMs are aligned and the 87k-row cluster is not run one token per chunk (Liger's own chunk size: ~1,400 launches). The pad rows
+are not parameters: the cross-entropy kernel reads V columns only, their gradient is exactly 0 and sliced off, nothing is
+saved or counted. `BUDGIE2_FLCE_ALIGNED=0` returns to Liger's chunking, unpadded. The KD loss (`head.kd_loss`) runs its
+first-cluster part in chunks of `KD_CHUNK` = 512 rows and each tail cluster in chunks of the rows that have a top-k token in
+it, sized by columns (`KD_TAIL_LOGITS` = 11M logits: 128 rows of the 87k-row cluster), each chunk recomputed in backward.
 
 Logs: `train.log` (`step | loss | ce | kd (kl, alpha) | idx | lr | gnorm | scale | skipped | <blocks>x<len> drop |
 tok/s | s/step (fwd+bwd, all-reduce, optimizer) | peak GiB`), a memory breakdown at the first step of every new
@@ -90,6 +103,33 @@ for the EMA weights.
   | 7 x 2,048 | 147,456 | 4 rows, all (auto) | 12.5 | 29.8 | 4.9k |
   | 10 x 4,096 | 147,456 | 1 row, all (auto) | 13.3 | 46.6 | 3.15k |
   | 10 x 4,096, Engram tables in host RAM | 147,456 | 1 row, all | 13.0 | 49-59 (CPU shared) | 2.4-3.0k |
+
+  **Head loss and KD loss (2026-12-07; `tools/bench_head.py`, `tools/bench_kd_step.py`; V100, fp16, the real 4-block model,
+  16 rows x 1,024 tokens, 80% of the rows scored, top-8 targets with a real teacher's cluster mix).** The head alone, forward +
+  backward: the lean Liger loss took 105 ms and 1,420 launches (the 87,127-row cluster ran one token per chunk), 28 ms and
+  176 launches with chunks of at least 512 tokens over a weight padded to a multiple of 8; loss and gradients equal to the
+  unpadded ones, both as far from float64 (relative gradient error 1.2e-2 of the hidden states, 5.7e-4 first cluster: the fp16
+  rounding of p - onehot, the same in both). KD: the live teachers' top-8 tokens are rare ones often (a Qwen3.5 teacher at step
+  ~5: 90 / 80 / 31-45% of the scored rows have one in cluster 1 / 2 / 3; the target token alone would give 5 / 4 / 1%), so the
+  tail clusters dominate the KD loss and it is GPU-bound in memory-bound elementwise passes over [rows, 87k] logits
+  (soft cap, logsumexp, gather and their backward: ~25 passes; the head loss of a micro-batch is ~400 ms of GPU time). A whole micro-batch
+  (forward + backward, every layer recomputed; the loss of the base and the new code equal to 5 digits, peak allocated memory
+  10.85 GiB with and without KD in both):
+
+  | | before | after |
+  |---|---|---|
+  | 4 x 16 x 1,024, KD alpha 0.5 | 5,672 / 5,695 ms | 5,409 / 5,423 ms (-4.7%) |
+  | 4 x 16 x 1,024, no KD | 5,116 / 5,125 ms | 5,045 ms |
+  | 4 x 16 x 1,024, KD, top-k near the target (few tail hits) | 5,570 / 5,577 / 5,533-5,585 ms | 5,165 / 5,182 / 5,111-5,174 ms (-7.8%) |
+  | 7 x 4 x 2,048, KD (all rows scored) | 5,064 / 5,063 ms | 4,978 / 4,979 ms (-1.7%) |
+  | 10 x 1 x 4,096, KD (the row scored) | 3,829 ms | 3,777 ms (-1.4%) |
+  | trainer, 3 V100s, 4 x 1,024, 49k tokens, KD: `fwd+bwd` mean of steps 2-13 | 5.67 / 5.68 s | 5.36 s (-5.5%) |
+  | trainer, one V100, 16 rows x 1,024, KD | 5.74 s | 5.47 s (-4.7%) |
+
+  KD costs +556 ms before and +364 ms after at 4 x 1,024 (the remainder: a fused soft-capped logsumexp for the tail logits would
+  be the next step). Chunking the KD loss by rows alone (128 rows of every tail cluster) was a net zero in the trainer's first
+  real runs (5.77 s against 5.68): with a real teacher's targets it needs many more tail chunks than the bench's, and the chunks must
+  be sized by columns (`KD_TAIL_LOGITS`).
 
   The micro-batch size matters far more than the recompute set: below ~4 rows of 1,024 tokens a step is launch-bound, so
   recomputing everything at the largest micro-batch that fits is as fast as recomputing a part at 4 rows (8.5k tokens/s
@@ -465,6 +505,20 @@ a checkpoint every 4 steps), stage-1 pool, fresh model with the Qwen embedding i
   differ). A worker killed during 10 x 4,096 made `run_stage.sh` restart from checkpoint 24 (the growth to 10 blocks ran again,
   as it must from a checkpoint taken before it): step 25 had the same ce 7.5608. A SIGTERM during step 32 finished the step,
   evaluated and wrote the final checkpoint. No embedding-init line on a resume, no second growth.
+* Re-check after the head / KD loss changes (2026-12-07, 16 steps at 4 x 1,024, 49k tokens, `stage.kd.row_fraction` 0.8, alpha 1 -> 0,
+  csa_dense_steps 8, the three live teachers, the three V100s; main before the changes: two runs, after: three): **no
+  CUDA allocator retry** in any run (the window log now prints `ALLOCATOR RETRIES n` when the allocator freed its cache and
+  tried again, summed over the ranks; `alloc_retries` in metrics.jsonl): peak allocated 11.6-11.8 GiB, reserved 11.99 GiB of
+  15.8 (with the 512-row KD chunks and the real `expandable_segments` of 63efaf0 the main code did not retry either; the retries
+  of the first real run came with 2,048-row KD chunks and without the allocator setting). The planner's estimate for KD runs is
+  12.6 GiB with no term of its own for KD: its constants were fitted on KD runs with the old loss, and a flat extra 0.5 GiB put
+  the 10 x 4,096 plan (estimated 14.2 of 14.7 GiB) over the budget. The all-reduce wait (the ranks' compute time differs) is still
+  0.08-1.7 s per step with zero retries (mean 0.4-1.0 s of a 7 s step, 8.1 and 6.7 s at the first step): retries were not its only
+  cause, and the cause of the rest was not investigated. **The `fwd+bwd` doubling at steps 9-12 of the first real run did not
+  come back** in the five 3-GPU runs and the three one-GPU runs (`fwd+bwd` 5.4-6.1 s throughout, also past the CSA switch to top-k selection at step 9, and with it at step 5 for
+  csa_dense_steps 4): what stands out instead is one slow step in every run, 1.0-1.2 s above the others at the same step
+  in every run of the same data (step 14 of the 3-GPU runs, steps 6 and 11 of the one-GPU runs: 6.6-7.0 s against 5.4-5.8; the 3-GPU
+  step-14 batch has a higher loss, 8.33 against 7.74 and 7.93 around it); the cause was not investigated.
 * Teachers down: one address at a closed port: training goes on with the other two (`DOWN` in the log), no stall. All three closed:
   the first step waits `wait_for_teacher` (60 s), the log says `kd NONE SCORED`, the rest run at full speed on the next-token
   loss (before the fix every second step waited ~60 s).

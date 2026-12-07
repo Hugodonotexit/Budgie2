@@ -101,6 +101,10 @@ def _patch_liger_flce_backward():
 _patch_liger_flce_backward()
 
 
+FLCE_MIN_CHUNK = 512      # tokens per chunk of the lean fused loss at least (see _patch_liger_flce_forward)
+FLCE_ALIGNED = os.environ.get("BUDGIE2_FLCE_ALIGNED", "1") == "1"      # the minimum chunk and the padded weight, below
+
+
 def _patch_liger_flce_forward():
     """Liger's fused linear cross entropy forward, lean for the calls Budgie makes (2026-12-04): per token chunk it
     copied the loss slice onto itself (loss_1d[s:e] = loss_1d_slice, the same memory) and the input gradient into
@@ -109,7 +113,21 @@ def _patch_liger_flce_forward():
     where the kernel wrote it, and there is no sync: 2 launches + 1 sync less per chunk, ~150 copies per stage-4 micro
     batch. Same kernels and the same order of operations otherwise: bitwise equal. Other arguments (bias, class
     weights, z-loss, label smoothing, accuracy, token scaling, "mean", no fp32 accumulation): Liger's own forward.
-    Off with BUDGIE2_FLCE_LEAN=0."""
+
+    Two more changes against Liger's chunking (2026-12-07, a V100: the 87,127-row tail cluster of the adaptive softmax took
+    105 ms, 1,400 launches, against 30 ms and 176 launches with both):
+      * Liger sizes a chunk by ceil(tokens / ceil(V / H)) so that its logits stay as small as the input: for a cluster with
+        V = 87,127 rows and H = 160 that is 1 token per chunk for the 600-odd tokens that fall in the cluster, a GEMM and
+        a kernel launch per token. The chunk is at least MIN_CHUNK tokens (or all of them): the logits of a chunk are then
+        at most MIN_CHUNK x V fp16 (89 MB at 512 x 87,127, a bounded amount whatever the number of tokens).
+      * V is not a multiple of 8 for the first cluster (12,288 + 3 cluster logits) or the last (87,127): the GEMMs on
+        [tokens, V] then run unaligned kernels. The weight is zero-padded to a multiple of 8 rows for them. The padding is
+        made here, per call, and is not a parameter: the cross-entropy kernel reads n_cols = V columns only, so the pad
+        columns (x @ 0 = 0 exactly) never enter the softmax or the loss, they multiply zero weight rows in the input
+        gradient, and their weight gradient is exactly 0 and is sliced off ([:V]) before it is returned.
+    Same loss and the same gradients up to the rounding of differently blocked fp16 GEMMs (tests/test_kernels.py compares
+    both with float64). Off with BUDGIE2_FLCE_ALIGNED=0 (Liger's chunking, unpadded: the lean forward of 2026-12-04);
+    BUDGIE2_FLCE_LEAN=0 switches the lean forward off altogether."""
     if LIGER_ERROR is not None or os.environ.get("BUDGIE2_FLCE_LEAN", "1") != "1":
         return
     import triton
@@ -137,15 +155,20 @@ def _patch_liger_flce_forward():
         block = min(flce.MAX_FUSED_SIZE, triton.next_power_of_2(V))
         inc_factor = triton.cdiv(V, H)                                   # Liger's chunking, unchanged
         chunk_size = triton.next_power_of_2(triton.cdiv(BT, inc_factor))
+        padded = weight
+        if FLCE_ALIGNED:
+            chunk_size = min(max(chunk_size, FLCE_MIN_CHUNK), triton.next_power_of_2(BT))
+            if V % 8:
+                padded = torch.cat([weight, weight.new_zeros(8 - V % 8, H)], 0)
         needs_grad = _input.requires_grad
         grad_input = torch.empty_like(_input) if needs_grad else torch.zeros_like(_input)
-        grad_weight = torch.zeros_like(weight, dtype=torch.float32) if needs_grad and weight.requires_grad else None
+        grad_weight = torch.zeros_like(padded, dtype=torch.float32) if needs_grad and weight.requires_grad else None
         loss_1d = torch.zeros(BT, dtype=torch.float32, device=_input.device)
         target = target.contiguous()
         for start in range(0, BT, chunk_size):
             end = min(start + chunk_size, BT)
             x = _input[start:end]
-            logits = (x @ weight.t()).contiguous()                       # becomes d loss / d logits in place
+            logits = (x @ padded.t()).contiguous()                       # becomes d loss / d logits in place
             loss_slice = loss_1d[start:end]
             ce_kernel[(end - start,)](
                 X_ptr=logits, X_stride=logits.stride(-2), Y_ptr=target[start:end], Y_stride=1, weight_ptr=None,
@@ -156,11 +179,11 @@ def _patch_liger_flce_forward():
                 RETURN_TOKEN_ACCURACY=False, RETURN_PREDICTED_TOKENS=False, HAS_WEIGHT=False,
                 HAS_SOFTCAPPING=softcap is not None, HAS_GRADIENTS=needs_grad, BLOCK_SIZE=block, num_warps=warps)
             if needs_grad:
-                torch.mm(logits, weight, out=grad_input[start:end])
+                torch.mm(logits, padded, out=grad_input[start:end])
                 if grad_weight is not None:
                     torch.addmm(grad_weight, logits.t(), x, out_dtype=torch.float32, out=grad_weight)
         loss = loss_1d if reduction == "none" else torch.sum(loss_1d)
-        grad_weight = grad_weight.to(weight.dtype) if grad_weight is not None else None
+        grad_weight = grad_weight[:V].to(weight.dtype) if grad_weight is not None else None
         return loss, None, None, None, grad_input, grad_weight, None
 
     forward._budgie_lean = True

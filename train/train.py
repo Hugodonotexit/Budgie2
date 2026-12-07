@@ -288,47 +288,69 @@ class EngramOffload:
 # ---------------------------------------------------------------------------------------------------- loss
 def forward_loss(model, ids, labels, document_starts, alpha, kd_targets=None):
     """One micro-batch's training loss and its parts (detached floats): (1 - alpha) CE + alpha KD + the CSA indexer
-    loss. kd_targets: distill.targets_for(...) of these rows, needed when alpha > 0.
-
-    Positions the teacher did not score (rows outside KDConfig.row_fraction, a dead teacher pool, Budgie-only ids) keep
-    their plain next-token loss at every alpha, as Budgie2ForCausalLM._distill_loss does: per position the loss is
-    (1 - alpha) CE + alpha KD where the teacher scored it and CE elsewhere, averaged over the labelled positions
-    (N CE_all - alpha K CE_kd + alpha K KD over N, K the scored positions). When every labelled position is scored and
-    alpha is 1, the CE is only logged (no gradient)."""
+    loss. kd_targets: distill.targets_for(...) of these rows, needed when alpha > 0. The head's part is `head_terms`."""
     out = model.model(input_ids=ids, document_starts=document_starts, use_cache=False)
-    hidden, table, head = out.last_hidden_state, model.model.embed.adaptive, model.head
-    terms, parts = [], {}
-    n_kd = n_label = 0
-    if alpha > 0:
-        valid = kd_targets[3]
-        n_kd, n_label = torch.stack([valid.sum(), (labels[:, 1:] >= 0).sum()]).tolist()      # one host sync
-    covered = alpha > 0 and n_kd == n_label
-    if alpha >= 1 and covered:
-        with torch.no_grad():
-            ce = head.loss(hidden.detach(), labels, table)
-    else:
-        ce = head.loss(hidden, labels, table)
-        terms.append((1.0 - alpha) * ce if covered else ce)
-    parts["ce"] = ce.detach().float()
-    if alpha > 0 and n_kd:
-        d = hidden.shape[-1]
-        kd, entropy = distill.kd_loss(head, hidden[:, :-1].reshape(-1, d), table, *kd_targets)
-        if covered:
-            terms.append(alpha * kd)
-        else:
-            kd_labels = labels.clone()
-            kd_labels[:, 1:] = kd_labels[:, 1:].masked_fill(~valid.view(labels.shape[0], -1), -100)
-            terms.append(alpha * (n_kd / n_label) * (kd - head.loss(hidden, kd_labels, table)))
-        parts["kd"] = kd.detach().float()
-        parts["kd_kl"] = (kd.detach() - entropy).float()
-        parts["kd_cover"] = torch.tensor(n_kd / n_label)
+    terms, parts = head_terms(model, out.last_hidden_state, labels, alpha, kd_targets)
     aux = model.model.indexer_loss
     if aux is not None and model.config.indexer_loss_weight:
         terms.append(model.config.indexer_loss_weight * aux)
         parts["indexer"] = aux.detach().float()
-    loss = sum(terms[1:], terms[0]) if terms else hidden.sum() * 0.0     # (no labelled position at all: no gradient)
+    loss = sum(terms[1:], terms[0]) if terms else out.last_hidden_state.sum() * 0.0     # (no labelled position at all: no gradient)
     parts["loss"] = loss.detach().float()
     return loss, parts
+
+
+def head_terms(model, hidden, labels, alpha, kd_targets=None):
+    """The output head's loss terms of a micro-batch (a list to add up) and their parts (detached floats: ce, and with
+    distillation kd, kd_kl, kd_cover) for the final hidden states [B, T, d].
+
+    Positions the teacher did not score (rows outside KDConfig.row_fraction, a dead teacher pool, Budgie-only ids) keep
+    their plain next-token loss at every alpha, as Budgie2ForCausalLM._distill_loss does: per position the loss is
+    (1 - alpha) CE + alpha KD where the teacher scored it and CE elsewhere, averaged over the N labelled positions. That
+    function is the reference and computes it as N CE_all - alpha K CE_scored + alpha K KD over N, K the scored
+    positions: three passes through the head, the second of them over every row again (a masked label still costs the
+    first cluster's GEMMs). Here every position goes through each head computation it needs once: CE of the unscored
+    rows (weight 1), CE of the scored rows (weight 1 - alpha) and KD of the scored rows (weight alpha), each on its own
+    gathered rows, the same loss and gradients up to summation order (tests/test_kd.py). When every labelled position is
+    scored the rows are not split, and at alpha 1 the CE of the scored rows is only logged (no gradient)."""
+    terms, parts = [], {}
+    table, head, d = model.model.embed.adaptive, model.head, hidden.shape[-1]
+    h, rank = hidden[:, :-1].reshape(-1, d), head.next_token_ranks(labels, table)
+    n_kd = n_label = 0
+    if alpha > 0:
+        valid = kd_targets[3]
+        n_kd, n_label = torch.stack([valid.sum(), (rank >= 0).sum()]).tolist()      # one host sync
+    covered = alpha > 0 and n_kd == n_label
+    if alpha > 0 and n_kd and not covered:
+        # scored rows first, then the unscored labelled ones (a stable sort of three keys: no further host sync). The
+        # scored rows are labelled: targets_for only marks positions with a label.
+        order = torch.sort(torch.where(valid, 0, torch.where(rank >= 0, 1, 2)), stable=True).indices
+        scored, unscored = order[:n_kd], order[n_kd:n_label]
+        h_s, rank_s = h.index_select(0, scored), rank.index_select(0, scored)
+        ce_u, _ = head.nll_sum(h.index_select(0, unscored), rank.index_select(0, unscored), table)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and alpha < 1):
+            ce_s, _ = head.nll_sum(h_s, rank_s, table)
+        kd, entropy = distill.kd_loss(head, h_s, table, *(x.index_select(0, scored) for x in kd_targets))
+        terms.append((ce_u + (1.0 - alpha) * ce_s + alpha * n_kd * kd) / n_label)
+        parts["ce"] = ((ce_u + ce_s) / n_label).detach().float()
+    else:
+        if alpha >= 1 and covered:
+            with torch.no_grad():
+                ce_sum, count = head.nll_sum(h.detach(), rank, table)
+            ce = ce_sum / count.clamp_min(1)
+        else:
+            ce_sum, count = head.nll_sum(h, rank, table)
+            ce = ce_sum / count.clamp_min(1)
+            terms.append((1.0 - alpha) * ce if covered else ce)
+        parts["ce"] = ce.detach().float()
+        if alpha > 0 and n_kd:
+            kd, entropy = distill.kd_loss(head, h, table, *kd_targets)
+            terms.append(alpha * kd)
+    if alpha > 0 and n_kd:
+        parts["kd"] = kd.detach().float()
+        parts["kd_kl"] = (kd.detach() - entropy).float()
+        parts["kd_cover"] = torch.tensor(n_kd / n_label)
+    return terms, parts
 
 
 # ---------------------------------------------------------------------------------------------------- the trainer
@@ -413,6 +435,7 @@ class Trainer:
 
         self.drop, self.shape, self.first_step_of_shape, self.offload = None, None, False, None
         self.paths_logged = False
+        self.alloc_retries = 0                    # torch.cuda num_alloc_retries at the last log window
         self.plan = None
         self.graphs = None
         if cfg.cuda_graphs:
@@ -949,11 +972,16 @@ class Trainer:
     def _log_window(self, done, stats, window):
         rt = self.rt
         keys = sorted(window["sums"])
-        vec = torch.tensor([window["n"]] + [window["sums"][k] for k in keys], dtype=torch.float64, device=rt.device)
+        retries = 0                          # the allocator's cudaMalloc retries (it freed its cache and tried again) since the last window
+        if rt.device.type == "cuda":
+            total = torch.cuda.memory_stats(rt.device).get("num_alloc_retries", 0)
+            retries, self.alloc_retries = total - self.alloc_retries, total
+        vec = torch.tensor([window["n"]] + [window["sums"][k] for k in keys] + [retries], dtype=torch.float64, device=rt.device)
         if rt.distributed:
             dist.all_reduce(vec)
         n = max(vec[0].item(), 1.0)
         means = {k: vec[1 + i].item() / n for i, k in enumerate(keys)}
+        retries = int(vec[-1].item())
         elapsed, steps = time.time() - window["t"], max(1, window["steps"])
         peak = torch.cuda.max_memory_allocated() / 2 ** 30 if rt.device.type == "cuda" else 0.0
         parts = f"loss {means.get('loss', float('nan')):.4f} | ce {means.get('ce', float('nan')):.4f}"
@@ -970,7 +998,9 @@ class Trainer:
                  f"scale {self.scaler.scale:g} | skipped {window['skipped']} | {shape} | "
                  f"{window['tokens'] / elapsed / 1e3:.2f}k tok/s | {elapsed / steps:.2f} s/step (fwd+bwd "
                  f"{tm['t_compute']:.2f}, all-reduce {tm['t_reduce']:.2f}, optimizer {tm['t_opt']:.2f}"
-                 + (f", waiting for the teachers {tm['t_kd']:.2f}" if self.kd_client is not None else "") + f") | {peak:.1f} GiB peak")
+                 + (f", waiting for the teachers {tm['t_kd']:.2f}" if self.kd_client is not None else "") + f") | {peak:.1f} GiB peak"
+                 + (f" | ALLOCATOR RETRIES {retries} (all ranks: the cache was freed and cudaMalloc tried again, the ranks fall out of step; "
+                    f"lower stage.memory_budget_gib)" if retries else ""))
         pool = self.kd_client.stats() if self.kd_client is not None and hasattr(self.kd_client, "stats") else None
         cached = pool.get("rows") if pool is not None and "members" not in pool else None       # a CachedTeacher's own counts
         if pool is not None and "members" not in pool:
@@ -986,7 +1016,7 @@ class Trainer:
         self.log.record(kind="train", step=done, **means, lr=stats["lr"], alpha=stats["alpha"], gnorm=stats["gnorm"],
                         scale=self.scaler.scale, skipped=window["skipped"], blocks=stats["blocks"],
                         seq_len=stats["seq_len"], dropped=window["dropped"] / steps,
-                        tok_s=window["tokens"] / elapsed, s_step=elapsed / steps, peak_gib=peak, **tm)
+                        tok_s=window["tokens"] / elapsed, s_step=elapsed / steps, peak_gib=peak, alloc_retries=retries, **tm)
         window.update(steps=0, n=0, skipped=0, tokens=0, dropped=0, t=time.time(), sums={}, times={})
 
     def close(self):
