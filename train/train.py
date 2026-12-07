@@ -64,7 +64,7 @@ from ..configuration_budgie2 import Budgie2Config
 from ..engram import EngramMemory
 from ..modeling_budgie2 import Budgie2ForCausalLM
 from . import checkpointing, data, distill, drop_path, ema, growth, hooks, optim, recompute
-from .train_config import GROUPS, STAGES, load_config, piecewise
+from .train_config import GROUPS, STAGES, default_output_dir, load_config, piecewise
 
 
 # ---------------------------------------------------------------------------------------------------- runtime
@@ -195,6 +195,19 @@ def set_csa_dense(model, on):
             m.dense, changed = bool(on), True
     model.config.csa_dense = bool(on)
     return changed
+
+
+def set_rope_extension(model, extension):
+    """Switch the stretched rotary positions (config.rope_extension: CSA, HCA, MQA) to `extension` (None = off) on a
+    built model, and record it in its config, which checkpoints carry. The tables are computed on every forward outside
+    the (compiled) layers, so nothing is rebuilt. Returns whether anything changed."""
+    if model.config.rope_extension == (dict(extension) if extension else None):
+        return False
+    model.config.rope_extension = dict(extension) if extension else None
+    for (_, extend), rotary in model.model.rotary.items():
+        if extend:
+            rotary.scaling = model.config.rope_extension
+    return True
 
 
 def checkpointed_layers(n_layers, fraction):
@@ -407,6 +420,13 @@ class Trainer:
         # --- weights: resume > init_from > fresh -------------------------------------------------------------
         resume_dir = checkpointing.latest(cfg.output_dir) if cfg.resume else None
         init_dir = None if resume_dir else self._init_dir()
+        opt_dir = None                       # where a start from init_from takes its optimizer state
+        if init_dir and st.init_optimizer_state:
+            opt_dir = self._source(st.init_optimizer_from) if st.init_optimizer_from else init_dir
+            if not os.path.isfile(os.path.join(opt_dir, checkpointing.TRAINER_STATE)):
+                raise FileNotFoundError(f"stage {st.name}: {opt_dir} has no {checkpointing.TRAINER_STATE}, so no optimizer "
+                                        "state (set stage.init_optimizer_from to a checkpoint, or stage."
+                                        "init_optimizer_state false)")
         src = resume_dir or init_dir
         blocks = (checkpointing.saved_blocks(src) if src else st.blocks_at(0, self.full_blocks))
         t0 = time.time()
@@ -448,10 +468,14 @@ class Trainer:
                 self.log(f"resume: checkpoint written by {ts['world']} ranks, this run has {rt.world}: optimizer shards "
                          f"are re-balanced; the random windows of each rank change (a stage pool's do not)")
             del ranks
-        elif init_dir and st.init_optimizer_state:
-            ts = torch.load(os.path.join(init_dir, checkpointing.TRAINER_STATE), map_location="cpu", weights_only=False)
+        elif opt_dir:
+            ts = torch.load(os.path.join(opt_dir, checkpointing.TRAINER_STATE), map_location="cpu", weights_only=False)
             self.scaler.load_state_dict(ts["scaler"])
-            opt_parts = [r["optimizer"] for r in checkpointing.load_rank_files(init_dir).values()]
+            ranks = checkpointing.load_rank_files(opt_dir)
+            opt_parts = [r["optimizer"] for r in ranks.values()]
+            engram_state = ranks[min(ranks)].get("engram")       # every rank keeps a full replica of the Engram moments
+            self.log(f"optimizer state and loss scale from {opt_dir}")
+            del ranks
 
         self.drop, self.shape, self.first_step_of_shape, self.offload = None, None, False, None
         self.paths_logged = False
@@ -474,6 +498,9 @@ class Trainer:
         self.opt.init_state()
         if engram_state is not None and self.engram is not None:
             self.engram.load_state_dict(engram_state)
+        elif opt_dir and (engram_state is not None) != (self.engram is not None):
+            self.log("init: the Engram tables' moments start from zero (model_config engram_offload differs from the run "
+                     "the checkpoint comes from: pass the same value to every stage)")
         self.log(self.opt.describe())
         self.ema = ema.WeightEMA(cfg.ema_decay, cfg.ema_interval, self.opt) if cfg.ema_decay else None
         if self.ema is not None:
@@ -498,7 +525,8 @@ class Trainer:
             self.log(f"distillation: alpha {list(st.kd.alpha_points)}, client {st.kd.client}"
                      + (f" {list(st.kd.addresses)}" if st.kd.addresses else "")
                      + (", STOPPED at step %s" % self.kd_state["stopped_at"] if self.kd_state["stopped"] else ""))
-        self.ckpt = checkpointing.AsyncCheckpointer(cfg.output_dir, rt.rank, rt.world, cfg.keep_checkpoints,
+        self.ckpt = checkpointing.AsyncCheckpointer(cfg.output_dir, rt.rank, rt.world,
+                                                    st.keep_checkpoints or cfg.keep_checkpoints,
                                                     cfg.tokenizer_dir, log=self.log,
                                                     keep_full=cfg.keep_full_checkpoints)
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="prefetch")
@@ -522,6 +550,7 @@ class Trainer:
         cfg, rt = self.cfg, self.rt
         self.model = model
         model.train()
+        self.set_rope(self.step)
         self.shape = None                              # checkpointing is set again by prepare()
         if rt.distributed:
             sums = [None] * rt.world
@@ -584,6 +613,16 @@ class Trainer:
         self.log.record(kind="growth", step=step, blocks_before=old_blocks, blocks=blocks, sources=sources)
 
     # ------------------------------------------------------------------ per-step settings
+    @property
+    def save_interval(self):
+        return self.stage.save_interval or self.cfg.save_interval
+
+    def set_rope(self, step):
+        """The stretched rotary positions at `step`: the model's configured rope_extension from stage.rope_from_step
+        on, none before."""
+        extension = self.base.get("rope_extension")
+        return bool(extension) and set_rope_extension(self.model, extension if step >= self.stage.rope_from_step else None)
+
     def rows_and_len(self, step):
         """(rows of this rank, sequence length) at `step`."""
         st = self.stage
@@ -647,6 +686,10 @@ class Trainer:
         blocks = st.blocks_at(step, self.full_blocks)
         if blocks > self.model.config.num_blocks:
             self.grow_to(blocks, step)
+        if self.set_rope(step):
+            self.shape = None                     # (a captured CUDA graph holds the old tables: planned again)
+        if self.stage.rope_from_step and step == self.stage.rope_from_step:
+            self.log(f"step {step}: rope extension on: {self.model.config.rope_extension}")
         rows, seq_len = self.rows_and_len(step)
         blocks = self.model.config.num_blocks
         if self.shape != (blocks, seq_len):
@@ -711,17 +754,29 @@ class Trainer:
             os._exit(143)
         self.stop_requested = True
 
+    def _source(self, src):
+        """The directory of an init_from / init_optimizer_from value. "stage:<name>": the newest checkpoint of that
+        stage's default output directory (this run's environment and overrides do not apply to it), or the directory
+        itself when it holds a bare model (stage 10's average)."""
+        if not src.startswith("stage:"):
+            return src
+        name = src.split(":", 1)[1]
+        out = default_output_dir(name)
+        path = checkpointing.latest(out)
+        if path is None:
+            if os.path.isfile(os.path.join(out, "model.safetensors")):
+                return out
+            why = {"10": " (write the average of stage 9 first: train/average.py last, docs/stages.md)",
+                   "13": " (stage 13, DPO, has no Budgie 2 trainer; to go on without it: stage.init_from \"stage:12b\")"}
+            raise FileNotFoundError(f"init_from {src}: no checkpoint in {out}{why.get(name, '')}")
+        if name in STAGES:
+            done, want = int(path.rsplit("-", 1)[1]), STAGES[name].steps
+            if done < want:
+                self.log(f"WARNING: {src} is {path}, step {done:,} of that stage's {want:,}: it has not finished")
+        return path
+
     def _init_dir(self):
-        src = self.stage.init_from
-        if not src:
-            return None
-        if src.startswith("stage:"):
-            other = load_config(src.split(":", 1)[1])
-            path = checkpointing.latest(other.output_dir)
-            if path is None:
-                raise FileNotFoundError(f"init_from {src}: no checkpoint in {other.output_dir}")
-            return path
-        return src
+        return self._source(self.stage.init_from) if self.stage.init_from else None
 
     def _eval_set(self):
         """(windows [n, L] int64 tensor, source names or None): cfg.eval_set if it exists, else windows drawn once
@@ -779,7 +834,7 @@ class Trainer:
         engram.ahead = None
         nxt, seq_len = step + 1, batch.ids.shape[1]
         if (engram.staleness and self.pending is not None and self.pending[0] == nxt
-                and nxt % self.cfg.save_interval != 0
+                and nxt % self.save_interval != 0
                 and self.stage.blocks_at(nxt, self.full_blocks) <= blocks
                 and self.stage.seq_len_at(nxt) == seq_len):
             later = self.pending[1].result()
@@ -979,7 +1034,7 @@ class Trainer:
                 stop.fill_(int(self.stop_requested))
                 dist.all_reduce(stop, op=dist.ReduceOp.MAX)
                 self.stop_requested = bool(stop.item())
-            if done % cfg.save_interval == 0 or done == st.steps or self.stop_requested:
+            if done % self.save_interval == 0 or done == st.steps or self.stop_requested:
                 self.save(done)
             if self.stop_requested:
                 self.log(f"SIGTERM: stopped after step {done} (checkpoint written)")

@@ -14,11 +14,12 @@ the environment except through `load_config`, which applies, in order:
 A stage is data: its length phases, its tokens per step (and a batch ramp), its depth (a growth table), its category
 mix over the stage (interpolated), its LR points (piecewise linear: warm-up, constant, decay are just points), its
 stochastic-depth schedule, where it starts from, and its distillation block. Adding a stage is adding an entry to
-STAGES. docs/training.md explains the stage-1 schedule below.
+STAGES. docs/stages.md has the whole plan (Budgie 1's stages, ported).
 """
 
 import dataclasses
 import json
+import math
 import os
 import pathlib
 from dataclasses import dataclass, field
@@ -85,13 +86,20 @@ class Stage:
         normalized; every row's category is drawn from it.
     lr: [(step, lr)], piecewise linear, held past the last point. Warm-up / constant / decay are three segments.
     init_from: None (a fresh model), a checkpoint directory, or "stage:<name>" (the newest checkpoint of that stage's
-        output directory). Only used when the stage's own output directory has no checkpoint to resume.
-    init_optimizer_state: take the optimizer moments and loss scale from init_from too (else they start fresh).
+        default output directory, default_output_dir, or that directory itself where it is a bare model such as an
+        average). Only used when the stage's own output directory has no checkpoint to resume.
+    init_optimizer_state: take the optimizer moments (the Engram store's too) and loss scale from init_from (else they
+        start fresh).
+    init_optimizer_from: with init_optimizer_state, take them from this checkpoint (or "stage:<name>") instead: for a
+        start from averaged weights, which carry no optimizer state.
     pool_dir: the stage pool (the data component's data/pools.py, read by data.py) or None for random windows of the mix.
     document_mask: regex of categories whose rows get document masking (each packed document computed alone).
     csa_dense_steps: the first steps of the stage run every CSA layer dense (config.csa_dense), the indexer warm-up.
     model: Budgie2Config fields this stage sets (e.g. rope_extension for the long stages); applied to a new model and
         to a loaded checkpoint.
+    rope_from_step: the model's rope_extension (from `model` or TrainConfig.model_config) acts from this step on; the
+        steps before train without it.
+    keep_checkpoints, save_interval: this stage's own values of TrainConfig's (None = TrainConfig's).
     """
     name: str
     phases: tuple
@@ -106,11 +114,15 @@ class Stage:
     drop_path: tuple = ()
     init_from: str | None = None
     init_optimizer_state: bool = False
+    init_optimizer_from: str | None = None
     pool_dir: str | None = None
     document_mask: str = r"^(img_|sft)"
     csa_dense_steps: int = 0
     kd: KDConfig = field(default_factory=KDConfig)
     model: dict = field(default_factory=dict)
+    rope_from_step: int = 0
+    keep_checkpoints: int | None = None
+    save_interval: int | None = None
 
     @property
     def steps(self):
@@ -203,7 +215,7 @@ def wsd(peak, warmup, steps, decay_fraction=0.2, final_ratio=0.1):
 # 3.0B tokens at 1,024, 49k per step for the first 1,000 steps, then 98k. LR as Budgie 1: warm-up to 4e-4 over 1,000
 # steps, then stage 1's slice of its stages 1-8 cosine (3.97e-4 at the end); the Muon group runs at 5x (GROUPS). No drop
 # path (Budgie 1 had none). Distillation (alpha 1 -> 0 by step 10,000) is switched on by the launch overrides; CSA dense
-# for the first 1,000 steps (the indexer warm-up). Later stages are not ported yet.
+# for the first 1,000 steps (the indexer warm-up). Stages 2 on follow below.
 _S1_STEPS = 31_017
 _S1_TOKENS = 36 * 4096          # 147,456: 12 rows of 4096 per GPU on 3 GPUs (the smoke stage's)
 
@@ -220,6 +232,149 @@ STAGES = {
     "smoke": Stage(name="smoke", phases=(Phase(20, 4096),), tokens_per_step=_S1_TOKENS,
                    mix=((0.0, {"finephrase": 1.0}),), lr=((0, 1e-4),)),
 }
+
+# ------------------------------------------------------------------------------------------------ stages 2 - 14
+# Budgie 1's stages 2, 2b, 3-9, 11, 12a, 12b and 14 (docs/stages.md). Tokens per window length and the mixes are Budgie
+# 1's (data/stages.py, data/budgie1_plan.py), in Budgie 2 steps (data_stages.step_tokens), without 1M-token phases. The
+# depth plan is the user's (2026-12-07). LR: Budgie 1's schedule of each stage by TOKENS (positions below are tokens
+# into Budgie 1's stage; data_stages.step_at maps them to steps); the Muon group runs at 5x it (GROUPS), as in stage 1.
+# Every stage starts from the newest checkpoint of the stage before it, with its optimizer state, as Budgie 1 did.
+# Stage 10 is not a training stage: `python train/average.py last <stage 9's output> --n 16 --out <stage 10's output>`.
+# Stage 13 (DPO) has no Budgie 2 trainer.
+_POOLS = "/home/hugo/dolma_data/budgie2/stages"
+ROPE_1M = {"type": "yarn", "factor": 8.0, "original_max_position_embeddings": 131072, "beta_fast": 32, "beta_slow": 1}
+_B1_STEP = 131_072          # Budgie 1's tokens per step up to 128k: its step numbers and warm-ups in tokens
+
+
+def default_output_dir(stage_name):
+    return f"/home/hugo/ai/budgie2-stage{stage_name}"
+
+
+def _lr_points(name, points):
+    """((step, lr), ...) from [(tokens into Budgie 1's stage, lr)]; a repeated position is a step change."""
+    out = []
+    for position, lr in points:
+        step = data_stages.step_at(name, position)
+        if out and step <= out[-1][0]:
+            if abs(out[-1][1] - lr) < 1e-12:
+                continue
+            step = out[-1][0] + 1
+        out.append((step, lr))
+    return tuple(out)
+
+
+def _cosine(name, peak, final, warmup_tokens=0, offset=0, total=None, end=None, samples=32):
+    """[(position, lr)]: the cosine from `peak` to `final` over `total` tokens (default: the stage's), this stage
+    covering [offset, offset + end) of it, after a linear warm-up from 0 over `warmup_tokens` (Budgie 1's
+    _cosine_span_lr)."""
+    end = end or data_stages.budgie1_tokens(name)
+    total = total or end
+
+    def at(x):
+        return final + 0.5 * (peak - final) * (1 + math.cos(math.pi * min(1.0, (offset + x) / total)))
+    xs = sorted({end * i / samples for i in range(samples + 1)} | {warmup_tokens})
+    return ([(0, 0.0)] if warmup_tokens else []) + [(x, at(x)) for x in xs if x >= warmup_tokens]
+
+
+def _line_4_8(name):
+    """Stages 4-8: one line 6e-5 -> 5e-5 by tokens over the five of them."""
+    order = ("4", "5", "6", "7", "8")
+    total = sum(data_stages.budgie1_tokens(s) for s in order)
+    done = sum(data_stages.budgie1_tokens(s) for s in order[:order.index(name)])
+    end = data_stages.budgie1_tokens(name)
+    return [(0, 6e-5 - 1e-5 * done / total), (end, 6e-5 - 1e-5 * (done + end) / total)]
+
+
+# Stage 2 as Budgie 1 RAN it (its config.py records the history): stage 1's cosine (4e-4 -> 5e-5 over 48.9B tokens)
+# went on to its step 18,000, then 1e-4 to step 24,000 (a drop made by hand when the eval stalled), then a line from 8e-5
+# to 7.824e-5 at the stage's end. Stage 3 likewise: three re-aimed lines.
+_S2_DROP_1, _S2_DROP_2, _S2_END_LR = 18_000 * _B1_STEP, 24_000 * _B1_STEP, 7.824258e-5
+_S2_COSINE = _cosine("2", 4e-4, 5e-5, offset=data_stages.S1_BILLIONS * 1e9, total=48_868_753_408, end=_S2_DROP_1, samples=4)
+_LR = {
+    "2": _S2_COSINE + [(_S2_DROP_1, 1e-4), (_S2_DROP_2, 1e-4), (_S2_DROP_2, 8e-5),
+                       (data_stages.budgie1_tokens("2"), _S2_END_LR)],
+    "2b": [(0, _S2_END_LR)],
+    "3": [(0, _S2_END_LR), (28_000 * _B1_STEP, 7.645e-5), (38_000 * _B1_STEP, 7.566e-5),
+          (data_stages.budgie1_tokens("3"), 6e-5)],
+    **{n: _line_4_8(n) for n in ("4", "5", "6", "7", "8")},
+    "9": _cosine("9", 8e-5, 5e-5),
+    "11": _cosine("11", 4e-5, 1e-5, warmup_tokens=100 * _B1_STEP),
+    "12a": _cosine("12a", 2e-5, 5e-6, warmup_tokens=300 * _B1_STEP),
+    "12b": _cosine("12b", 1e-5, 1e-6, warmup_tokens=100 * _B1_STEP),
+    "14": _cosine("14", 3e-6, 1e-6, warmup_tokens=50 * _B1_STEP),
+}
+# (blocks at the start, blocks from the middle of the stage on or None): the user's depth plan; stage 1 is 1 -> 2.
+_DEPTH = {"2": (3, None), "2b": (3, None), "3": (4, 5), "4": (6, None), "5": (7, 8), "6": (9, None), "7": (10, None),
+          **{n: (10, None) for n in ("8", "9", "11", "12a", "12b", "14")}}
+_INIT = {"2": "1", "2b": "2", "3": "2b", "4": "3", "5": "4", "6": "5", "7": "6", "8": "7", "9": "8", "11": "10",
+         "12a": "11", "12b": "12a", "14": "13"}
+
+
+def _middle_step(phases):
+    """The first step with half of the stage's tokens behind it. phases: [(seq_len, steps, tokens per step, ...)]."""
+    total, done, step = sum(p[1] * p[2] for p in phases), 0, 0
+    for _, steps, per_step, *_ in phases:
+        if done + steps * per_step >= total / 2:
+            return step + math.ceil((total / 2 - done) / per_step)
+        done, step = done + steps * per_step, step + steps
+    return step
+
+
+def _mix_by_step(name, phases):
+    """The stage's pool mix as Stage.mix points (fraction of the steps): used only when the pool is switched off."""
+    steps = sum(p[1] for p in phases)
+    out = []
+    for billions, mix in data_stages.stage(name)["points"]:
+        tokens, done, step = billions * 1e9, 0, 0.0
+        for _, k, per_step, *_ in phases:
+            if tokens <= done + k * per_step:
+                step += (tokens - done) / per_step
+                break
+            done, step = done + k * per_step, step + k
+        fraction = step / steps
+        if out and fraction <= out[-1][0]:
+            fraction = out[-1][0] + 1e-9                    # a switch between two mixes
+        out.append((fraction, dict(mix)))
+    return tuple(out)
+
+
+def _ported(name, **extra):
+    phases = data_stages.plan_phases(name)
+    ramp, step = [], 0
+    for _, steps, per_step, *_ in phases:
+        if not ramp or ramp[-1][1] != per_step:
+            ramp.append((step, per_step))
+        step += steps
+    start, later = _DEPTH[name]
+    growth = ((0, start),) if later is None else ((0, start), (_middle_step(phases), later))
+    return Stage(name=name, phases=tuple(Phase(steps, n) for n, steps, *_ in phases), tokens_per_step=ramp[-1][1],
+                 batch_ramp=tuple(ramp) if len(ramp) > 1 else (), growth=growth, growth_init="stack_zero",
+                 growth_freeze_steps=0, growth_warmup_steps=200, mix=_mix_by_step(name, phases),
+                 lr=_lr_points(name, _LR[name]), init_from=f"stage:{_INIT[name]}", init_optimizer_state=True,
+                 pool_dir=f"{_POOLS}/{name}",
+                 # distillation is stage 1's: even a launch command that switches it on again gets alpha 0 here
+                 kd=KDConfig(alpha_points=((0, 0.0),), stop_on_teacher_ce=False), **extra)
+
+
+def _rope_start(name):
+    """The first step of the stage's first phase of ROPE_1M's original length or longer."""
+    step = 0
+    for n, steps, *_ in data_stages.plan_phases(name):
+        if n >= ROPE_1M["original_max_position_embeddings"]:
+            return step
+        step += steps
+    raise ValueError(f"stage {name} has no phase of {ROPE_1M['original_max_position_embeddings']} tokens")
+
+
+STAGES.update({n: _ported(n) for n in ("2", "2b", "3", "4", "5", "6", "7")})
+# YaRN x8 over 128k from stage 8's first 128k step on, and in every later stage from its first step (Budgie 1).
+STAGES["8"] = _ported("8", model={"rope_extension": ROPE_1M}, rope_from_step=_rope_start("8"))
+# Stage 9 (CPT) keeps its last 16 checkpoints, 250 steps apart as in Budgie 1: stage 10 averages them.
+STAGES["9"] = _ported("9", model={"rope_extension": ROPE_1M}, keep_checkpoints=16, save_interval=250)
+for _n in ("11", "12a", "12b", "14"):
+    STAGES[_n] = _ported(_n, model={"rope_extension": ROPE_1M})
+# Stage 11 starts from the average (stage 10: weights only) with stage 9's last optimizer state and loss scale.
+STAGES["11"] = dataclasses.replace(STAGES["11"], init_optimizer_from="stage:9")
 
 
 # Parameter groups (optim.py): the first rule whose regex matches a parameter's name (re.search) gives its group.
@@ -359,13 +514,14 @@ class TrainConfig:
     eval_batch: int = 1
     eval_at_start: bool = False          # also evaluate before the first step (a fresh run's or a resume's baseline)
     save_interval: int = 500
-    keep_checkpoints: int = 10          # complete checkpoints kept (weights: for averaging, average.py last)
+    keep_checkpoints: int = 10          # complete checkpoints kept (weights: for averaging, average.py last); a stage may
+    #                                     set its own (Stage.keep_checkpoints: stage 9 keeps 16 for stage 10)
     keep_full_checkpoints: int = 5      # of those, the newest this many keep the optimizer state (rank<r>.pt)
     resume: bool = True                  # continue from the newest checkpoint in output_dir if there is one
 
     def __post_init__(self):
         if not self.output_dir:
-            self.output_dir = f"/home/hugo/ai/budgie2-stage{self.stage.name}"
+            self.output_dir = default_output_dir(self.stage.name)
         if not self.eval_set:
             self.eval_set = os.path.join(self.data_dir, "eval_set.npy")
 
