@@ -534,6 +534,12 @@ def test_recompute_plan_fits_and_prefers_cheap_kinds():
     assert rc.plan(layers, 12, 4096, 9.8 * G, 14.0 * G, forced=("KDA", "CSA", "HCA", "MQA", "SWA", "SWD")).kinds[:2] == ("KDA", "CSA")
     with pytest.raises(MemoryError):
         rc.plan(layers, 4, 4096, 14 * G, 14.5 * G)
+    # distillation: the KD loss's transient is in the estimate, and a budget it does not fit lowers the micro-batch / recomputes more
+    assert rc.estimate_peak(layers, (), 4096, 3.9 * G, kd=True) - rc.estimate_peak(layers, (), 4096, 3.9 * G) == pytest.approx(rc.KD_GIB * G)
+    plain = rc.plan(layers, 16, 1024, 3.9 * G, 12.0 * G)
+    with_kd = rc.plan(layers, 16, 1024, 3.9 * G, 12.0 * G, kd=True)
+    assert with_kd.peak_gib <= 12.0 and with_kd.peak_gib >= plain.peak_gib - 1e-9
+    assert (with_kd.micro_rows, len(with_kd.kinds)) != (plain.micro_rows, len(plain.kinds)) or with_kd.peak_gib == pytest.approx(plain.peak_gib + rc.KD_GIB)
     # more memory never costs time
     times = [rc.plan(layers * 2, 12, 2048, 6 * G, b * G).us_per_token for b in (10, 12, 14.6, 40)]
     assert times == sorted(times, reverse=True)

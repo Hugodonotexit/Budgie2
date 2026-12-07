@@ -595,7 +595,7 @@ class Trainer:
         forced = tuple(cfg.recompute_kinds) if cfg.recompute_kinds is not None else None
         if cfg.cuda_graphs and forced is None:
             forced = ()                      # a captured stack does not combine with checkpointed layers (cuda_graph.py)
-        return recompute.plan(layer_kinds, rows, seq_len, static, budget, cfg.max_micro_rows, forced)
+        return recompute.plan(layer_kinds, rows, seq_len, static, budget, cfg.max_micro_rows, forced, kd=self.kd_client is not None)
 
     def freeze_window(self, step):
         """The first block that trains when `step` lies in the growth_freeze_steps window after the last growth, else
