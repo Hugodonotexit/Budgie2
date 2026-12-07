@@ -287,6 +287,24 @@ class EngramOffload:
         self.store.close()
 
 
+# ---------------------------------------------------------------------------------------------------- logging
+LOSS_KEYS = ("ce", "indexer", "kd", "kd_cover", "kd_kl", "loss")
+
+
+def reduce_window(window, retries, distributed, device):
+    """({loss part: mean over the window's steps of all ranks}, allocator retries of all ranks). A collective with the
+    same length on every rank whatever each one collected: a rank whose teachers scored nothing in a window has no KD
+    keys, and a vector built from its own keys would not match the others'. A key no rank has is left out."""
+    sums = window["sums"]
+    vec = torch.tensor([window["n"], retries] + [sums.get(k, 0.0) for k in LOSS_KEYS] + [float(k in sums) for k in LOSS_KEYS],
+                       dtype=torch.float64, device=device)
+    if distributed:
+        dist.all_reduce(vec)
+    n, values = max(vec[0].item(), 1.0), vec[2:2 + len(LOSS_KEYS)].tolist()
+    present = vec[2 + len(LOSS_KEYS):].tolist()
+    return {k: v / n for k, v, p in zip(LOSS_KEYS, values, present) if p}, int(vec[1].item())
+
+
 # ---------------------------------------------------------------------------------------------------- loss
 def forward_loss(model, ids, labels, document_starts, alpha, kd_targets=None):
     """One micro-batch's training loss and its parts (detached floats): (1 - alpha) CE + alpha KD + the CSA indexer
@@ -944,7 +962,7 @@ class Trainer:
             # (only a non-finite loss itself is left out).
             if math.isfinite(stats.get("loss", float("nan"))):
                 window["n"] += 1
-                for k in ("loss", "ce", "kd", "kd_kl", "kd_cover", "indexer"):
+                for k in LOSS_KEYS:
                     if k in stats:
                         window["sums"][k] = window["sums"].get(k, 0.0) + stats[k]
             window["tokens"] += stats["tokens"]
@@ -996,17 +1014,11 @@ class Trainer:
 
     def _log_window(self, done, stats, window):
         rt = self.rt
-        keys = sorted(window["sums"])
         retries = 0                          # the allocator's cudaMalloc retries (it freed its cache and tried again) since the last window
         if rt.device.type == "cuda":
             total = torch.cuda.memory_stats(rt.device).get("num_alloc_retries", 0)
             retries, self.alloc_retries = total - self.alloc_retries, total
-        vec = torch.tensor([window["n"]] + [window["sums"][k] for k in keys] + [retries], dtype=torch.float64, device=rt.device)
-        if rt.distributed:
-            dist.all_reduce(vec)
-        n = max(vec[0].item(), 1.0)
-        means = {k: vec[1 + i].item() / n for i, k in enumerate(keys)}
-        retries = int(vec[-1].item())
+        means, retries = reduce_window(window, retries, rt.distributed, rt.device)
         elapsed, steps = time.time() - window["t"], max(1, window["steps"])
         peak = torch.cuda.max_memory_allocated() / 2 ** 30 if rt.device.type == "cuda" else 0.0
         parts = f"loss {means.get('loss', float('nan')):.4f} | ce {means.get('ce', float('nan')):.4f}"

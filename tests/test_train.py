@@ -245,6 +245,27 @@ def test_sharded_step_equals_unsharded(tmp_path, optimizer):
     assert r["same"] and 0 < r["owned"] < len(optim.route(tiny()[0]))
 
 
+def _window_worker(rank, world, port, out):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    try:
+        sums = {"loss": 2.0, "ce": 2.0} if rank else {"loss": 4.0, "ce": 2.0, "kd": 1.0, "kd_kl": 0.5, "kd_cover": 1.0}
+        got = train.reduce_window({"n": 1, "sums": sums}, rank, True, "cpu")
+        torch.save(got, f"{out}.{rank}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_the_window_reduction_survives_a_rank_without_teacher_scores(tmp_path):
+    """One rank with KD keys and one without (its teachers scored nothing): the collective still matches."""
+    if torch.cuda.is_initialized():
+        pytest.skip("fork after CUDA initialisation")
+    out = str(tmp_path / "w")
+    mp.start_processes(_window_worker, args=(2, 27000 + os.getpid() % 1000, out), nprocs=2, start_method="fork")
+    a, b = torch.load(f"{out}.0"), torch.load(f"{out}.1")
+    assert a == b == ({"ce": 2.0, "kd": 0.5, "kd_cover": 0.5, "kd_kl": 0.25, "loss": 3.0}, 1)
+
+
 # ---------------------------------------------------------------------------------------------------- data
 def _sampler(root, shape=(4, 64), rank=0, mix=None, doc_mask=r"^sft", pool_dir=None, world=1):
     mix = mix or [(0.0, {"web": 0.5, "sft": 0.5})]
@@ -656,11 +677,25 @@ def test_offloaded_engram_in_the_trainer_resumes_exactly(shards, tmp_path, monke
         queued.append((step, self.engram.ahead, self.engram.store.staleness))
 
     monkeypatch.setattr(train.Trainer, "_prefetch_engram", spy)
-    kw = dict(steps=6, seq_len=32, save_interval=3, engram_staleness=staleness,
+    grown, real_grow = [], train.Trainer.grow_to
+
+    def grow_spy(self, blocks, step):
+        before = self.engram.state_dict()
+        real_grow(self, blocks, step)
+        after = self.engram.state_dict()
+        grown.append(all(torch.equal(before[k], after[k]) and before[k].abs().sum() > 0 for k in before))
+
+    monkeypatch.setattr(train.Trainer, "grow_to", grow_spy)
+    # micro_tokens above every batch: one micro-batch of all rows, so its size changes with the batch ramp; the "sft"
+    # rows get document masking, so the queued rows have to carry document starts
+    kw = dict(steps=6, seq_len=32, save_interval=3, engram_staleness=staleness, micro_tokens=1024,
+              mix=[[0.0, {"web": 0.5, "sft": 0.5}]],
               model_config=dict(synthetic.TINY_MODEL, num_blocks=2, engram_offload=True),
               **{"stage.phases": [[2, 32], [4, 64]], "stage.tokens_per_step": 256,
-                 "stage.batch_ramp": [[0, 128], [1, 256]], "stage.growth": [[0, 1], [4, 2]]})
+                 "stage.batch_ramp": [[0, 128], [1, 256]], "stage.growth": [[0, 1], [4, 2]],
+                 "stage.document_mask": "^sft"})
     full = _run(shards, str(tmp_path / "full"), **kw)
+    assert grown == [True]                      # the growth kept the Engram moments and per-row step counts
     ahead = [1, None, None, None, 5, None] if staleness else [None] * 6
     assert queued == [(i, a, staleness) for i, a in enumerate(ahead)]
     first = checkpoint_dirs(str(tmp_path / "full"))[0]
