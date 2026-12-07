@@ -11,7 +11,7 @@ from .configuration_budgie2 import Budgie2Config
 from .embeddings import AdaptiveInput
 
 LOSS_CHUNK = 2048  # tokens whose vocabulary logits exist at the same time when computing the loss
-KD_CHUNK = 1024    # rows of the distillation loss's first-cluster part at a time: [rows, 12,291] fp32 logits plus the soft-cap's saved tensors
+KD_CHUNK = 512     # rows of the distillation loss's first-cluster part at a time: [rows, 12,291] fp32 logits plus the soft-cap's saved tensors
 KD_TAIL_CHUNK = 128  # rows of a tail cluster's part at a time: a row with a top-k token in the last cluster needs [rows, 87,127]
                    # logits in fp32 plus the soft-cap's saved tensors, ~2 MiB per row. The two parts are separate chunk loops
                    # (a row's tail logits are built only for the rows that have a top-k token in that cluster, ~10% of them),
@@ -20,7 +20,9 @@ KD_TAIL_CHUNK = 128  # rows of a tail cluster's part at a time: a row with a top
                    # tokens all fall in the last cluster (GPU, fp16, 2,047 rows through kd_loss + backward), 24 chunks of ~470
                    # launches and a host sync per cluster per chunk (330 ms for 12k rows); and the first backward after the
                    # 4 -> 7 growth with KD on ran out of memory at 13.1 GiB allocated in that loss's recompute (real stage-1
-                   # run, 2026-12-07, 4 rows of 2,048 per micro-batch, chunks of 2,048 rows).
+                   # run, 2026-12-07, 4 rows of 2,048 per micro-batch, chunks of 2,048 rows). Sweep (tools/bench_head.py kd, 16 x 1,024
+                   # rows, 80% scored, V100): 512 / 128 145 ms, +397 MiB; 512 / 256 130 ms, +365 MiB; 1,024 / 128 132 ms, +485 MiB;
+                   # 2,048 / 128 129 ms, +725 MiB; 128 tail rows keep the worst batch bounded (+0.24 GiB, 256 would be twice that).
 
 
 class AdaptiveSoftmaxHead(nn.Module):
