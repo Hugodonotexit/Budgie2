@@ -62,8 +62,8 @@ saved or counted. `BUDGIE2_FLCE_ALIGNED=0` returns to Liger's chunking, unpadded
 first-cluster part in chunks of `KD_CHUNK` = 512 rows and each tail cluster in chunks of the rows that have a top-k token in
 it, sized by columns (`KD_TAIL_LOGITS` = 11M logits: 128 rows of the 87k-row cluster), each chunk recomputed in backward.
 
-Logs: `train.log` (`step | loss | ce | kd (kl, alpha) | idx | lr | gnorm | scale | skipped | <blocks>x<len> drop |
-tok/s | s/step (fwd+bwd, all-reduce, optimizer) | peak GiB`), a memory breakdown at the first step of every new
+Logs: `train.log` (`step | loss | ce | kd (kl, alpha) | idx | lr | gnorm | scale | skipped | <blocks>x<len> <k>k tok/step drop |
+tok/s | s/step (fwd+bwd, all-reduce, optimizer, waiting for the teachers, [per rank: fwd+bwd, teacher wait]) | peak GiB`), a memory breakdown at the first step of every new
 (depth, length), `metrics.jsonl` (one JSON record per log line / eval / growth / memory line). Eval every
 `eval_interval` steps: the mean NLL over `eval_set.npy` of the data root (or windows drawn once from the held-out tails
 of the shards), at one length (2,048) for the whole curriculum so evals compare, per source, for the weights and again
@@ -103,6 +103,25 @@ for the EMA weights.
   | 7 x 2,048 | 147,456 | 4 rows, all (auto) | 12.5 | 29.8 | 4.9k |
   | 10 x 4,096 | 147,456 | 1 row, all (auto) | 13.3 | 46.6 | 3.15k |
   | 10 x 4,096, Engram tables in host RAM | 147,456 | 1 row, all | 13.0 | 49-59 (CPU shared) | 2.4-3.0k |
+
+  **After the 2026-12-07 speed-up pass (merged main `a4980a2`: fused elementwise kernels, fused optimizer + pinned EMA, head and KD
+  loss), the same trainer, 3 V100s, no KD, steps 3-10 of a 10-step run, 49,152 tokens per step** (the shapes of the table above;
+  micro-batches as the planner picks them):
+
+  | blocks x length | before (table above) | now | change | now, per phase |
+  |---|---|---|---|---|
+  | 4 x 1,024 | 5.67 s (8.67k tokens/s) | 4.36 s (11.27k) | -23% time, +30% tokens/s | fwd+bwd 3.98, all-reduce 0.10, optimizer 0.27 |
+  | 7 x 2,048 | 10.6 s (4.64k) | 8.20 s (6.00k) | -23%, +29% | fwd+bwd 7.58, optimizer 0.41 |
+  | 10 x 4,096 | 16.4 s (3.0k) | 12.9 s (3.82k) | -21%, +27% | fwd+bwd 11.8-12.1, optimizer 0.65 |
+
+  (10 x 4,096: the mean of steps 5-10; in this random-init, zero-LR-start run steps 2-4 are skipped by the fp16 loss scaler,
+  as in the run before the merge.) Each switch off on its own, the rest on (`BUDGIE2_FUSED_ELEMENTWISE=0`, `BUDGIE2_FUSED_OPT=0`,
+  `BUDGIE2_FLCE_ALIGNED=0`): at 4 x 1,024 fused elementwise off 5.41 s (fwd+bwd 5.03 against 3.98: worth 1.05 s), fused optimizer
+  off 4.65 s (optimizer phase 0.515 against 0.270 s: 0.29 s), aligned head loss off 4.46 s (0.10 s with KD off; it is worth more
+  with KD on), all three off 5.73 s (the 5.67 s baseline, so nothing else changed); 7 x 2,048 fused elementwise off 10.10 against
+  8.20 s; 10 x 4,096 fused elementwise off about 15.8 s against 12.9, fused optimizer off: optimizer phase 1.25 against 0.65 s.
+  Peak memory 11.0 GiB at 4 x 1,024 (11.7 with the fused ops off) and 13.0 GiB at 10 x 4,096. The first-step self-test line of the
+  fused kernels reads `{'norm': 'ok', 'act': 'ok', 'headnorm': 'ok', 'qkrope': 'ok', 'hash': 'ok'}`; the fused optimizer has no log line.
 
   **Head loss and KD loss (2026-12-07; `tools/bench_head.py`, `tools/bench_kd_step.py`; V100, fp16, the real 4-block model,
   16 rows x 1,024 tokens, 80% of the rows scored, top-8 targets with a real teacher's cluster mix).** The head alone, forward +
@@ -393,17 +412,33 @@ interface without a teacher (tests, dry runs).
 
 ## Recommended stage-1 schedule
 
-`STAGES["1"]` in train_config.py, sized from the tokens/s above (all three phases on the three V100s, alone on them):
+`STAGES["1"]` in train_config.py, sized from the step times measured on merged main (2026-12-07, all three phases on the three V100s, alone on
+them, KD off):
 
 | phase | steps | blocks (params) | row length | tokens per step | s/step | tokens | wall time |
 |---|---|---|---|---|---|---|---|
-| A | 0 - 1,000 | 4 (0.97B) | 1,024 | 49,152 | 5.75 | 0.05B | 1.6 h |
-| A | 1,000 - 8,000 | 4 | 1,024 | 98,304 | 11.5 | 0.69B | 22.4 h |
-| B | 8,000 - 14,000 | 7 (1.59B) | 2,048 | 147,456 | 29.8 | 0.88B | 50 h |
-| C | 14,000 - 22,000 | 10 (2.21B) | 4,096 | 147,456 | 46.6 | 1.18B | 104 h |
-| | 22,000 | | | | | **2.80B** | **~7.4 days** |
+| A | 0 - 1,000 | 4 (0.97B) | 1,024 | 49,152 | 4.36 (measured) | 0.05B | 1.2 h |
+| A | 1,000 - 8,000 | 4 | 1,024 | 98,304 | 8.72 (2 x 4.36; measured at 98k with KD: fwd+bwd 8.7-9.5 + optimizer 0.27) | 0.69B | 17.0 h |
+| B | 8,000 - 14,000 | 7 (1.59B) | 2,048 | 147,456 | 24.6 (3 x the measured 8.20 at 49k; measured at 98k with KD: 16.0-18.2 fwd+bwd + 0.46) | 0.88B | 41.0 h |
+| C | 14,000 - 22,000 | 10 (2.21B) | 4,096 | 147,456 | 38.7 (3 x the measured 12.9 at 49k; measured at 147k: 36.0-39.2 fwd+bwd + 0.66) | 1.18B | 86.0 h |
+| | 22,000 | | | | | **2.80B** | **145 h = 6.05 days** (was 7.4: 177 h) |
 
-(evaluation, checkpoints and the first step of each shape add a few percent). Reasoning:
+The 98k and 147k step times of A (second row) and B are the measured 49k steps scaled by the token count (every phase is linear in the
+tokens per step: the three shapes' 49k and the real runs' 98k / 147k steps agree within the run-to-run spread); only the 4 x 1,024 row at 49k,
+the 10 x 4,096 row's 12.9 s and the 7 x 2,048 row's 8.20 s were measured at exactly these settings with KD off.
+With distillation on (alpha 1 -> 0 by step 10,000, so the first 10,000 steps) the measured step times of the real run (three
+live teachers, `row_fraction` 0.8, 2026-12-07) are longer in phase A, not in B or C: 7.4 s at 49k (mean of steps 3-8, 5.5-9.5), 14.8 s at 98k
+(steps 9-12, 12.9-18.0) against 4.4 / 8.7 without KD, and 17.2-18.2 s at 7 x 2,048 / 98k, which is the compute (16.0-18.2 + 0.46).
+The three teachers together score about 5.8k tokens/s (docs/distillation.md), so at 0.8 of the rows a 98k step needs 0.8 x 98.3k / 5.8k = 13.6
+s of teacher time against 9 s of student compute: **phase A with `row_fraction` 0.8 looks teacher-bound**: the measured 12.9-18.0 s per 98k step and 5.5-9.5 s per 49k step bracket the
+13.6 / 6.8 s this predicts, and the excess over compute shows as 1-6 s of all-reduce wait while rank 0's own `waiting for the teachers`
+stays at 0.0-0.1 s (so it would be the other ranks that wait for their rows). That attribution is an inference, not a per-rank
+measurement: the step log now prints every rank's `fwd+bwd` and teacher wait, and a short 4 x 1,024 KD run at 98k tokens with
+`row_fraction` 0.55 against 0.8 is what confirms it.
+Adding it up with the measured KD-on steps: A 1,000 x 7.4 + 7,000 x 14.8, B1 (8,000-10,000) 2,000 x 26.5 (17.7 s at 98k x 1.5, extrapolated),
+B2 (10,000-14,000, alpha 0) 4,000 x 24.6, C 8,000 x 38.7 = 571 ks = **6.6 days**; if the first 8,000 steps ran at the compute-bound
+step (4.8 s and 9.5 s: a `row_fraction` the teachers can keep up with, <= 0.55 at 98k) it would be 6.2 days (not measured). Evaluation,
+checkpoints, the first step of each shape (51-88 s at the growths) and restarts add a few percent to either.
 
 * **Most steps where steps are cheap.** A token costs 2.7x as much at 10 blocks and 4,096 tokens as at 4 blocks and 1,024
   (3.15k against 8.5k tokens/s), so the first quarter of the tokens is trained at the cheap shape: 26% of the tokens for 14%
@@ -427,7 +462,9 @@ interface without a teacher (tests, dry runs).
   at every eval, so if a later stage follows, it starts from the EMA (`train/average.py export_ema`) and the decay can be
   cut shorter.
 * **Distillation**: alpha 1 -> 0 linearly by step 10,000 (the middle of phase B), or earlier through the stop rule (student
-  held-out CE <= the teacher's). The teacher must produce 8.5k tokens/s during phase A (the student's rate), 4.6k in B; it
+  held-out CE <= the teacher's). The scored tokens must arrive within the student's step: 0.8 x 49k per 4.4 s (8.9k tokens/s) and 0.8 x 98k per 8.7 s (9.0k) in phase A
+  against the three teachers' ~5.8k, so `row_fraction` is 0.5-0.55 for a teacher-free critical path in phase A (0.8 costs 14.8 s instead of ~9 s per 98k step,
+  see the schedule table; in B the student runs at 5.5-6.0k tokens/s, so all rows would just exceed the teachers' 5.8k and 0.8 is safe); it
   is asked a step ahead from the prefetch thread, the student's per-step time is the budget. Alpha is 0 for the whole of
   phase C, where the tokens are most expensive for the student and the teacher's signal is the least needed.
 * **CSA dense** for the first 1,000 steps: the indexer trains before it selects (indexer warm-up).
@@ -450,6 +487,21 @@ with the data root at `BUDGIE2_DATA_DIR` (default /home/hugo/dolma_data/budgie2/
 `BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["host:port", ...]}'`. A shorter or longer run
 scales the table: change `_S1_STEPS`, the `Phase` lengths and the growth steps together (every shape keeps the measured
 `DEPTH_SETTINGS`).
+
+Stage 1 with distillation from the three live teachers (the default output directory is /home/hugo/ai/budgie2-stage1; the alpha schedule is
+the stage's, 1 -> 0 by step 10,000):
+
+```
+cd /home/hugo/Budgie2
+export BUDGIE2_KD_AUTHKEY=$(cat ~/.budgie2_kd_key) BUDGIE2_LOCK_WAIT=1
+export BUDGIE2_TRAIN_OVERRIDES='{"stage.kd.enabled": true, "stage.kd.addresses": ["192.168.0.11:7341", "127.0.0.1:7342", "192.168.0.12:7341"], "stage.kd.row_fraction": 0.55}'
+nohup train/run_stage.sh > /dev/null 2>&1 &
+```
+
+`row_fraction` 0.55 is what the teachers' ~5.8k tokens/s can keep up with at the 98k-token steps of phase A (0.55 x 98.3k / 5.8k = 9.3 s, the
+compute step); 0.8 is the value the real runs used (teacher-bound at 14.8 s per 98k step in phase A, and fine from 7 x 2,048 on: the student's
+5.5k tokens/s x 0.8 = 4.4k). `row_fraction` is one number for the whole run (an override), so 0.55 also applies in B (steps 8,000-10,000).
+The 0.55 setting itself has not been run.
 
 **Restart after a crash** is the same command: the trainer resumes from the newest complete checkpoint in its output directory
 (`train/run_stage.sh` does it by itself after 60 s). Checked 2026-12-07 on the three V100s (below): the data stream, the
@@ -498,7 +550,9 @@ a checkpoint every 4 steps), stage-1 pool, fresh model with the Qwen embedding i
   for 1.0 from 7 x 2,048 on (waiting 0.02 s). A row fraction of 1.0 in phase A would make the teachers the limit (39k scored
   tokens per 5.9 s step is already 6.7k tokens/s); with only two of the teachers up (3.1k tokens/s) a step took 13 s of which 7 s
   was waiting. `waiting for the teachers` and the pool's rows per server are in every log window since this check.
-* Checkpoints: 8.2 GiB at 4 blocks, 13 GiB at 7, 18 GiB at 10; training pauses 0.7-2.0 s, the write finishes 3-7 s later. A
+* Checkpoints: 8.2 GiB at 4 blocks, 13 GiB at 7, 18 GiB at 10 (the output directory belongs on /home: the default
+  `/home/hugo/ai/budgie2-stage<N>` is; the root volume with /tmp had 40 GB free at 98% on 2026-12-07 and a speed run's checkpoints
+  filled it to 0); training pauses 0.7-2.0 s, the write finishes 3-7 s later. A
   resume loads in 16-25 s; the growth 4 -> 7 took 32-34 s and 7 -> 10 41 s.
 * Resume: a SIGKILL after step 19 and a restart from checkpoint 16 reproduced the cross-entropy of step 17 to 4 digits (7.9957 both)
   and the gradient norm to 0.2% (41.82 / 41.91); later steps drift a little (fp16 atomics, and the rows the teachers score
@@ -514,11 +568,29 @@ a checkpoint every 4 steps), stage-1 pool, fresh model with the Qwen embedding i
   12.6 GiB with no term of its own for KD: its constants were fitted on KD runs with the old loss, and a flat extra 0.5 GiB put
   the 10 x 4,096 plan (estimated 14.2 of 14.7 GiB) over the budget. The all-reduce wait (the ranks' compute time differs) is still
   0.08-1.7 s per step with zero retries (mean 0.4-1.0 s of a 7 s step, 8.1 and 6.7 s at the first step): retries were not its only
-  cause, and the cause of the rest was not investigated. **The `fwd+bwd` doubling at steps 9-12 of the first real run did not
-  come back** in the five 3-GPU runs and the three one-GPU runs (`fwd+bwd` 5.4-6.1 s throughout, also past the CSA switch to top-k selection at step 9, and with it at step 5 for
-  csa_dense_steps 4): what stands out instead is one slow step in every run, 1.0-1.2 s above the others at the same step
+  cause, and the cause of the rest was not investigated. **The `fwd+bwd` "doubling" at steps 9-12 of the first real run is the batch ramp, not a fault** (resolved 2026-12-07: the real-run
+  check of the speed-up pass showed it again, 4.2-4.5 -> 8.7-9.5 s at steps 9-12, and the tokens per step (`tok_s` x `s_step` in `metrics.jsonl`) are
+  49,152 up to step 8 and 98,304 from step 9: `batch_ramp` [(0, 49152), (8, 98304), (24, 147456)] of the override file; the
+  16-step runs above had a constant 49k batch, hence no jump). The step log now prints the tokens per step next to the shape
+  (`4x1024 98k tok/step`). The all-reduce wait at 4 x 1,024 with KD (1-6 s) is the teachers: see the schedule table; it is zero
+  at 7 x 2,048 and 10 x 4,096 and with KD off (0.10 s). What stands out otherwise is one slow step in every run, 1.0-1.2 s above the others at the same step
   in every run of the same data (step 14 of the 3-GPU runs, steps 6 and 11 of the one-GPU runs: 6.6-7.0 s against 5.4-5.8; the 3-GPU
   step-14 batch has a higher loss, 8.33 against 7.74 and 7.93 around it); the cause was not investigated.
+* **Real 32-step run on merged main `a4980a2`** (2026-12-07, the same override file as the first real run, `train/run_stage.sh` with
+  `BUDGIE2_LOCK_WAIT=1`, three V100s, the three live teachers, `row_fraction` 0.8, growth 4 -> 7 -> 10 at steps 12 and 24): no skipped
+  step (scale 64 throughout), all losses finite, gnorm 138 at step 1 and 6.7-10 at the end, **no allocator retry** (the `alloc_retries`
+  sum is 0), peak 10.8-11.1 GiB at 4 x 1,024, 11.9 at 7 x 2,048, about 13.4 at 10 x 4,096. Held-out nll 7.902 at step 16 and
+  7.395 at step 32 (EMA 10.76 / 10.58 as before). ce at steps 12 / 16 / 24 / 32: 8.611 / 8.193 / 7.828 / 7.391 against 8.492 / 8.159 /
+  7.725 / 7.376 in the run before the speed-ups; steps 1-8 agree within 0.02, steps 9-12 are higher by 0.12-0.31 (ce 9.526, 9.187, 8.675, 8.611
+  against 9.368, 8.873, 8.606, 8.492; earlier real runs gave 8.69-8.89 at step 10 and 8.36-8.50 at step 12), from step 13 on the differences
+  are small and of mixed sign: probably the noise of the fused backward's atomics and of which rows the teachers score; one run
+  cannot rule out a small systematic effect. Kill and resume: `kill -9` of torchrun and the three workers after step 19, `run_stage.sh`
+  restarted from checkpoint 16 after 60 s, no embedding-init line, no repeated growth; step 17 ce 8.0038 on both sides, step 18 7.8612
+  against 7.8626, step 19 7.7064 against 7.7481 (gnorm 75.7 against 36.9: the known atomics / teacher-row drift); the growth to
+  10 blocks then ran and the trainer exited cleanly. The fused-kernel self-test line (`'ok'` for all five) appears at start-up and after
+  the resume. Speed with KD on (fwd+bwd, earlier run -> now): 4 x 1,024 5.2-5.6 -> 4.2-4.5 s (-20%) at 49k tokens; 7 x 2,048 at 98k
+  tokens 20.1-22.4 -> 16.0-18.2 s (-20%, about 5.5k tokens/s); 10 x 4,096 at 147k 44.8-47.8 -> 36.0-39.2 s (-18%, 3.7-3.9k tokens/s).
+  The first step after a growth took 51 s (4 -> 7) and 88 s (7 -> 10); the first step 27 s (21 s of it the first teacher connect).
 * Teachers down: one address at a closed port: training goes on with the other two (`DOWN` in the log), no stall. All three closed:
   the first step waits `wait_for_teacher` (60 s), the log says `kd NONE SCORED`, the rest run at full speed on the next-token
   loss (before the fix every second step waited ~60 s).

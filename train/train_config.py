@@ -204,7 +204,7 @@ _S1_MIX = {"finephrase": 0.30, "fineweb_edu": 0.25, "web_hq": 0.10, "books": 0.0
 #   steps       0 -  8,000   4 blocks (0.97B), 1,024 tokens per row, batch 49k -> 98k tokens, drop path 0.1 -> 0 by 4,000
 #   steps   8,000 - 14,000   7 blocks (1.59B), 2,048 tokens per row, 147k tokens per step
 #   steps  14,000 - 22,000  10 blocks (2.21B), 4,096 tokens per row, 147k tokens per step
-# 2.8B tokens in all, about 7.4 days (177 h) at the measured 8.5-8.7k / 4.6-4.9k / 3.0-3.15k tokens/s of the three phases. New blocks start as
+# 2.8B tokens in all, about 6.05 days (145 h, KD off; 6.2-6.6 days with KD) at the measured 11.3k / 6.0k / 3.8k tokens/s of the three phases (docs/training.md). New blocks start as
 # function-preserving copies (stack_zero, measured better than plain stacking), the LR is re-warmed over 200 steps
 # after each growth. Distillation (alpha 1 -> 0 by step 10,000, or earlier by the stop rule) from the start; CSA dense
 # for the first 1,000 steps (the indexer warm-up); LR 4e-4 (Budgie 1's RMS-matched Muon LR), constant, decayed to 10%

@@ -16,6 +16,17 @@
   `distill.teacher_ce` now asks through the pool. The per-window teacher log no longer assumes a TeacherPool's stats.
 - Documented stage-1 numbers: 0.97 / 1.59 / 2.21 B parameters at 4 / 7 / 10 blocks (2.23 B was the old cutoffs), ~7.4 days.
 
+### Changed (speed pass summary, 2026-12-07)
+
+- Merged main, trainer step on the three V100s, KD off, 49,152 tokens per step (steps 3-10): 4 x 1,024 5.67 -> 4.36 s (8.67k -> 11.27k
+  tokens/s), 7 x 2,048 10.6 -> 8.20 s (4.64k -> 6.00k), 10 x 4,096 16.4 -> about 12.9 s (3.0k -> 3.82k): -21 to -23% time. Stage 1's 22,000
+  steps: 7.4 -> 6.05 days KD off, about 6.2-6.6 days with KD (docs/training.md). Real 32-step run with the three live teachers and growth
+  4 -> 7 -> 10, kill and resume: no skipped step, no allocator retry, same loss curve within the noise. In KD phase A the three teachers
+  (~5.8k tokens/s) look like the limit at `row_fraction` 0.8 (step times match 0.8 x tokens / 5.8k); 0.55 should keep them off the
+  critical path (inferred, not run).
+- The step log prints the tokens per step next to the shape (`4x1024 98k tok/step`; the "doubling" of `fwd+bwd` at steps 9-12 of the real
+  runs was the batch ramp 49k -> 98k) and, on several ranks, each rank's `fwd+bwd` and teacher wait (`[per rank: ...]`).
+
 ### Changed (speed, 2026-12-07)
 
 - **Fused elementwise kernels** (`fused_elementwise.py`, `BUDGIE2_FUSED_ELEMENTWISE`, on by default for CUDA): RMSNorm of the fp32

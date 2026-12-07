@@ -15,7 +15,7 @@ pipeline; no weights or data.
 > Triton kernels for CSA / HCA ([docs/csa-kernels.md](docs/csa-kernels.md)), the Engram host-memory store
 > ([docs/engram-offload.md](docs/engram-offload.md)), the Qwen embedding init ([docs/embedding-init.md](docs/embedding-init.md))
 > and Budgie 1's pretrained vision tower ([docs/vision.md](docs/vision.md)). Nothing has been trained beyond smoke runs;
-> the corpus is retokenized (540 GB, verified 2026-12-07) and the stage-1 pool built. Stage 1 runs at 8.5k / 4.9k / 3.15k tokens/s on three V100s ([docs/gpu-validation.md](docs/gpu-validation.md)). Open: faster
+> the corpus is retokenized (540 GB, verified 2026-12-07) and the stage-1 pool built. Stage 1 runs at 11.3k / 6.0k / 3.8k tokens/s on three V100s (KD off, 49k-token steps; about 6 days for the 22,000 steps, [docs/training.md](docs/training.md)) ([docs/gpu-validation.md](docs/gpu-validation.md)). Open: faster
 > layer kernels, long-context and image stages in the trainer, decoding speed
 > ([docs/design.md](docs/design.md#open-work)). Budgie 1 is discontinued (2026-12-06); Budgie 2 takes over its hardware.
 

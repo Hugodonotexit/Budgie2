@@ -992,13 +992,20 @@ class Trainer:
             parts += f" | kd NONE SCORED (alpha {stats['alpha']:.3f}: every row trains on the next-token loss alone, teachers down?)"
         if "indexer" in means:
             parts += f" | idx {means['indexer']:.4f}"
-        shape = f"{stats['blocks']}x{stats['seq_len']}" + (f" drop {window['dropped'] / steps:.1f}" if window["dropped"] else "")
+        shape = f"{stats['blocks']}x{stats['seq_len']} {window['tokens'] / steps / 1e3:.0f}k tok/step" + (f" drop {window['dropped'] / steps:.1f}" if window["dropped"] else "")
         tm = {k: v / steps for k, v in window["times"].items()}
+        ranks = ""
+        if rt.distributed:      # every rank's own times: the all-reduce wait below is how far the slowest rank was behind rank 0
+            mine = torch.tensor([tm["t_compute"], tm["t_kd"]], dtype=torch.float64, device=rt.device)
+            every = [torch.zeros_like(mine) for _ in range(rt.world)]
+            dist.all_gather(every, mine)
+            ranks = (" [per rank: fwd+bwd " + "/".join(f"{t[0].item():.2f}" for t in every)
+                     + ((", teacher wait " + "/".join(f"{t[1].item():.2f}" for t in every)) if self.kd_client is not None else "") + "]")
         self.log(f"step {done}/{self.stage.steps} | {parts} | lr {stats['lr']:.2e} | gnorm {stats['gnorm']:.3f} | "
                  f"scale {self.scaler.scale:g} | skipped {window['skipped']} | {shape} | "
                  f"{window['tokens'] / elapsed / 1e3:.2f}k tok/s | {elapsed / steps:.2f} s/step (fwd+bwd "
                  f"{tm['t_compute']:.2f}, all-reduce {tm['t_reduce']:.2f}, optimizer {tm['t_opt']:.2f}"
-                 + (f", waiting for the teachers {tm['t_kd']:.2f}" if self.kd_client is not None else "") + f") | {peak:.1f} GiB peak"
+                 + (f", waiting for the teachers {tm['t_kd']:.2f}" if self.kd_client is not None else "") + f"{ranks}) | {peak:.1f} GiB peak"
                  + (f" | ALLOCATOR RETRIES {retries} (all ranks: the cache was freed and cudaMalloc tried again, the ranks fall out of step; "
                     f"lower stage.memory_budget_gib)" if retries else ""))
         pool = self.kd_client.stats() if self.kd_client is not None and hasattr(self.kd_client, "stats") else None
