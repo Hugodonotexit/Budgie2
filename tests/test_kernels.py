@@ -22,6 +22,7 @@ if kernels.LIGER_ERROR or kernels.XFORMERS_ERROR:
     pytest.skip(f"kernel packages unusable: {kernels.LIGER_ERROR or kernels.XFORMERS_ERROR}", allow_module_level=True)
 
 DEV = "cuda"
+AT_IMPORT_ALIGNED = kernels.FLCE_ALIGNED
 AT_IMPORT = dict(kernels.FLAGS)   # what the package does by itself, before any test configures anything
 TYPES = {   # windows shorter than the 192-token test sequences, so the windowed paths really cut keys; 128-dim heads
     "KDA": {"mixer": "kda"},
@@ -205,6 +206,46 @@ def test_loss_without_adaptive_clusters_and_all_ignored_rows():
             kernels.configure(liger=on)
             losses[on] = run(m, ids, lab)[0].item()
         assert abs(losses[True] - losses[False]) < 2e-3, f"{name}: {losses}"
+
+
+@pytest.mark.parametrize("V,H,N", [(1003, 64, 40), (1003, 64, 1300), (12291, 160, 700), (4096, 64, 600), (87127, 160, 37)])
+def test_fused_loss_with_aligned_chunks_and_padded_weight(V, H, N):
+    """The lean fused loss with a minimum chunk size and the weight zero-padded to a multiple of 8 rows
+    (kernels.FLCE_ALIGNED) against Liger's chunking without padding and against float64: the same loss, the same
+    gradients of the input and of the weight (the weight's gradient has V rows: the pad rows never come back), no
+    fp16-noise-sized difference, and the table's own gradient buffer is not touched. V odd, V a multiple of 8, a chunk
+    of 1 row (N small, V large: Liger's chunk is 1) and several chunks."""
+    g = torch.Generator(device=DEV).manual_seed(V + N)
+    h0 = (torch.randn(N, H, device=DEV, generator=g) * 0.7).half()
+    w0 = (torch.randn(V, H, device=DEV, generator=g) * 0.3).half()
+    target = torch.randint(0, V, (N,), device=DEV, generator=g)
+    target[::11] = kernels.IGNORE
+    out = {}
+    for name, aligned in (("lean", False), ("aligned", True)):
+        kernels.FLCE_ALIGNED = aligned
+        try:
+            h, w = h0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+            loss = kernels.linear_cross_entropy(h, w, target, 50.0, "sum")
+            loss.backward()
+            with torch.no_grad():
+                each = kernels.linear_cross_entropy(h0, w0, target, 50.0, "none")
+        finally:
+            kernels.FLCE_ALIGNED = AT_IMPORT_ALIGNED
+        assert w.grad.shape == w0.shape and h.grad.shape == h0.shape
+        out[name] = (loss.item(), h.grad.float(), w.grad.float(), each.float())
+    h, w = h0.double().requires_grad_(True), w0.double().requires_grad_(True)
+    logits = 50.0 * torch.tanh((h @ w.t()) / 50.0)
+    nll = torch.nn.functional.cross_entropy(logits, target.clamp_min(0), reduction="none") * (target >= 0)
+    nll.sum().backward()
+    truth = (nll.sum().item(), h.grad, w.grad, nll.detach())
+    for name, (loss, gh, gw, each) in out.items():
+        assert abs(loss - truth[0]) <= 2e-4 * abs(truth[0]), (name, loss, truth[0])
+        assert rel(gh, truth[1].float()) < 5e-3 and rel(gw, truth[2].float()) < 5e-3, (name, rel(gh, truth[1].float()), rel(gw, truth[2].float()))
+        assert torch.allclose(each, truth[3].float(), rtol=2e-3, atol=2e-3)
+    assert abs(out["aligned"][0] - out["lean"][0]) <= 1e-4 * abs(truth[0])
+    assert rel(out["aligned"][1], out["lean"][1]) < 5e-3 and rel(out["aligned"][2], out["lean"][2]) < 5e-3
+    print(f"\n  V {V} N {N}: gradient error vs float64 lean {rel(out['lean'][1], truth[1].float()):.1e} / {rel(out['lean'][2], truth[2].float()):.1e}, "
+          f"aligned {rel(out['aligned'][1], truth[1].float()):.1e} / {rel(out['aligned'][2], truth[2].float()):.1e}")
 
 
 def test_rms_norm_and_rope_leave_their_inputs_alone():

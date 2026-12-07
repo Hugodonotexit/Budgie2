@@ -216,6 +216,82 @@ def test_uncovered_rows_train_on_the_next_token_loss_even_at_alpha_one():
     assert torch.allclose(none, model(ids, labels=ids).loss.double(), rtol=1e-12) and none.requires_grad
 
 
+def flat_targets(kdt, labels):
+    """distill.targets_for on tensors: the trainer's flat KD targets of a batch (position t predicts token t + 1)."""
+    k = kdt["ids"].shape[-1]
+    ok = kdt["valid"][:, :-1].bool() & (labels[:, 1:] >= 0)
+    return (kdt["ids"][:, :-1].reshape(-1, k).long(), kdt["logp"][:, :-1].reshape(-1, k).double(),
+            kdt["logp_rest"][:, :-1].reshape(-1).double(), ok.reshape(-1))
+
+
+@pytest.mark.parametrize("alpha", [0.3, 1.0])
+@pytest.mark.parametrize("scored", ["all", "most", "one row", "none"])
+def test_head_terms_is_the_three_pass_loss_with_one_pass_per_row(alpha, scored, monkeypatch):
+    """train.head_terms (CE of the unscored rows, CE of the scored rows weighted 1 - alpha, KD of the scored rows, each on
+    its own gathered rows) against Budgie2ForCausalLM._distill_loss (N CE_all - alpha K CE_scored + alpha K KD over N, the
+    reference): the same loss, the same gradient of every parameter and of the hidden states, with ignored labels and in
+    small chunks, in float64."""
+    from budgie2.train import train
+    monkeypatch.setattr(head_module, "KD_CHUNK", 5)
+    monkeypatch.setattr(head_module, "LOSS_CHUNK", 7)
+    model = exact_model().train()
+    model.config.indexer_loss_weight = 0.0
+    ids = tokens(3, 30, bos_at=(11,))
+    labels = ids.clone()
+    labels[0, 5:9] = -100
+    labels[2, :3] = -100
+    kdt = forward_targets(model, ids)
+    kdt["valid"][1, 3] = False
+    kdt["valid"][2, 7:12] = False
+    if scored == "all":
+        kdt["valid"][:] = True
+        kdt["valid"][:, -1] = False
+    elif scored == "one row":
+        keep = kdt["valid"][1].clone()
+        kdt["valid"][:] = False
+        kdt["valid"][1] = keep
+    elif scored == "none":
+        kdt["valid"][:] = False
+    table = model.model.embed.adaptive
+    targets = flat_targets(kdt, labels)
+    n_scored, n_label = int(targets[3].sum()), int((labels[:, 1:] >= 0).sum())
+    assert (n_scored == n_label) == (scored == "all")        # "all" is the covered case: the rows are not split
+    hidden_a = model.model(ids).last_hidden_state.detach().requires_grad_(True)
+    hidden_b = hidden_a.detach().clone().requires_grad_(True)
+    model.zero_grad()
+    ref = model._distill_loss(hidden_a, labels, table, kdt, alpha)
+    ref.backward()
+    want = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad()
+    terms, parts = train.head_terms(model, hidden_b, labels, alpha, targets)
+    got = sum(terms[1:], terms[0])
+    got.backward()
+    assert torch.allclose(got.double(), ref.double(), rtol=1e-6, atol=1e-7), (got.item(), ref.item())      # (the NLL's soft-cap runs in fp32)
+    assert torch.allclose(hidden_b.grad, hidden_a.grad, rtol=1e-5, atol=1e-8)
+    for n, g in want.items():
+        assert torch.allclose(model.get_parameter(n).grad, g, rtol=1e-5, atol=1e-8), n
+    assert torch.allclose(parts["ce"], model.head.loss(hidden_a.detach(), labels, table).float(), rtol=1e-6)   # logged over every labelled position
+    if n_scored:
+        assert parts["kd_cover"].item() == pytest.approx(n_scored / n_label)
+    else:
+        assert "kd" not in parts
+
+
+def test_head_terms_covered_rows_are_not_split_and_alpha_one_logs_the_ce_without_gradient():
+    from budgie2.train import train
+    model = exact_model().train()
+    ids = tokens(2, 20)
+    kdt = forward_targets(model, ids)
+    kdt["valid"][:, -1] = True                       # (the last position has no next token: dropped by the slicing)
+    targets = flat_targets(kdt, ids)
+    assert bool(targets[3].all())
+    hidden = model.model(ids).last_hidden_state
+    terms, parts = train.head_terms(model, hidden, ids, 1.0, targets)
+    assert len(terms) == 1 and "kd" in parts and parts["ce"].requires_grad is False
+    terms, _ = train.head_terms(model, hidden, ids, 0.4, targets)
+    assert len(terms) == 2
+
+
 def test_forward_logs_the_teacher_nll_on_the_distilled_positions():
     model = exact_model()
     ids = tokens(2, 12)

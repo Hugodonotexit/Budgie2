@@ -121,13 +121,6 @@ class AdaptiveSoftmaxHead(nn.Module):
                 yield rows, h.index_select(0, rows) @ table.proj[i - 1].weight, table.tok[i].weight, local
             start += counts[i]
 
-    def _fused_loss(self, h, rank, table):
-        """Mean negative log-likelihood by Liger's fused linear cross entropy, which never builds the logits. Same value
-        and gradients as the chunked loss below."""
-        valid = rank >= 0
-        total = sum(linear_cross_entropy(x, w, t, self.softcap, "sum") for _, x, w, t in self._fused_parts(h, valid, rank.clamp_min(0), table))
-        return total / valid.sum().clamp_min(1)
-
     def _token_nll_fused(self, h, valid, tgt, table):
         """_token_nll by the same fused kernel, per token (no gradient): no [tokens, vocabulary] logits at all."""
         nll = torch.zeros(h.shape[0], dtype=torch.float32, device=h.device)
@@ -152,14 +145,20 @@ class AdaptiveSoftmaxHead(nn.Module):
         nll = torch.cat([self._token_nll(h[s:s + LOSS_CHUNK], rank[s:s + LOSS_CHUNK], table)[0] for s in range(0, h.shape[0], LOSS_CHUNK)])
         return nll, rank
 
-    def loss(self, hidden, labels, table: AdaptiveInput):
-        """Mean next-token negative log-likelihood; labels < 0 (-100) are ignored. Token chunks are
-        recomputed in backward instead of keeping their vocabulary logits."""
-        h = hidden[:, :-1].reshape(-1, hidden.shape[-1])
-        tgt = labels[:, 1:].reshape(-1).to(h.device)
-        rank = torch.where(tgt >= 0, table.rank_of[tgt.clamp_min(0)], torch.full_like(tgt, -1))
+    def next_token_ranks(self, labels, table: AdaptiveInput):
+        """The frequency rank of every next-token target, flat [B * (T - 1)] (-1 where the label is ignored): row b * (T - 1) + t
+        is the target of position t of sequence b."""
+        tgt = labels[:, 1:].reshape(-1).to(table.rank_of.device)
+        return torch.where(tgt >= 0, table.rank_of[tgt.clamp_min(0)], torch.full_like(tgt, -1))
+
+    def nll_sum(self, h, rank, table: AdaptiveInput):
+        """Summed negative log-likelihood and number of counted rows of hidden states h [N, d] against target ranks
+        [N] (-1 ignored), with gradients; the numerator and denominator of `loss`. Token chunks are recomputed in
+        backward instead of keeping their vocabulary logits (or, with the fused kernel, never have any)."""
         if use("loss", h):
-            return self._fused_loss(h, rank, table)
+            valid = rank >= 0
+            total = sum(linear_cross_entropy(x, w, t, self.softcap, "sum") for _, x, w, t in self._fused_parts(h, valid, rank.clamp_min(0), table))
+            return total, valid.sum()
         total, count = h.new_zeros((), dtype=torch.float32), rank.new_zeros(())
         for start in range(0, h.shape[0], LOSS_CHUNK):
             args = (h[start:start + LOSS_CHUNK], rank[start:start + LOSS_CHUNK])
@@ -168,11 +167,17 @@ class AdaptiveSoftmaxHead(nn.Module):
             else:
                 nll, n = self._nll(*args, table)
             total, count = total + nll, count + n
+        return total, count
+
+    def loss(self, hidden, labels, table: AdaptiveInput):
+        """Mean next-token negative log-likelihood; labels < 0 (-100) are ignored. Token chunks are
+        recomputed in backward instead of keeping their vocabulary logits."""
+        total, count = self.nll_sum(hidden[:, :-1].reshape(-1, hidden.shape[-1]), self.next_token_ranks(labels, table), table)
         return total / count.clamp_min(1)
 
     def _row_nll_fused(self, h, rank, table):
         """Summed negative log-likelihood of ONE sequence (h [T, d], rank [T]) by Liger's fused linear cross entropy: a
-        scalar, the numerator of _fused_loss. Liger works out the gradient inside its forward pass when its input needs
+        scalar, the numerator of nll_sum. Liger works out the gradient inside its forward pass when its input needs
         one, and backward only scales it by the incoming gradient: one call per sequence is what lets each sequence be
         weighted differently (DPO: d loss / d log-likelihood is different for every sequence)."""
         valid = rank >= 0
