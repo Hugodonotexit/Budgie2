@@ -44,7 +44,20 @@ Loss of a micro-batch: `(1 - alpha) * CE + alpha * KD + indexer_loss_weight * CS
 softmax's (Liger's fused kernel on a GPU), KD the forward cross-entropy to the teacher's top-k + rest distribution
 (`head.kd_loss`, else distill.py's chunked fallback), alpha 0 when distillation is off. Positions the teacher did not
 score (rows outside `stage.kd.row_fraction`, a dead teacher pool, Budgie-only ids) keep their plain next-token loss at
-every alpha, as in the model's own `_distill_loss`: N CE_all - alpha K CE_kd + alpha K KD over N for K scored positions of N.
+every alpha, as in the model's own `_distill_loss`, which is the reference: N CE_all - alpha K CE_kd + alpha K KD over N for K
+scored positions of N, three passes through the head, the second one over every row again (a masked label still costs the
+first cluster's GEMMs). The trainer's `train.head_terms` computes the same loss and gradients (tests/test_kd.py, float64) with
+every position going through each head computation once: CE of the unscored rows (weight 1), CE of the scored rows (weight
+1 - alpha; logged only, no gradient, at alpha 1) and KD of the scored rows (weight alpha), each on its own gathered rows
+(one stable sort, no extra host sync). Positions that are all scored are not split.
+
+The fused head loss (kernels.py, `_patch_liger_flce_forward`) chunks tokens at least 512 at a time and zero-pads the weight
+of a cluster whose row count is not a multiple of 8 (the first cluster 12,288 + 3, the last 87,127) inside the call, so the
+GEMMs are aligned and the 87k-row cluster is not run one token per chunk (Liger's own chunk size: ~1,400 launches). The pad rows
+are not parameters: the cross-entropy kernel reads V columns only, their gradient is exactly 0 and sliced off, nothing is
+saved or counted. `BUDGIE2_FLCE_ALIGNED=0` returns to Liger's chunking, unpadded. The KD loss (`head.kd_loss`) runs its
+first-cluster part in chunks of `KD_CHUNK` = 512 rows and each tail cluster in chunks of `KD_TAIL_CHUNK` = 128 of the rows that
+have a top-k token in it, each chunk recomputed in backward.
 
 Logs: `train.log` (`step | loss | ce | kd (kl, alpha) | idx | lr | gnorm | scale | skipped | <blocks>x<len> drop |
 tok/s | s/step (fwd+bwd, all-reduce, optimizer) | peak GiB`), a memory breakdown at the first step of every new

@@ -35,14 +35,16 @@ SAVED_KIB = {"KDA": 170.0, "SWA": 57.0, "SWD": 52.0, "MQA": 54.0, "CSA": 172.0, 
 FORWARD_US = {"KDA": 1.0, "SWA": 0.6, "SWD": 0.6, "MQA": 0.7, "CSA": 4.2, "HCA": 2.4}
 RESIDUAL_KIB = 5.5               # the fp32 residual of one layer kept by a checkpointed layer (1280 x 4 B = 5.0, fitted 5.5)
 TRANSIENT_GIB = 0.8              # the head / loss and allocator slack on top of the model
-KD_GIB = 0.5                     # on top of that with distillation on: the KD loss's largest chunk (head.KD_CHUNK / KD_TAIL_CHUNK; +0.24 GiB
-                                 # when the top-k tokens of all 128 rows of a chunk fall in the 87k-row last cluster, GPU, fp16, measured
-                                 # 2026-12-07; +0.95 GiB with the single 512-row chunk loop before: the peak of a KD run moved by up to
-                                 # 1 GiB from batch to batch with the teachers' top-k tokens), the targets, the gathered rows
 TOKEN_KIB = 80.0                 # per token of the micro-batch on top of the layers: embedding, head / KD loss chunks, the
                                  # targets (stage-1 run on the 3 V100s, 2026-12-07, KD on: 4 blocks x 1,024 at 16 rows peaked at
                                  # 12.6-12.7 GiB against the 11.4 estimated without this term, and 7 blocks x 2,048 at 6 rows,
                                  # which the estimate put at 14.5 of the 14.7 budget, ran out of memory in its first forward)
+                                 # That fit was made with distillation on and the old KD loss, whose transient moved by up to ~1 GiB from
+                                 # batch to batch (one 512-row chunk with every top-k token in the 87k-row last cluster: +0.95 GiB, a
+                                 # typical one +0.2). The KD loss now has chunks of 512 first-cluster rows and 128 tail rows (head.py):
+                                 # at most +0.24 GiB, and a whole 4 blocks x 16 x 1,024 micro-batch peaks at 10.85 GiB with and without
+                                 # KD (tools/bench_kd_step.py), so KD needs no term of its own here (a flat +0.5 GiB would put the 10 x
+                                 # 4,096 plan, estimated 14.2 of 14.7 GiB, over the budget).
 # Cost model for the time per token: a layer's forward + backward costs BASE_US per token (4 blocks x 1,024 tokens, 16
 # rows, recompute all: 5.1 s per 16,384 tokens), each recomputed layer adds its FORWARD_US, and every micro-batch pays
 # LAUNCH_MS per layer in launches (one row without recompute: 0.7 s per micro-step against 1.4 s for four rows: ~0.47 s
@@ -65,9 +67,9 @@ class Plan:
                 f"estimated peak {self.peak_gib:.1f} GiB, modelled {self.us_per_token:.0f} us / token")
 
 
-def estimate_peak(layer_kinds, kinds, tokens, static_bytes, kd=False):
+def estimate_peak(layer_kinds, kinds, tokens, static_bytes):
     """Estimated peak allocated bytes: static (weights + gradients + optimizer state) + activations of one micro-batch of
-    `tokens` with the layers of `kinds` recomputed (+ KD_GIB with `kd`: distillation on)."""
+    `tokens` with the layers of `kinds` recomputed."""
     per = 0.0
     kept = [k for k in layer_kinds if k not in kinds]
     re = [k for k in layer_kinds if k in kinds]
@@ -75,7 +77,7 @@ def estimate_peak(layer_kinds, kinds, tokens, static_bytes, kd=False):
     per += len(re) * RESIDUAL_KIB
     per += max((SAVED_KIB[k] for k in re), default=0.0)         # one recomputed layer's activations at a time
     per += TOKEN_KIB
-    return static_bytes + tokens * per * KIB + (TRANSIENT_GIB + (KD_GIB if kd else 0.0)) * GIB
+    return static_bytes + tokens * per * KIB + TRANSIENT_GIB * GIB
 
 
 def modelled_us_per_token(layer_kinds, kinds, tokens):
@@ -85,10 +87,10 @@ def modelled_us_per_token(layer_kinds, kinds, tokens):
     return arithmetic + launches
 
 
-def plan(layer_kinds, rows, seq_len, static_bytes, budget_bytes, max_micro_rows=None, forced=None, kd=False):
+def plan(layer_kinds, rows, seq_len, static_bytes, budget_bytes, max_micro_rows=None, forced=None):
     """The best (micro-batch rows, recompute set) that fits `budget_bytes` for `rows` rows per rank of `seq_len` tokens.
     layer_kinds: the block pattern repeated for every layer ("KDA", "SWD", ...). static_bytes: weights + gradients +
-    optimizer state on this GPU. forced: a tuple of kinds to recompute (no search over sets). kd: distillation is on (estimate_peak). Raises MemoryError when
+    optimizer state on this GPU. forced: a tuple of kinds to recompute (no search over sets). Raises MemoryError when
     even recomputing everything at one row does not fit."""
     divisors = [d for d in range(1, rows + 1) if rows % d == 0 and (max_micro_rows is None or d <= max_micro_rows)]
     sets = [tuple(forced)] if forced is not None else [(), *(tuple(ORDER[:i]) for i in range(1, len(ORDER) + 1))]
@@ -96,7 +98,7 @@ def plan(layer_kinds, rows, seq_len, static_bytes, budget_bytes, max_micro_rows=
     for d in divisors:
         tokens = d * seq_len
         for kinds in sets:
-            peak = estimate_peak(layer_kinds, kinds, tokens, static_bytes, kd)
+            peak = estimate_peak(layer_kinds, kinds, tokens, static_bytes)
             if peak > budget_bytes:
                 continue
             p = Plan(d, kinds, peak / GIB, modelled_us_per_token(layer_kinds, kinds, tokens))
