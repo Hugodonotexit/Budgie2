@@ -359,6 +359,8 @@ class Trainer:
             from .. import compressed_kernels
             self.log(f"CSA / HCA Triton kernels {'usable' if compressed_kernels.available(rt.device) else 'NOT usable: reference path'}"
                      f" on {rt.device}")
+            from .. import fused_elementwise      # likewise the fused elementwise kernels (BUDGIE2_FUSED_ELEMENTWISE)
+            self.log(f"fused elementwise kernels on {rt.device}: {fused_elementwise.prepare(rt.device) or 'all off'}")
 
         # --- weights: resume > init_from > fresh -------------------------------------------------------------
         resume_dir = checkpointing.latest(cfg.output_dir) if cfg.resume else None
@@ -919,10 +921,11 @@ class Trainer:
         """Which implementation the first step used for the layers with a fast and a fallback path (a kernel that cannot
         build or run switches itself off with a warning, so the counts are the proof): CSA / HCA Triton kernels against
         the PyTorch reference, KDA's fused CUDA chunk kernels against the hand-written path, the loss kernel."""
-        from .. import compressed_kernels, kda_manual
+        from .. import compressed_kernels, fused_elementwise, kda_manual
         self.paths_logged = True
         self.log(f"fast paths used: CSA/HCA {dict(compressed_kernels.PATHS)} (calls this far, forward + recompute), "
-                 f"KDA {dict(kda_manual.PATHS)} (traced calls), kernels {kernels.active()}, Engram offload "
+                 f"KDA {dict(kda_manual.PATHS)} (traced calls), fused elementwise {dict(fused_elementwise.PATHS)}, "
+                 f"kernels {kernels.active()}, Engram offload "
                  f"{'host store' if self.engram is not None else 'off'}, CUDA graphs {'on' if self.graphs is not None else 'off'}")
 
     def _log_memory(self, before, stats):

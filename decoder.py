@@ -35,5 +35,5 @@ class DecoderLayer(GradientCheckpointingLayer):
             a, kv = self.mixer(h, cache, doc_pos, token_mask, sample_pos), None
         else:
             a, kv = self.mixer(h, rope, cache, shared, token_mask, attention_mask, past, sample_pos)
-        x = x + a
-        return x + self.ffn(self.ffn_norm(x), cache, token_mask, sample_pos), kv
+        x, h = self.ffn_norm.add_forward(x, a)       # x += a and the FFN's norm of it, one pass when fused
+        return x + self.ffn(h, cache, token_mask, sample_pos), kv

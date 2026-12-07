@@ -16,6 +16,17 @@
   `distill.teacher_ce` now asks through the pool. The per-window teacher log no longer assumes a TeacherPool's stats.
 - Documented stage-1 numbers: 0.97 / 1.59 / 2.21 B parameters at 4 / 7 / 10 blocks (2.23 B was the old cutoffs), ~7.4 days.
 
+### Changed (speed, 2026-12-07)
+
+- **Fused elementwise kernels** (`fused_elementwise.py`, `BUDGIE2_FUSED_ELEMENTWISE`, on by default for CUDA): RMSNorm of the fp32
+  residual stream with the layer's residual add folded in, the centred dSiLU, KDA's head norm * gain * sigmoid(gate) -> fp16,
+  QK-norm + partial RoPE + head-major layout (windowed attention queries and keys, CSA / HCA queries), and the Engram n-gram
+  hashes in one launch. Triton kernels registered as `torch.library` custom ops (opaque to `torch.compile`), the eager roundings
+  kept, self-tested per device on first use with a fallback to the eager path. Whole-model forward + backward on one V100:
+  4 x 16 x 1,024 5,078 -> 4,057 ms (-20.0%), 7 x 4 x 2,048 4,791 -> 3,839 ms (-19.9%), 10 x 1 x 4,096 3,686 -> 2,969 ms (-19.4%);
+  the trainer's step at 4 x 16 x 1,024 on one rank 6.63 -> 5.62 s; peak memory 0.2-0.7 GiB lower. Tests:
+  `tests/test_fused_elementwise.py`. `train/gpu_smoke.py real` also runs on one rank.
+
 ### Added
 
 - **NorMuon as the trainer's default matrix optimizer** (`TrainConfig.optimizer = "normuon"`, `"muon"` kept;

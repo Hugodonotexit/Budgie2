@@ -26,7 +26,7 @@ from torch import nn
 from .cache import Q_CONV
 from .configuration_budgie2 import Budgie2Config
 from .convolution import CausalConv
-from . import kda_decode
+from . import fused_elementwise, kda_decode
 from .retention import KDA_LAM_MAX, _recurrence
 
 
@@ -147,10 +147,16 @@ class KDAMixer(nn.Module):
                                     doc_pos[:, 0] <= 1)[:, None].to(hi)
             else:
                 o, S = _recurrence(q, k, v, lam, beta, doc_pos, S_init, self.chunk, False, raw)
+        gate = self.head_gate(u) if self.head_gate is not None else None
+        if gate is not None and fused_elementwise.headnorm_usable(o, self.gain, gate, self.o_proj.weight.dtype):
+            # the head norm, gain, gate and the cast to o_proj's dtype in one pass each way (fused_elementwise.py)
+            y16 = fused_elementwise.head_norm_gate(o, self.gain, gate, self.eps, self.o_proj.weight.dtype)
+        else:
             y = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + self.eps) * self.gain.to(o.dtype)
-        if self.head_gate is not None:
-            y = y * torch.sigmoid(self.head_gate(u).to(y.dtype))[..., None]
+            if gate is not None:
+                y = y * torch.sigmoid(gate.to(y.dtype))[..., None]
+            y16 = y.reshape(B, T, H * dk).to(self.o_proj.weight.dtype)
         if cache is not None and not fast:
             cache.kda_state[self.layer_idx] = store_state(S.detach(), self.state_dtype)
-        out = self.o_proj(y.reshape(B, T, H * dk).to(self.o_proj.weight.dtype))
-        return self.g.to(y.dtype) * out.to(y.dtype)
+        out = self.o_proj(y16)
+        return self.g.to(o.dtype) * out.to(o.dtype)

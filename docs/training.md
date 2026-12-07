@@ -25,6 +25,7 @@ It resumes from the newest checkpoint in its output directory (default `/home/hu
 | `gpu_smoke.py`, `synthetic.py` | GPU checks on synthetic shards; the tiny model of the tests |
 
 Environment switches: `BUDGIE2_STAGE`, `BUDGIE2_OUTPUT_DIR`, `BUDGIE2_DATA_DIR`, `BUDGIE2_COMPILE` (1/0),
+`BUDGIE2_FUSED_ELEMENTWISE` (1 / 0 / list of fused elementwise kernels, see below),
 `BUDGIE2_TRAIN_OVERRIDES` (JSON object or file of TrainConfig fields; `stage.<field>` and `stage.kd.<field>` keys set
 the stage's). NCCL: P2P over NVLink is on (`NCCL_P2P_DISABLE=0`, `NCCL_PROTO=Simple`, as Budgie 1's final
 run_v100x3.sh); set `nccl_p2p_disable: true` (or `NCCL_P2P_DISABLE=1` in the environment) only as the fallback if the
@@ -95,6 +96,38 @@ for the EMA weights.
   memory plan), so it ends below the 8.5k of the planned eager step; it also falls back to eager for micro-batches with
   document masking. Host activation offload was slower than recomputing at every setting measured (577-1,858 ms against 666
   for recompute-all at 4 blocks x 1,024, one row) and is not used (`docs/gpu-validation.md`).
+
+### Fused elementwise kernels (2026-12-07, `fused_elementwise.py`)
+
+The forward and backward of a layer spend about a third of their time in chains of small elementwise PyTorch ops over fp32 / fp16
+tensors much larger than the cache (a speed investigation, 2026-12-07: 28% of the GPU-kernel time of a step was aten elementwise
+and reduction kernels, 4,200 of the 11,900 launches under 10 us). Five Triton kernels, each a `torch.library` custom op (opaque to
+`torch.compile`, fake implementations), replace them on CUDA, with the eager roundings kept: RMSNorm of the fp32 residual stream
+**with the residual add in front of the layer's second norm folded in** (and the backward's gradient accumulation); the centred
+dSiLU; KDA's head norm * gain * sigmoid(head gate) cast to fp16; QK-norm + partial RoPE + the [B, T, H, D] -> [B, H, T, D] layout
+for the queries and keys of SWA / SWD / MQA and for the queries of CSA / HCA (head_dim 128, rope 32); and the Engram hashes of
+every order and head in one launch (bit-identical integer arithmetic). `BUDGIE2_FUSED_ELEMENTWISE=0` (all off), `1` (default) or a
+list (`norm,act,headnorm,qkrope,hash`); each op self-tests against the eager path on its first use per device (the trainer
+runs `prepare()` at start-up and logs the result) and switches itself off with a warning if it fails. CPU, and shapes or dtypes the kernels
+do not take, keep the eager path.
+
+Measured on one V100 (nvidia-smi index 1), whole model forward + backward with recompute of every layer, median of 5 (3 at the
+last two shapes), the real model cut to the stage-1 depths, loss kernel on:
+
+| blocks x rows x length | eager | fused | change | peak GiB |
+|---|---|---|---|---|
+| 4 x 16 x 1,024 | 5,078-5,095 ms | 4,057-4,072 ms | -20.0% | 10.8 -> 10.1 |
+| 7 x 4 x 2,048 | 4,791 ms | 3,839 ms | -19.9% | 11.0 -> 10.6 |
+| 10 x 1 x 4,096 | 3,686 ms | 2,969 ms | -19.4% | 11.4 -> 11.2 |
+
+At 4 x 16 x 1,024 each kernel alone: norm (with the add fold) -400 ms, centred dSiLU -255, QK-norm + RoPE -245, head norm -200,
+Engram hash about 0 in the step (the eager hash costs 10.6 ms of launches per forward, the fused one 0.1 ms: 0.2% of a step, below the
+noise). The trainer's own step on one rank (`gpu_smoke.py real --blocks 4 --seq 1024 --rows 16 --micro 16`, 1 rank so the optimizer
+is not sharded): 6.63 -> 5.62 s/step (fwd+bwd 5.23 -> 4.21 s, optimizer 1.40 s unchanged), peak 13.5 -> 12.8 GiB. The tables above and
+the s/step column of the 3-GPU table were measured before this change and are not re-measured. The fused paths' loss differs from
+the eager one by fp16 noise (10.91594 vs 10.91602 at 4 x 16 x 1,024; 6e-4 / 8e-4 at the other two shapes). Correctness is in
+`tests/test_fused_elementwise.py` (forward and input / parameter gradients of every op against an fp64 reference, no worse than
+the eager fp16 path's own error; every layer kind; a whole small model with and without document masking; torch.compile).
 
 ### Earlier measurement on the three V100s (2026-12-06; before the Triton CSA / HCA kernels, the KDA fast paths and the recompute planner: the table above supersedes it for the stage-1 shapes, 2.5k tokens/s at 10 x 4,096 became 3.15k)
 

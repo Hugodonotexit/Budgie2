@@ -39,6 +39,7 @@ from torch import nn
 from . import compressed_kernels
 from .cache import KV_CONV, Q_CONV
 from .configuration_budgie2 import Budgie2Config
+from . import fused_elementwise
 from .convolution import CausalConv
 from .documents import per_document
 from .norms import QKNorm
@@ -229,14 +230,21 @@ class CompressedAttention(nn.Module):
         B, T, _ = x.shape
         u = self.q_conv(x, cache, token_mask, sample_pos)
         q = self.q_proj(u).view(B, T, self.heads, self.head_dim)
-        if self.q_norm is not None:
-            q = self.q_norm(q)
+        if self.q_norm is not None and not self._fused_q(q):
+            q = self.q_norm(q)                      # else _run norms and rotates the raw queries in one kernel
         iq = iw = None
         if self.indexed:
             ud = u.detach()
             iq = self.idx_q(ud).view(B, T, self.index_heads, self.index_dim)
             iw = self.idx_w(ud)
         return q, iq, iw
+
+    def _fused_q(self, q):
+        """Whether the queries leave _queries un-normed because _run's QK-norm + partial RoPE + transpose is one fused
+        kernel (fused_elementwise.py). Decided on the queries' device and dtype and the layer's rotary dims alone, so
+        _queries and _run (which may see a document's slice of q) always agree."""
+        return (self.q_norm is not None and self.rope_key is not None
+                and fused_elementwise.qkrope_usable(q, self.q_norm.weight, self.rope_key[0]))
 
     def _tables(self, rope, x):
         if self.rope_key is None:
@@ -248,7 +256,10 @@ class CompressedAttention(nn.Module):
     def _run(self, q, iq, iw, view, cos, sin, past):
         """q [B, T, H, D] -> output [B, T, H * D] (before o_proj); adds to self.aux."""
         B, T = q.shape[:2]
-        qh = self._rotate_heads(q.transpose(1, 2), cos, sin)
+        if self._fused_q(q):
+            qh = fused_elementwise.qk_norm_rope(q, self.q_norm.weight, cos, sin, self.q_norm.eps)
+        else:
+            qh = self._rotate_heads(q.transpose(1, 2), cos, sin)
         if self._fused(qh, view, past):
             out, kl, n = self._attend_fused(qh, iq, iw, view)
         else:

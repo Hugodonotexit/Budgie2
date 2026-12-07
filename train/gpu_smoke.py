@@ -92,7 +92,8 @@ def real(args):
     out = os.path.join(args.workdir, f"real-{args.tag}")
     if rt.rank == 0 and not args.resume:
         shutil.rmtree(out, ignore_errors=True)
-    dist.barrier()
+    if rt.distributed:                         # a single rank (one GPU, plain python / torchrun --nproc_per_node=1) has no group
+        dist.barrier()
     ov = {"data_dir": data_dir, "output_dir": out, "stage.phases": [[args.steps, args.seq]],
           "stage.tokens_per_step": args.rows * args.seq * rt.world, "stage.batch_ramp": [], "stage.mix": [[0.0, {"web": 1.0}]],
           "stage.pool_dir": None,

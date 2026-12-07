@@ -25,6 +25,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from . import fused_elementwise
 from .configuration_budgie2 import NGRAM_HASH_BASES, Budgie2Config
 from .kernels import embedding, use
 from .norms import RMSNorm
@@ -87,11 +88,18 @@ class EngramMemory(nn.Module):
         offsets = torch.arange(self.heads, device=ctx.device) * self.rows_per_head
         return self.raw_hashes(ctx, n, keep, T, sample_pos) % self.rows_per_head + offsets
 
+    def all_bucket_ids(self, ctx, keep, T, sample_pos=None):
+        """bucket_ids of every order: a list of [B, T, heads]. On CUDA one fused kernel makes all of them
+        (fused_elementwise.engram_bucket_ids, bit-identical integer arithmetic) instead of ~150 tiny launches."""
+        if fused_elementwise.hash_usable(ctx, sample_pos, self.orders, self.heads):
+            return list(fused_elementwise.engram_bucket_ids(ctx, self.orders, keep, T, self.heads, self.rows_per_head,
+                                                            NGRAM_HASH_BASES, self.pad_id, sample_pos))
+        return [self.bucket_ids(ctx, n, keep, T, sample_pos) for n in self.orders]
+
     def row_ids(self, ctx, keep, T, sample_pos=None):
         """The rows every position reads, as one id space over all tables (row r of order j's table = j * buckets
         + r): [B, T, orders * heads], in the order forward concatenates them."""
-        return torch.cat([self.bucket_ids(ctx, n, keep, T, sample_pos) + j * self.buckets
-                          for j, n in enumerate(self.orders)], -1)
+        return torch.cat([ids + j * self.buckets for j, ids in enumerate(self.all_bucket_ids(ctx, keep, T, sample_pos))], -1)
 
     def bucket_ids_for(self, ids, sample_pos=None):
         """row_ids of a training batch, ids [B, T] (no cache: history before the text is the pad id), computed on
@@ -137,8 +145,8 @@ class EngramMemory(nn.Module):
                     store.synchronize()                             # no update half-written into the tables
                 out = self._gather_now(self.row_ids(ctx, keep, T, sample_pos)).reshape(B, T, -1)
         else:
-            rows = [look_up(table, self.bucket_ids(ctx, n, keep, T, sample_pos)).reshape(B, T, -1)
-                    for n, table in zip(self.orders, self.tables)]
+            rows = [look_up(table, ids).reshape(B, T, -1)
+                    for ids, table in zip(self.all_bucket_ids(ctx, keep, T, sample_pos), self.tables)]
             out = torch.cat(rows, -1)
         if cache is not None:
             cache.last_ids = ctx[:, -keep:].clone()

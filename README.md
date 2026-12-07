@@ -262,7 +262,7 @@ documents give the outputs and gradients of each document alone. Also the vision
 (KDA's hand-written backward), `tests/test_repo.py` (config.json, tokenizer, chat template against Qwen3.5's, the size
 report), `tests/test_tokenizer.py` (the trimmed tokenizer against Qwen's, round trips, the distillation maps), `tests/test_train.py`,
 `test_data.py`, `test_kd*.py`, `test_engram_offload.py`, `test_embed_init.py`, and GPU-only tests (`test_kernels.py`,
-`test_state_scan.py`, `test_compressed_kernels.py`, `test_kd_gpu.py`) that are skipped without a GPU.
+`test_state_scan.py`, `test_compressed_kernels.py`, `test_kd_gpu.py`, `test_fused_elementwise.py` (its hash-arithmetic and switch tests run on the CPU)) that are skipped without a GPU.
 
 ## Repository layout
 
@@ -279,6 +279,7 @@ report), `tests/test_tokenizer.py` (the trimmed tokenizer against Qwen's, round 
 | `cache.py`, `documents.py` | `Budgie2Cache`; document masking |
 | `vision.py`, `sparse.py`, `processing_budgie2.py` | image input (the tower's sparse attention lives in `sparse.py`); `Budgie2Processor` |
 | `kernels.py` | optional fused kernels and their self-checks |
+| `fused_elementwise.py` | fused elementwise Triton kernels (RMSNorm + residual add, dSiLU, KDA head norm, QK-norm + RoPE, Engram hashes), on by default on CUDA (`BUDGIE2_FUSED_ELEMENTWISE`) |
 | `vocab_map.py` | id maps between this tokenizer and Qwen3.5's, mapping a Qwen teacher's distribution onto Budgie's vocabulary (distillation) |
 | `embed_init.py`, `tools/init_embeddings.py`, `tools/embed_init_ab.py` | start the adaptive embedding tables (and the tied head) from Qwen3.5-2B's token embeddings by PCA ([docs/embedding-init.md](docs/embedding-init.md)) |
 | `compressed_kernels.py`, `engram_offload.py` | Triton kernels for CSA / HCA; the host-memory Engram store ([csa-kernels](docs/csa-kernels.md), [engram-offload](docs/engram-offload.md)) |

@@ -7,6 +7,7 @@ from transformers.cache_utils import Cache
 
 from .cache import KV_CONV, Q_CONV
 from .configuration_budgie2 import Budgie2Config
+from . import fused_elementwise
 from .convolution import CausalConv
 from .documents import per_document
 from .norms import QKNorm
@@ -50,9 +51,17 @@ class Attention(nn.Module):
     def _queries(self, x, rope, cache, token_mask, sample_pos=None):
         B, T, _ = x.shape
         q = self.q_proj(self.q_conv(x, cache, token_mask, sample_pos)).view(B, T, self.heads, self.head_dim)
+        if self._fused_norm_rope(q, self.q_norm, rope):
+            return fused_elementwise.qk_norm_rope(q, self.q_norm.weight, *rope[self.rope_key], self.q_norm.eps)
         if self.q_norm is not None:
             q = self.q_norm(q)
         return self._rotate(q.transpose(1, 2), rope)
+
+    def _fused_norm_rope(self, x, norm, rope):
+        """Whether QK-norm, partial RoPE and the [B, T, H, D] -> [B, H, T, D] transpose run as one fused kernel
+        (fused_elementwise.py) for x: a layer with QK-norm and rotary dims, on CUDA."""
+        return (norm is not None and self.rope_key is not None
+                and fused_elementwise.qkrope_usable(x, norm.weight, self.rope_key[0]))
 
     def _own_kv(self, x, rope, cache, token_mask, past, sample_pos=None):
         """Owner layers: this layer's K and V for the new tokens, merged with the cache when there is one, and the
@@ -61,9 +70,13 @@ class Attention(nn.Module):
         xkv = self.kv_conv(x, cache, token_mask, sample_pos)
         k = self.k_proj(xkv).view(B, T, self.kv_heads, self.head_dim)
         v = self.v_proj(xkv).view(B, T, self.kv_heads, self.head_dim)
-        if self.k_norm is not None:
-            k = self.k_norm(k)
-        k, v = self._rotate(k.transpose(1, 2), rope), v.transpose(1, 2)
+        if self._fused_norm_rope(k, self.k_norm, rope):
+            k = fused_elementwise.qk_norm_rope(k, self.k_norm.weight, *rope[self.rope_key], self.k_norm.eps)
+        else:
+            if self.k_norm is not None:
+                k = self.k_norm(k)
+            k = self._rotate(k.transpose(1, 2), rope)
+        v = v.transpose(1, 2)
         if cache is not None:
             k, v = cache.update(k, v, self.layer_idx)  # keeps only what a later token can still see
         return k, v, torch.arange(past + T - k.shape[2], past + T, device=x.device)

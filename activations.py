@@ -5,6 +5,8 @@ import math
 import torch
 from torch import nn
 
+from . import fused_elementwise
+
 
 def _dsilu_zero():
     """The x where d/dx SiLU(x) = 0 (SiLU's minimum, about -1.278), by Newton's method."""
@@ -26,6 +28,8 @@ def dsilu(x):
 
 def dsilu_centered(x):
     """dSiLU shifted so that it is exactly 0 at 0: its zero crossing (x = -1.278) moved to the origin."""
+    if fused_elementwise.act_usable(x):          # one pass each way, the shift added in fp32 (not rounded to x's dtype first)
+        return fused_elementwise.dsilu_centered(x, DSILU_ZERO)
     return dsilu(x + DSILU_ZERO)
 
 
