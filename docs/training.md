@@ -14,6 +14,7 @@ It resumes from the newest checkpoint in its output directory (default `/home/hu
 | `train_config.py` | `TrainConfig` (every knob) and `STAGES`, the stage table ([stages.md](stages.md)); `load_config` applies the env switches |
 | `train.py` | the loop: per-step shape (depth, length, micro-batches, freeze, drop mask), forward/backward, all-reduce, step, eval, logs |
 | `optim.py`, `muon.py` | parameter groups, Muon + AdamW on fp16 weights with stochastic rounding, ZeRO-1, loss scaler, gradient all-reduce |
+| `opt_state.py` | formats of the optimizer's state (fp32, fp16 + scale, int8 blocks, fp16 + per-row scale), their reference codecs, conversion on load |
 | `fused_optim.py` | fused Triton kernels of the weight update (AdamW, Muon apply, Muon momentum, each with the stochastic rounding inside) |
 | `data.py` | the token-shard sampler (random windows of a mix, or a stage pool read in order), document starts, eval windows |
 | `growth.py` | depth growth: a model of n blocks, stacking new blocks |
@@ -79,7 +80,9 @@ for the EMA weights.
   whichever rank owns it. fp16 weights 4.2 GiB + fp16 gradients 4.2 GiB at 10 blocks.
 * **ZeRO-1.** Each rank keeps the optimizer state of a third of the parameters (greedy balance of the estimated step
   cost) and steps only those, then broadcasts them. Muon momentum is fp16 with one fp32 scale per tensor (one buffer per
-  matrix), AdamW moments fp32: ~0.8 GiB per rank at 4 blocks, ~1.7 GiB at 10.
+  matrix), AdamW moments fp32: ~0.8 GiB per rank at 4 blocks, ~1.7 GiB at 10. (The 1.7 counts the Engram tables as AdamW
+  state on the GPU; with them offloaded to the host it is about 1.46 GiB per rank on average and 1.57 on the largest of 3.)
+  Smaller formats are opt-in: see "Optimizer state formats" under Optimizer.
 * **Activation checkpointing, per (depth, length)** (`recompute = "auto"`: `train/recompute.py`; `"manual"`: `DEPTH_SETTINGS`): every layer's activations are large (measured
   with tools/profile_layers.py at width 1280: KDA 174 KiB per token, SWA 92, HCA 137-141, CSA 176-286, MQA 88; 1.46-1.57
   MiB per token per block), so recomputing is cheaper than shrinking the micro-batch: see the table.
@@ -227,7 +230,7 @@ What the table says:
   to run like that; with recompute compile is worth 2% (5.12 against 5.20 s forward + backward), and the first step
   costs 21 s of compilation, so `compile` stays off.
 * **A 10-block model at 4,096 tokens fits 3 GPUs and not 2.** Static memory per GPU is weights 4.16 GiB + gradients 4.16
-  + optimizer state 1.82 on 3 ranks (2.60 on 2: at 4,096 tokens the 2-GPU run runs out of memory at the first backward;
+  + optimizer state 1.82 on 3 ranks (default state formats; 2.60 on 2: at 4,096 tokens the 2-GPU run runs out of memory at the first backward;
   at 2,048 it runs at 12.8 GiB and 1.6k tokens/s on 2 GPUs, i.e. 2.4k on 3 by linear scaling, which the 2.5k measured at 4,096
   on 3 agrees with). The slack at
   3 ranks is 1.8 GiB of the 15.7, so a second process on the same GPU (a 1 GiB CUDA context is enough) makes it fail:
@@ -267,15 +270,17 @@ on a V100 (1,563 vs 1,514 ms and 4,036 vs 3,894 ms for all matrices on one GPU: 
 A checkpoint of one optimizer loads into the other (missing `nv` starts at zero, an unused one is dropped).
 
 **Fused update (`fused_optim.py`, `TrainConfig.fused_optimizer`, default on; `BUDGIE2_FUSED_OPT=0` or `fused_optimizer: false` = the
-reference path).** The step was CPU-launch-bound: the reference path issues 13.3k (4 blocks) / 32.6k (10 blocks) kernels per rank,
-~25 per parameter for the stochastic rounding alone. On CUDA fp16 weights each parameter's elementwise update is now one Triton
+reference path).** `Optimizer.step` on the reference path was CPU-launch-bound (CPU issue time = wall time in the table below): it
+issues 13.3k (4 blocks) / 32.6k (10 blocks) kernels per rank, ~25 per parameter for the stochastic rounding alone. On CUDA fp16 weights each parameter's elementwise update is now one Triton
 kernel with the rounding in registers: AdamW (fp32 moments) + store, Muon's `W decay - coef U` + store, and the Muon momentum (fp16
 with its scale: two kernels and an exact atomic-max for the scale, written straight into the Newton-Schulz stack). Same arithmetic
 and the same rounding rule as `optim.stochastic_round_` (nearest fp16 value and its far-side neighbour, probability by closeness,
 subnormals, zero, clamping); only the random numbers differ (Triton's Philox instead of torch's), still seeded from (seed, step,
 name) alone, so every rank and a resumed run round a parameter identically and the sharded-equals-unsharded property is kept.
-fp16 AdamW moments, fp32 Muon momentum, CPU and fp32 weights, and a device where the first-use self-check fails stay on the
-reference path (which is also what the CPU tests run). Measured on one V100, rank 0's shard of 3 (`optim.Optimizer.step`
+Per-tensor fp16 AdamW moments (`adam_state_dtype: float16`), fp32 Muon momentum, CPU and fp32 weights, and a device where the
+first-use self-check fails stay on the reference path (which is also what the CPU tests run). The int8 momentum and the per-row
+AdamW moments have kernels of their own (below); each kernel family (`base`, `q8`, `f16r`) has its own self-check, so a broken new
+kernel does not switch off the others. Measured on one V100, rank 0's shard of 3 (`optim.Optimizer.step`
 alone, random state and gradients, 2026-12-07):
 
 | blocks | owned tensors / params | reference | fused | kernels (reference -> fused) | CPU issue time |
@@ -308,7 +313,7 @@ Muon and 5.2434 for NorMuon at step 300, a gap of 0.012 from one seed, which can
 | indexer | CSA lightning-indexer projections and pool bias (trained by their own KL only) | AdamW | 0 |
 | kda_gates | KDA a/b gate projections, head gate, dt_bias | AdamW | 0 |
 | pool_bias | CSA / HCA pooling biases | AdamW | 0 |
-| muon | every other matrix with both sides >= 32 | Muon | 0.1 |
+| muon | every other matrix with both sides >= 32 | Muon | 0.02 |
 | scalars | norms, LayerScale gains, sinks, conv taps, every other 1-D or small parameter | AdamW | 0 |
 
 The Muon update is scaled so its RMS is 0.2 (`muon_scale="rms"`, Moonlight): one LR serves both optimizers.
@@ -322,6 +327,99 @@ the default (`muon_ns_dtype`).
 
 ZeRO-1 with Muon: each rank orthogonalises the matrices it owns (whole matrices, so the result equals the unsharded
 step bit for bit; tests/test_train.py checks it over two gloo ranks), then the owners broadcast the new weights.
+
+### Optimizer state formats (`opt_state.py`)
+
+**Status (2026-12-08): implemented, tested on the CPU and in Triton's interpreter only. Nothing here has run on a GPU, and no
+training run has used the new formats. The defaults are unchanged.**
+
+| key | values (default first) | meaning |
+|---|---|---|
+| `muon_state_dtype` | `float16`, `float32`, `int8` | momentum: fp16 + one scale per matrix; fp32; int8 in blocks |
+| `muon_state_block` | `64`, `32`, `128` | elements per scale of the int8 momentum (bytes per element 1 + 4 / block) |
+| `adam_state_dtype` | `float32`, `float16`, `float16_row` | moments: fp32; fp16 + one scale per tensor; fp16 + one scale per row |
+
+`BUDGIE2_TRAIN_OVERRIDES='{"muon_state_dtype": "int8", "muon_state_block": 64, "adam_state_dtype": "float16_row"}'`. Unknown
+names raise (before this, any name but `float32` silently meant fp16).
+
+* **int8 momentum.** The flattened matrix in blocks of B with one fp32 absmax `a` each; a code k in [-127, 127] stands for
+  sign(k) a (k / 127)^2, so the levels are dense near zero. Each write is stochastic rounding between the two neighbouring
+  levels (unbiased). A block with `a <= 1e-30` stores zeros. The Newton-Schulz input is formed from the new momentum before
+  it is rounded. NorMuon's `nv` stays fp32.
+* **`float16_row`.** fp16 with an fp32 scale per dim-0 row, rounded to nearest, for tensors of at least 2 dimensions with
+  rows of at most 8,192 entries; the others (all 1-D) stay fp32. In the 1-block model 63 of 132 AdamW tensors (0.1M elements)
+  stay fp32 and the widest row is 1,280. A row whose largest entry is at most 1e-30 stores zeros: the step-6999 checkpoint
+  holds rows decayed to ~1e-44 (in `a_up`), where a scale of amax / 2^14 underflows to 0 and the row would become NaN.
+  Needs 1 - beta >= 2^-9 for both betas.
+* **`float16`** (per-tensor scale) keeps its old meaning. On the 1-block snapshot it is unusable for the largest embedding
+  table (below); `describe()` says so when it is chosen.
+* **Random draws.** Weights: seed from (`update_rounding_seed`, step, name). int8 momentum: the same construction with the name
+  salted (`<name>#m`, `Optimizer.state_seed`), an independent stream. Both depend on nothing else, so sharded equals
+  unsharded and a resumed run equals the uninterrupted one bit for bit (CPU tests).
+
+**Conversion on load.** A checkpoint of any format loads into any other (the format is read off the buffers); `describe()`,
+logged at start-up, counts the converted tensors. A buffer that does not fit its parameter raises, naming it.
+
+| from -> to | how | loss |
+|---|---|---|
+| same format (int8: same block size) | exact copy | none |
+| anything -> fp32 | decode | none |
+| anything -> `float16` / `float16_row` | decode, re-scale, round to nearest | ~2e-4 relative |
+| anything -> int8 (or another block size) | decode, encode with round-to-nearest (no draws) | ~7e-3 relative per matrix (snapshot) |
+
+**Restart and rollback.** A restart never rewrites the old checkpoint; the first save goes to a new step directory. To go back,
+restart this code with the default keys (int8 state is decoded). Code from before this change cannot read int8 or per-row
+buffers: **keep the last fp16 checkpoint before the first int8 save** (the trainer keeps only the newest `keep_full_checkpoints`
+with optimizer state, so copy it away).
+
+**Memory is the point, not speed or accuracy.**
+
+| optimizer state, largest of 3 ranks, GiB (estimate from the parameter partition) | 1 block | 4 blocks | 10 blocks |
+|---|---|---|---|
+| today | 0.365 | 0.767 | 1.569 |
+| int8 B64 momentum | 0.306 | 0.530 | 0.978 |
+| int8 B32 momentum | 0.310 | 0.546 | 1.017 |
+| int8 B64 + fp16 AdamW (per-tensor figure; per-row adds 4 bytes a row) | 0.187 | 0.399 | 0.825 |
+
+Measured on the step-6999 rank files (1 block, all ranks together): 0.767 GiB today, 0.398 GiB with int8 B64 + `float16_row`.
+
+* int8 momentum is 1.0625 bytes per element against 2 (B = 64).
+* It is **not** shown to train as well. Today's fp16 momentum leaves the update direction U with a relative Frobenius error of
+  about 1e-3; int8 leaves 0.04 to 0.09, 40 to 60 times more. That is far below the step-to-step change of U from gradient noise
+  where the gradient is noisy, but about half of it in the low-noise drift scenario. Only gate B can answer this.
+* No speed gain is promised. The optimizer is 0.27 s of a 4.36 s step at 4 x 1,024 and 0.65 s of 12.9 s at 10 x 4,096, mostly
+  Newton-Schulz matmuls. The int8 kernel makes one launch per matrix instead of two and needs no fp32 scratch, but computes
+  more per element; it has not been timed on a GPU.
+
+**Rejected** (CPU emulation on the real step-6999 state; "relL2(d)" = error of the AdamW step direction, gate 1e-3):
+
+| option | why not |
+|---|---|
+| AdamW int8, any code | best relL2(d) 1.6e-2, at least 1% of elements more than 10% off; linear or sqrt int8 for v: relL2(d) 12 to 2,400; a scale shared across embedding rows flushes the rare rows. Saves only 0.1-0.2 GiB per rank. Raises `ValueError` |
+| fp16 AdamW with one scale per tensor | fine elsewhere (2e-4 to 1.6e-3), but on `embed.tok.0` relL2(d) 7.0e-2 and 201,479 entries of v flushed to zero |
+| fp8 | no fp8 on the V100; e4m3 momentum also has 2.5 to 4 times the int8 error (relFro(U) 0.11 / 0.15 nearest / stochastic) |
+| int8 with one scale per tensor / per row | relFro(U) 0.50 / 0.11 with nearest rounding (the momentum is heavy-tailed) |
+| int8 blocks of 256 or more | sqrt code: relFro(U) 0.051 against 0.041 static, 0.089 against 0.073 in the low-noise drift, for 5% fewer bytes than B64 |
+
+**Gate A (numerical; rerunnable, `tools/opt_state_quality.py --ckpt-dir <copies of rank*.pt>`).** int8: static relFro(U) mean
+<= 0.07 and max <= 0.12, 1 - cos <= 3e-3, momentum relative L2 <= 2%; in the drift scenarios late relFro(U) <= 0.10, signed
+recovery 1 +- 0.005, energy ratio 1 +- 0.01, unchanged elements <= 1%. AdamW: relL2(d) <= 1e-3 and no element off by more
+than 10%. Measured 2026-12-08 with the repository's codecs on the step-6999 snapshot: static (21 matrices, B64) mean 0.0411,
+max 0.0828, 1 - cos 1.0e-3, momentum 0.0093; drift (4 matrices, synthetic gradients) N / S / R 0.038 / 0.057 / 0.092 with
+recovery 1.000; `float16_row` worst relL2(d) 2.4e-4, none off. Both pass. R is close to its limit.
+
+**Gate B (training; NOT run).** A paired run from the same checkpoint and data order, at least 2,000 steps, today's formats
+against the new ones, plus a second run of today's formats with another `update_rounding_seed` for the noise floor. Accept if
+the held-out NLL gap is at most max(0.003, the spread between the two runs of today's formats) and the loss-scaler skip count
+and gradient norm are unchanged. The numbers 0.003 and 2,000 are proposals. **A default may change only when both gates hold.**
+Recommendation: turn int8 momentum on only at depth (10 blocks: about 0.6 GiB per rank on 3 ranks) and only after gate B.
+
+**GPU validation (not run yet).** On a free V100 (index N), before any run uses the new formats:
+`/home/hugo/aienv/bin/python tools/validate_opt_state.py --gpu N --ckpt-dir <copies of rank*.pt>`. It runs the GPU tests,
+checks the kernels against their reference twins (bit equality, else a stated tolerance), a small convergence smoke test, the
+step time (int8 fused must be within 10% of today's) and the conversion of real rank files. Without a GPU:
+`TRITON_INTERPRET=1` runs the kernel tests on the CPU (`tests/test_fused_optim.py`, `tests/test_optim_state.py`). The
+interpreter does not contract multiply-adds, so its bit equality says nothing about the compiled V100 code.
 
 ## The stage table
 
@@ -391,7 +489,8 @@ residual updates are scaled by 1 / (1 - p_i). It is removed once annealed to 0.
 
 One every `save_interval` (500) steps. The newest `keep_checkpoints` (10) are kept; all but the newest
 `keep_full_checkpoints` (5) of those lose their `rank<r>.pt` files (optimizer, sampler, Engram Adam and EMA state, about
-half the size). The stripped ones still load as models and take part in `train/average.py last`; resuming needs one of
+half the size with the default state formats; int8 momentum and `float16_row` moments shrink the optimizer part, at 1 block
+from 0.77 to 0.40 GiB over all rank files). The stripped ones still load as models and take part in `train/average.py last`; resuming needs one of
 the full ones.
 
 ### LR: warmup-stable-decay + averaging

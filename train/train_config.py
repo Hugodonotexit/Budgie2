@@ -530,8 +530,11 @@ class TrainConfig:
                                          # "shape": sqrt(max(1, rows / cols)) (Keller Jordan's; needs a Muon LR ~0.02)
     muon_rms_scale: float = 0.2
     muon_batch_elements: int = 1 << 25   # same-shape matrices orthogonalized together, up to this many elements
-    muon_state_dtype: str = "float16"    # momentum storage: "float16" (with a per-tensor scale) or "float32"
-    adam_state_dtype: str = "float32"    # AdamW moments: "float32" or "float16" (with a per-tensor scale)
+    muon_state_dtype: str = "float16"    # momentum storage (opt_state.py): "float16" (with a per-tensor scale), "float32",
+                                         # or "int8" (sqrt-companded, one fp32 scale per muon_state_block elements)
+    muon_state_block: int = 64           # elements per scale of the int8 momentum: 32, 64 or 128
+    adam_state_dtype: str = "float32"    # AdamW moments: "float32", "float16" (per-tensor scale; reference path only) or
+                                         # "float16_row" (per-row scale; 1-D tensors and rows over 8192 stay fp32)
     shard_optimizer: bool = True         # ZeRO-1: each rank keeps and steps the optimizer state of its own parameters
     grad_clip: float = 1.0
     ema_decay: float = 0.999             # weight EMA in host memory (ema.py; half-life ~690 steps); 0 = off
@@ -570,6 +573,8 @@ class TrainConfig:
     resume: bool = True                  # continue from the newest checkpoint in output_dir if there is one
 
     def __post_init__(self):
+        from .opt_state import check_formats            # here, not at the top: reading the stage tables needs no torch
+        check_formats(self.muon_state_dtype, self.muon_state_block, self.adam_state_dtype, self.adam_betas)
         if not self.output_dir:
             self.output_dir = default_output_dir(self.stage.name)
         if not self.eval_set:

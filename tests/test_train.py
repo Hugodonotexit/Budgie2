@@ -198,12 +198,18 @@ def test_one_step_lowers_the_loss(tmp_path):
     assert losses[1] < losses[0] and losses[2] < losses[1]
 
 
-def _sharded_worker(rank, world, port, out, optimizer):
+# optimizer state formats (opt_state.py) the sharded and resume tests run over: today's default, and the new ones
+STATE_CFGS = {"default": {}, "q8-f32": {"muon_state_dtype": "int8"},
+              "q8-f16r": {"muon_state_dtype": "int8", "adam_state_dtype": "float16_row"},
+              "f16t-f16r": {"adam_state_dtype": "float16_row"}}
+
+
+def _sharded_worker(rank, world, port, out, optimizer, state_cfg):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.set_num_threads(1)
     dist.init_process_group("gloo", rank=rank, world_size=world)
     try:
-        cfg = load_config("smoke", {"model_config": synthetic.TINY_MODEL, "optimizer": optimizer})
+        cfg = load_config("smoke", {"model_config": synthetic.TINY_MODEL, "optimizer": optimizer, **STATE_CFGS[state_cfg]})
         results, owned = [], 0
         for w, shard in ((world, True), (1, False)):
             cfg.shard_optimizer = shard
@@ -225,8 +231,9 @@ def _sharded_worker(rank, world, port, out, optimizer):
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("state_cfg", list(STATE_CFGS))
 @pytest.mark.parametrize("optimizer", ["muon", "normuon"])
-def test_sharded_step_equals_unsharded(tmp_path, optimizer):
+def test_sharded_step_equals_unsharded(tmp_path, optimizer, state_cfg):
     """ZeRO-1 over 2 gloo ranks: each rank steps its own parameters and broadcasts them; the weights equal those of
     one process stepping everything, bit for bit (the stochastic rounding is seeded per parameter, not per rank)."""
     if torch.cuda.is_initialized():
@@ -234,13 +241,14 @@ def test_sharded_step_equals_unsharded(tmp_path, optimizer):
         # children: run the test again in a fresh interpreter that cannot see a GPU (the ranks are gloo / CPU anyway).
         import subprocess, sys
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                            f"{__file__}::test_sharded_step_equals_unsharded[{optimizer}]"],
+                            f"{__file__}::test_sharded_step_equals_unsharded[{optimizer}-{state_cfg}]"],
                            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, capture_output=True, text=True)
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         return
     out = str(tmp_path / "r.pt")
     # fork: the children inherit the `budgie2` package that conftest.py loaded (spawn would have to import it anew)
-    mp.start_processes(_sharded_worker, args=(2, 29000 + os.getpid() % 1000 + (optimizer == 'normuon'), out, optimizer), nprocs=2, start_method="fork")
+    port = 29000 + os.getpid() % 1000 + (optimizer == 'normuon') + 2 * list(STATE_CFGS).index(state_cfg)
+    mp.start_processes(_sharded_worker, args=(2, port, out, optimizer, state_cfg), nprocs=2, start_method="fork")
     r = torch.load(out)
     assert r["same"] and 0 < r["owned"] < len(optim.route(tiny()[0]))
 
@@ -617,8 +625,9 @@ def _run(data_dir, out, **kw):
     return train.main("smoke", ov)
 
 
+@pytest.mark.parametrize("state_cfg", list(STATE_CFGS))
 @pytest.mark.parametrize("optimizer", ["muon", "normuon"])
-def test_resume_equals_uninterrupted_run(shards, tmp_path, optimizer, monkeypatch):
+def test_resume_equals_uninterrupted_run(shards, tmp_path, optimizer, state_cfg, monkeypatch):
     """3 steps in one go vs 1 step, checkpoint, resume, 2 more: identical weights, EMA and loss scale. The run crosses
     a length change and a growth (at step 1: the resumed run grows after loading), with stochastic depth, the stub
     teacher, document masking and the EMA on. Runs on the CPU even where a GPU exists: bit equality needs deterministic
@@ -630,7 +639,7 @@ def test_resume_equals_uninterrupted_run(shards, tmp_path, optimizer, monkeypatc
               **{"stage.phases": [[1, 32], [2, 64]], "stage.tokens_per_step": 256, "stage.growth": [[0, 1], [1, 2]],
                  "stage.drop_path": [[0, 0.5], [3, 0.0]], "stage.kd.enabled": True, "stage.kd.client": "stub",
                  "stage.kd.alpha_points": [[0, 1.0], [3, 0.0]], "stage.document_mask": "^sft",
-                 "stage.growth_warmup_steps": 2})
+                 "stage.growth_warmup_steps": 2}, **STATE_CFGS[state_cfg])
     full = _run(shards, str(tmp_path / "full"), **kw)
     first = checkpoint_dirs(str(tmp_path / "full"))[0]
     assert first.endswith("checkpoint-00000001")

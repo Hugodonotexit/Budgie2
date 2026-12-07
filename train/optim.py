@@ -6,16 +6,20 @@ WEIGHTS. The model's Parameters are fp16 on the GPU and there is no fp32 master 
 written back with stochastic rounding (E[written] = the fp32 result), so updates far below a weight's fp16 spacing
 still land on average (Budgie 1 measured 33-41% of every AdamW step lost to round-to-nearest without it). Each
 parameter's rounding draws from a generator seeded with (seed, step, parameter name) alone, so it rounds the same on
-whichever rank steps it, and a sharded step equals an unsharded one bit for bit. An fp32 Parameter (CPU tests) is
+whichever rank steps it, and a sharded step equals an unsharded one bit for bit. (A q8 momentum rounds its own state
+stochastically too: draws from state_seed(name, "m"), the same construction with the name salted, so the two streams
+are independent.) An fp32 Parameter (CPU tests) is
 written exactly. On a CUDA fp16 parameter the update runs as fused Triton kernels (fused_optim.py: AdamW, Muon's apply and
 its momentum, each with the rounding in the same kernel; same arithmetic and the same rounding rule, a different but equally
 seeded stream of random numbers) unless TrainConfig.fused_optimizer / BUDGIE2_FUSED_OPT=0 turn them off; the pure-PyTorch
 code below is the reference, the fallback, and what the CPU tests run.
 
 UPDATE RULES (groups from train_config.PARAM_RULES / GROUPS):
-  muon   Muon or NorMuon (muon.py; optimizer = "normuon" adds a per-row second moment `nv`): Nesterov momentum (one buffer, fp16 with a per-tensor fp32 scale, or fp32), Newton-Schulz
-         orthogonalization batched over same-shape matrices, shape-dependent scale, decoupled weight decay.
-  adamw  decoupled AdamW with bias correction; moments fp32 (or fp16 + per-tensor scale).
+  muon   Muon or NorMuon (muon.py; optimizer = "normuon" adds a per-row second moment `nv`): Nesterov momentum (one buffer: fp16
+         with a per-tensor fp32 scale (default), fp32, or int8 in blocks), Newton-Schulz orthogonalization batched over
+         same-shape matrices, shape-dependent scale, decoupled weight decay.
+  adamw  decoupled AdamW with bias correction; moments fp32 (default), fp16 + per-tensor scale, or fp16 + per-row scale.
+State formats, their codecs and the conversion between them (a checkpoint of one format loads into another): opt_state.py.
 Gradients arrive loss-scaled in fp16; `grad_coef` (1 / scale, times the clip factor) is applied to the fp32 copy, so a
 scaled gradient is never unscaled in fp16.
 
@@ -40,7 +44,8 @@ import zlib
 import torch
 import torch.distributed as dist
 
-from . import fused_optim, muon
+from . import fused_optim, muon, opt_state
+from .opt_state import Stored
 from .train_config import GROUPS, MUON_MIN_DIM, PARAM_RULES
 
 
@@ -88,29 +93,12 @@ def stochastic_round_(dst, x, generator, noise=None):
 ADAM_CHUNK = 1 << 22      # elements of an AdamW tensor updated at once (bounds the fp32 temporaries)
 
 
-class Stored:
-    """A state buffer kept as fp32, or as fp16 with one fp32 scale per tensor (the largest entry maps to 2^14: fp16's
-    10-bit mantissa then holds every entry down to ~2^-28 of the largest)."""
-
-    @staticmethod
-    def new(shape, dtype, device):
-        if dtype == "float32":
-            return {"v": torch.zeros(shape, dtype=torch.float32, device=device)}
-        return {"v": torch.zeros(shape, dtype=torch.float16, device=device), "s": torch.ones((), device=device)}
-
-    @staticmethod
-    def get(buf):
-        return buf["v"].float() * buf["s"] if "s" in buf else buf["v"].clone()
-
-    @staticmethod
-    def put(buf, x):
-        if "s" not in buf:
-            buf["v"].copy_(x)
-            return
-        amax = x.abs().max().float()
-        s = torch.where(amax > 0, amax / 16384.0, torch.ones_like(amax))
-        buf["s"].copy_(s)
-        buf["v"].copy_(x / s)
+def state_noise(numel, seed, device):
+    """The reference path's uniform [0, 1) draws for a q8 state's stochastic rounding (the tests replace this with
+    fused_optim.uniform, the kernels' draws)."""
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+    return torch.rand(numel, generator=gen, device=device, dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------------------------------- optimizer
@@ -119,6 +107,7 @@ class Optimizer:
     fixes the owners of the parameters it names (a previous optimizer's or a checkpoint's owner_map())."""
 
     def __init__(self, model, cfg, rank=0, world=1, owners=None):
+        opt_state.check_formats(cfg.muon_state_dtype, cfg.muon_state_block, cfg.adam_state_dtype, cfg.adam_betas)
         self.cfg, self.rank, self.world = cfg, rank, world
         self.entries = route(model)
         self.sharded = cfg.shard_optimizer and world > 1
@@ -139,6 +128,8 @@ class Optimizer:
         self.owner, self.load = owner, load
         self.state = {}               # name -> {"t": steps, buffers...}; only for owned parameters
         self.step_count = 0
+        self.converted = {}           # (source format, current format) -> tensors converted by load_state_dicts
+        self.adam_f32 = [0, 0]        # tensors, elements an AdamW float16_row run keeps in fp32 (1-D, or rows too wide)
         self.fused = bool(getattr(cfg, "fused_optimizer", True)) and fused_optim.ENV_ENABLED
 
     @staticmethod
@@ -169,20 +160,33 @@ class Optimizer:
         what = ", ".join(f"{g} {n / 1e6:.1f}M" for g, n in sorted(kinds.items()))
         shard = (f"; sharded over {self.world} ranks (cost {', '.join(f'{100 * x / sum(self.load):.1f}%' for x in self.load)})"
                  if self.sharded else "")
-        return (f"optimizer: {'NorMuon' if self.cfg.optimizer == 'normuon' else 'Muon'} (momentum {self.cfg.muon_state_dtype}, Newton-Schulz {self.cfg.muon_ns_dtype}, scale "
-                f"{self.cfg.muon_scale}) + AdamW (moments {self.cfg.adam_state_dtype}) | {what}{shard}")
+        cfg = self.cfg
+        momentum = cfg.muon_state_dtype + (f" in blocks of {cfg.muon_state_block}" if cfg.muon_state_dtype == "int8" else "")
+        moments = cfg.adam_state_dtype
+        if moments == "float16_row" and self.adam_f32[0]:
+            moments += f", {self.adam_f32[0]} tensors ({self.adam_f32[1] / 1e6:.1f}M elements) kept fp32: 1-D or rows over {opt_state.ROW_MAX_COLS}"
+        if moments == "float16":
+            moments += " (per-tensor scale: it flushed rare embedding rows in the 1-block snapshot, relL2 7.0e-2 on tok.0; float16_row does not)"
+        converted = "".join(f"; converted on load: {n} tensors {a} -> {b}" + (" (lossy)" if b.startswith("q8") else "")
+                            for (a, b), n in sorted(self.converted.items()))
+        return (f"optimizer: {'NorMuon' if cfg.optimizer == 'normuon' else 'Muon'} (momentum {momentum}, Newton-Schulz {cfg.muon_ns_dtype}, scale "
+                f"{cfg.muon_scale}) + AdamW (moments {moments}) | {what}{shard}{converted}")
 
     # ------------------------------------------------------------------ state
     def _init_state(self, name, p, group):
         kind = GROUPS[group]["optimizer"]
         st = {"t": 0}
         if kind == "muon":
-            st["m"] = Stored.new(p.shape, self.cfg.muon_state_dtype, p.device)
+            st["m"] = Stored.new(p.shape, self.cfg.muon_state_dtype, p.device, self.cfg.muon_state_block)
             if self.cfg.optimizer == "normuon":
                 st["nv"] = Stored.new((p.shape[0],), "float32", p.device)       # NorMuon's per-row second moment
         else:
-            st["m"] = Stored.new(p.shape, self.cfg.adam_state_dtype, p.device)
-            st["v"] = Stored.new(p.shape, self.cfg.adam_state_dtype, p.device)
+            dtype = Stored.choose_adam(p.shape, self.cfg.adam_state_dtype)
+            if dtype != self.cfg.adam_state_dtype:
+                self.adam_f32[0] += 1
+                self.adam_f32[1] += p.numel()
+            st["m"] = Stored.new(p.shape, dtype, p.device)
+            st["v"] = Stored.new(p.shape, dtype, p.device)
         self.state[name] = st
         return st
 
@@ -207,14 +211,17 @@ class Optimizer:
 
     def load_state_dicts(self, parts):
         """Fill the owned parameters' state from one or more state_dict()s (e.g. every rank's shard of a checkpoint, from
-        any number of ranks); parameters found in none start from zero moments. Returns the names that started fresh."""
+        any number of ranks); parameters found in none start from zero moments. Returns the names that started fresh.
+        A buffer saved in another format than this optimizer's (opt_state.py) is converted: decoded to fp32 and encoded
+        into the current format, one tensor at a time (describe() reports the count). A buffer that does not fit its
+        parameter raises ValueError naming it."""
         merged = {}
         for part in parts:
             merged.update(part["state"])
             self.step_count = max(self.step_count, part["step"])
         fresh = []
         for name, p, group in self.owned():
-            src = merged.get(name)
+            src = merged.pop(name, None)
             if src is None:
                 fresh.append(name)
                 continue
@@ -223,8 +230,10 @@ class Optimizer:
                 if k not in st:
                     continue                    # e.g. NorMuon's "nv" in a checkpoint of plain Muon (and the reverse: starts at zero)
                 if isinstance(v, dict):
-                    for kk, vv in v.items():
-                        st[k][kk].copy_(vv)
+                    shape = tuple(st[k]["v"].shape) if "v" in st[k] else tuple(p.shape)
+                    changed = opt_state.load_buffer(st[k], v, shape, f"{name}.{k}")
+                    if changed:
+                        self.converted[changed] = self.converted.get(changed, 0) + 1
                 else:
                     st[k] = v
         return fresh
@@ -240,16 +249,23 @@ class Optimizer:
         rounds the same whichever rank steps it, and a sharded step equals the unsharded one bit for bit."""
         return (self.cfg.update_rounding_seed * 1_000_003 + self.step_count) * 1_000_033 + zlib.crc32(name.encode())
 
+    def state_seed(self, name, stream):
+        """The seed of the stochastic rounding of a state buffer (stream "m": the q8 Muon momentum): the weight seed's
+        construction with the name salted by the stream, masked to 31 bits (the kernels' seed), so it too depends on
+        (seed, step, name, stream) alone."""
+        return ((self.cfg.update_rounding_seed * 1_000_003 + self.step_count) * 1_000_033
+                + zlib.crc32(f"{name}#{stream}".encode())) & 0x7FFFFFFF
+
     def _generator(self, name, device):
         """torch's generator for the reference path's rounding of `name` (rounding_seed)."""
         gen = torch.Generator(device=device)
         gen.manual_seed(self.rounding_seed(name))
         return gen
 
-    def _fusable(self, p):
-        """Whether the fused kernels (fused_optim.py) can update parameter p this step."""
-        return (self.fused and p.is_cuda and p.dtype == torch.float16 and p.is_contiguous() and p.grad is not None
-                and p.grad.is_contiguous() and fused_optim.available(p.device))
+    def _fusable(self, p, family="base"):
+        """Whether the fused kernels of `family` (fused_optim.py: "base", "q8", "f16r") can update parameter p this step."""
+        return (self.fused and fused_optim.supports(p) and p.dtype == torch.float16 and p.is_contiguous()
+                and p.grad is not None and p.grad.is_contiguous() and fused_optim.available(p.device, family))
 
     def step(self, lr, grad_coef, active=None):
         """One update of the owned parameters in `active` (a set of names; default those with requires_grad) at
@@ -268,7 +284,14 @@ class Optimizer:
                 st = self.state.get(name) or self._init_state(name, p, group)
                 st["t"] += 1
                 sts.append(st)
-            if all("s" in st["m"] and self._fusable(p) for st, (_, p, _) in zip(sts, batch)):
+            kinds = {Stored.kind(st["m"]) for st in sts}
+            if kinds == {"q8"} and all(self._fusable(p, "q8") for _, p, _ in batch):
+                # fused q8 momentum: one kernel per matrix, the Nesterov combination written straight into the stack
+                shape = batch[0][1].shape
+                stack = torch.empty((len(batch), *shape), dtype=ns_dtype, device=batch[0][1].device)
+                for i, ((name, p, _), st) in enumerate(zip(batch, sts)):
+                    fused_optim.muon_momentum_q8(p.grad, st["m"], grad_coef, cfg.muon_momentum, stack[i], self.state_seed(name, "m"))
+            elif kinds == {"f16t"} and all(self._fusable(p) for _, p, _ in batch):
                 # fused momentum: each matrix's Nesterov combination written straight into the Newton-Schulz stack
                 shape = batch[0][1].shape
                 stack = torch.empty((len(batch), *shape), dtype=ns_dtype, device=batch[0][1].device)
@@ -281,6 +304,12 @@ class Optimizer:
                 cs = []
                 for (name, p, group), st in zip(batch, sts):
                     g = p.grad.float().mul_(grad_coef)
+                    if Stored.kind(st["m"]) == "q8":
+                        noise = state_noise(p.numel(), self.state_seed(name, "m"), p.device)
+                        c = opt_state.q8_momentum(st["m"], g.view(-1), 1 - cfg.muon_momentum, noise).view(p.shape)
+                        cs.append(c.to(ns_dtype if p.is_cuda else torch.float32))
+                        del c, noise, g
+                        continue
                     m = Stored.get(st["m"]).lerp_(g, 1 - cfg.muon_momentum)
                     Stored.put(st["m"], m)
                     cs.append(torch.lerp(m, g, 1 - cfg.muon_momentum).to(ns_dtype if p.is_cuda else torch.float32))
@@ -321,21 +350,31 @@ class Optimizer:
     def _adamw(self, p, st, lr, wd, grad_coef, name):
         """AdamW on p, ADAM_CHUNK elements at a time when the moments are fp32 (elementwise, so chunking changes
         nothing but the size of the fp32 temporaries: the Engram tables are 31M entries each); fp16 moments with their
-        per-tensor scale are updated whole."""
+        per-tensor scale are updated whole, those with per-row scales by whole rows (_adamw_rows)."""
         b1, b2 = self.cfg.adam_betas
         t = st["t"]
-        if "s" not in st["m"] and "s" not in st["v"] and self._fusable(p):
+        kind = Stored.kind(st["m"])
+        if Stored.kind(st["v"]) != kind:
+            kind = "mixed"                    # cannot come from _init_state; the decode / encode path handles any pair
+        if kind == "f16r":
+            if self._fusable(p, "f16r"):
+                fused_optim.adamw_f16r_sr(p.data, p.grad, st["m"], st["v"], self.rounding_seed(name) & 0x7FFFFFFF,
+                                          grad_coef, lr, wd, (b1, b2), t, self.cfg.adam_eps)
+            else:
+                self._adamw_rows(p, st, lr, wd, grad_coef, name)
+            return
+        if kind == "f32" and self._fusable(p):
             fused_optim.adamw_sr(p.data, p.grad, st["m"]["v"], st["v"]["v"], self.rounding_seed(name) & 0x7FFFFFFF,
                                  grad_coef, lr, wd, (b1, b2), t, self.cfg.adam_eps)
             return
         c1, c2 = 1 - b1 ** t, 1 - b2 ** t
         gen = self._generator(name, p.device)
         flat_p, flat_g = p.data.view(-1), p.grad.view(-1)
-        chunk = ADAM_CHUNK if "s" not in st["m"] else flat_p.numel()
+        chunk = ADAM_CHUNK if kind == "f32" else flat_p.numel()
         for s in range(0, flat_p.numel(), chunk):
             sl = slice(s, s + chunk)
             g = flat_g[sl].float().mul_(grad_coef)
-            if "s" in st["m"]:
+            if kind != "f32":
                 m = Stored.get(st["m"]).view(-1).lerp_(g, 1 - b1)
                 v = Stored.get(st["v"]).view(-1).mul_(b2).addcmul_(g, g, value=1 - b2)
                 Stored.put(st["m"], m.view(p.shape))
@@ -351,6 +390,25 @@ class Optimizer:
             W.addcdiv_(m, denom, value=-lr / c1)
             del denom
             stochastic_round_(flat_p[sl], W, gen)
+
+    def _adamw_rows(self, p, st, lr, wd, grad_coef, name):
+        """The reference path of float16_row moments: whole rows of ADAM_CHUNK elements at a time (a row's scale
+        involves only its own entries, so the chunks are independent), through opt_state.adamw_update, the arithmetic of
+        the fused kernel one operation at a time."""
+        b1, b2 = self.cfg.adam_betas
+        t = st["t"]
+        rows = p.shape[0]
+        step = max(1, ADAM_CHUNK // (p.numel() // rows))
+        gen = self._generator(name, p.device)
+        for r in range(0, rows, step):
+            sl = slice(r, r + step)
+            mb, vb = ({k: x[sl] for k, x in st[mom].items()} for mom in ("m", "v"))     # views: put() writes through
+            W, m, v = opt_state.adamw_update(p.data[sl].float(), p.grad[sl].float() * grad_coef, Stored.get(mb), Stored.get(vb),
+                                             1 - lr * wd, lr / (1 - b1 ** t), 1 - b1, b2, 1 - b2, 1 - b2 ** t, self.cfg.adam_eps)
+            Stored.put(mb, m)
+            Stored.put(vb, v)
+            stochastic_round_(p.data[sl], W, gen)
+            del W, m, v
 
     def _broadcast(self, active):
         """Every updated weight from its owner to the other ranks, packed into buckets of at most

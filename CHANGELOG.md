@@ -11,6 +11,9 @@
 * A teacher that dies without closing its connection is dropped by TCP keepalive; the hung-server limit follows the
   server's speed instead of a flat 300 s.
 * Resume on a different number of cards keeps the Engram tables' optimizer moments (they restarted at zero).
+* Opt-in smaller optimizer state (`opt_state.py`): `muon_state_dtype: "int8"`, `adam_state_dtype: "float16_row"`, with
+  fused kernels and conversion on load; 0.77 -> 0.40 GiB on the 1-block checkpoint. Defaults unchanged. Never run on a
+  GPU, and not shown to train as well (docs/training.md, "Optimizer state formats").
 
 ## 2026-12-07: stage 1 launched
 

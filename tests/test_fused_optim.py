@@ -2,7 +2,9 @@
 bit for bit given the same random draws and is unbiased; AdamW, the Muon apply and the Muon momentum equal the reference
 optimizer (same arithmetic, the reference given the kernels' draws) to fp32 rounding; multi-step trajectories match the
 reference path's; a parameter rounds the same whichever others are stepped with it; a checkpointed state resumes bit for
-bit. Skipped without a GPU and Triton. The CPU suite (test_train.py) keeps running the reference path."""
+bit. Runs on a GPU, or without one with TRITON_INTERPRET=1 in the environment (the same kernels on CPU tensors
+through Triton's interpreter: slow, and it neither contracts multiply-adds nor shows what the V100 compile does); skipped
+otherwise. The CPU suite (test_train.py) keeps running the reference path. The int8 and per-row formats: test_optim_state.py."""
 
 import pytest
 import torch
@@ -11,9 +13,11 @@ from budgie2.train import fused_optim as F
 from budgie2.train import optim
 from budgie2.train.train_config import load_config
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or F.TRITON_ERROR is not None, reason="needs CUDA and Triton")
+pytestmark = pytest.mark.skipif(F.TRITON_ERROR is not None or not (torch.cuda.is_available() or F.INTERPRET),
+                                reason="needs Triton and a GPU (or TRITON_INTERPRET=1)")
 
-DEV = "cuda"
+DEV = "cuda" if torch.cuda.is_available() else "cpu"
+INTERP = DEV == "cpu"
 
 
 def reference_sr(x, seed):
@@ -47,10 +51,10 @@ def test_sr_store_equals_the_reference_given_the_same_draws():
 
 
 def test_sr_store_is_unbiased_and_lands_on_the_neighbours():
-    for scale in (1.0, 1e-3, 3e-5, 100.0):
+    for scale in (1.0, 3e-5) if INTERP else (1.0, 1e-3, 3e-5, 100.0):          # the full set takes ~11 min interpreted
         x = torch.randn(1 << 16, device=DEV) * scale
         acc = torch.zeros(x.shape, dtype=torch.float64, device=DEV)
-        n = 200
+        n = 24 if INTERP else 200
         dst = torch.empty(x.shape, dtype=torch.float16, device=DEV)
         for s in range(n):
             F.sr_store(dst, x, 100 + s)
@@ -107,6 +111,8 @@ class Fake(torch.nn.Module):
 
 
 def make_cfg(**kw):
+    if INTERP:                                     # CPU: the reference path runs Newton-Schulz in fp32, so the stack must too
+        kw.setdefault("muon_ns_dtype", "float32")
     return load_config("smoke", dict(kw))
 
 
@@ -143,14 +149,17 @@ def test_fused_steps_equal_the_reference_given_the_same_draws(optimizer, monkeyp
         assert differ.float().mean() < 2e-3, (n, float(differ.float().mean()))
         step_apart = (p.float() - q.float()).abs()
         ulp = torch.exp2(torch.floor(torch.log2(p.float().abs().clamp_min(2.0 ** -14)))) * 2.0 ** -10
-        assert bool((step_apart <= 1.01 * ulp * 2).all()), n
+        bound = 1.01 * ulp * 2
+        if INTERP:       # fp32 Newton-Schulz keeps the 1-ulp lerp difference that the GPU's fp16 one rounds away
+            bound = bound.clamp_min(5e-6)
+        assert bool((step_apart <= bound).all()), n
     for n, st in fused.state.items():
         for k, buf in st.items():
             if not isinstance(buf, dict):
                 assert buf == ref.state[n][k]
                 continue
             a, b = buf["v"], ref.state[n][k]["v"]
-            if "s" in buf:                        # fp16 momentum with its scale: scale to rounding, values to an fp16 step
+            if optim.Stored.kind(buf) == "f16t":  # fp16 momentum with its scale: scale to rounding, values to an fp16 step
                 torch.testing.assert_close(buf["s"], ref.state[n][k]["s"], rtol=1e-5, atol=0)
                 assert float((a.float() - b.float()).abs().max()) <= 2.0, (n, k)
                 assert (a != b).float().mean() < 2e-3
@@ -250,9 +259,11 @@ def test_switch_off_and_fallbacks(monkeypatch):
     monkeypatch.setattr(F, "ENV_ENABLED", False)
     assert not optim.Optimizer(m, make_cfg()).fused and not F.available(DEV)
     monkeypatch.setattr(F, "ENV_ENABLED", True)
-    assert F.available(DEV) and not F.available("cpu")
-    # fp16 AdamW moments and fp32 Muon momentum stay on the reference path and still step
-    for kw in ({"adam_state_dtype": "float16"}, {"muon_state_dtype": "float32"}):
+    assert F.available(DEV) and (F.INTERPRET or not F.available("cpu"))
+    # fp16 AdamW moments and fp32 Muon momentum stay on the reference path; int8 momentum and per-row moments have kernels
+    # of their own: all of them still step
+    for kw in ({"adam_state_dtype": "float16"}, {"muon_state_dtype": "float32"}, {"muon_state_dtype": "int8"},
+               {"adam_state_dtype": "float16_row"}):
         m = Fake()
         before = {n: p.detach().clone() for n, p in m.p.items()}
         run(m, make_cfg(**kw), 2)
